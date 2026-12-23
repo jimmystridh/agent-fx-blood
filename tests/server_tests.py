@@ -561,9 +561,9 @@ def system_of(messages): return next((m["content"] for m in messages if m["role"
 
 def files_reach_the_model_and_nobody_else(s, database):
     session, name = s.session(), "å \n b.png"
-    es = s.ask("say seen", session, files=[sent(name, "image/jpeg", PNG), sent("c.csv", "text/csv", "å,b".encode())])
+    es = s.ask("say pictures", session, files=[sent(name, "image/jpeg", PNG), sent("c.csv", "text/csv", "å,b".encode())])
     assert outcome(es)["status"] == "completed", es[-1]
-    parts = asked("say seen")[-1]["content"]
+    parts = asked("say pictures")[-1]["content"]
     assert parts[0] == {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(PNG).decode()}} and "å,b" in parts[1]["text"], parts
     file = es[0]["data"]["parts"][0]["File"]
     assert (file["name"], file["media_type"], file["data"]) == ("å  b.png", "image/png", ""), file
