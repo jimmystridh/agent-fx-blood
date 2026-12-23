@@ -64,7 +64,7 @@ fn Listener.frame(mut l: Listener, kind: str, body: str, has_text: bool) -> str 
     match kind {
         "text.delta" => if !has_text { if decoded_body<TextBody>(body) is .Some(b) { out.push(l.text(b.text)) } }
         "turn.restarted" => out.push(l.restarted())
-        "message" => if decoded_body<agent.Message>(body) is .Some(m) && m.role is .assistant { out.push(l.said(m)) }
+        "message" => if decoded_body<agent.Message>(body) is .Some(m) { if m.role is .assistant { out.push(l.said(m)) } else if m.role is .user { l.left.clear() } }
         "tool.started" => if decoded_body<ToolStart>(body) is .Some(t) { out.push(l.tool_started(t)) }
         "tool.left" => if decoded_body<ToolStart>(body) is .Some(t) { out.push(l.tool_left(t)) }
         "state" => if l.style is .AgUi { out.push(sse("{\"type\":\"STATE_SNAPSHOT\",\"snapshot\":$body}")) }

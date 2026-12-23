@@ -13,16 +13,16 @@ fn refusal(r: Refused) -> http.Outcome { problem(r.status, r.code, r.why) }
 fn begin(viewer: u64, session: str, caller: Caller, name: str, message: agent.Message, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
     needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
-    begin_as(new_id()?, viewer, session, caller, name, message, jobs, listener)?
+    begin_as(new_id()?, viewer, session, caller, name, [message.clone()], jobs, listener)?
 }
 
-/// Like [[begin]], with a new run's ID that is known already.
-fn begin_as(run: str, viewer: u64, session: str, caller: Caller, name: str, message: agent.Message, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
+/// Like [[begin]], with a new run's ID that is known already, and perhaps with several messages.
+fn begin_as(run: str, viewer: u64, session: str, caller: Caller, name: str, messages: Vec<agent.Message>, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
     needs { sql.Db, Hub } fails { sql.Error, Refused }
 {
     if caller.brought.problem() is .Some(why) { fail Refused { why } }
-    let created = create_run(run, session, caller, name, std.json.encode(message))?
-    if !(created is .Queued) { forget_files(message)? }
+    let created = create_run(run, session, caller, name, messages)?
+    if !(created is .Queued) { for m in messages { forget_files(m)? } }
     match created {
         .Queued => {
             let theirs = listener.clone()
@@ -92,8 +92,8 @@ fn ag_ui(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sy
 {
     let who = agent_called(agents, req.param(0) ?? "")?
     let input = json_body(req)?
-    let thread = if text_at(input, "threadId").is_empty() { text_at(input, "thread_id") } else { text_at(input, "threadId") }
-    let its_run = if text_at(input, "runId").is_empty() { text_at(input, "run_id") } else { text_at(input, "runId") }
+    let thread = brief(if text_at(input, "threadId").is_empty() { text_at(input, "thread_id") } else { text_at(input, "threadId") })?
+    let its_run = brief(if text_at(input, "runId").is_empty() { text_at(input, "run_id") } else { text_at(input, "runId") })?
     if thread.is_empty() { fail Refused { why: "Send a threadId." } }
     let (turns, notes) = ag_ui_turns(list_at(input, "messages"))
     let tools: Vec<agent.ToolSpec> = []
@@ -101,11 +101,8 @@ fn ag_ui(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sy
     notes.push(ag_ui_context(input))
     let asking = caller.clone()
     asking.brought = Brought { tools, notes: std.text.join(notes, "\n\n").trim().clone(), state: ag_ui_state(input) }
-    let place = place_for(turns, session_called(thread, "ag-ui:$thread", caller.id)? ?? "", asking, who.name, "ag-ui:$thread")?
-    let run = new_id()?
-    let stream = begin_as(run, meta.request_id, place.session, asking, who.name, place.message, jobs, Listener { style: .AgUi, thread, its_run })?
-    if place.more is .Some(more) { let _ = say_in_run(run, caller.id, std.json.encode(more))? }
-    move stream
+    let place = place_for(turns, session_called(thread, "ag-ui:$thread", caller.id)? ?? "", asking, who.name, new_id()?, "ag-ui:$thread")?
+    begin_as(new_id()?, meta.request_id, place.session, asking, who.name, place.messages, jobs, Listener { style: .AgUi, thread, its_run })?
 }
 
 /// The conversation as the client has it, and what its system messages say.
@@ -192,7 +189,7 @@ fn rpc_result(id: str, result: str) -> http.Outcome {
 }
 
 /// The request's ID as JSON, or nothing if the client expects no answer.
-fn rpc_id(request: std.json.Value) -> Option<str> { if request.get_view("id") is .Some(id) && (id.is_str() || id.is_number()) { .Some(id.encode()) } else { .None } }
+fn rpc_id(request: std.json.Value) -> Option<str> fails { Refused } { if request.get_view("id") is .Some(id) && (id.is_str() || id.is_number()) { .Some(brief(id.encode())?) } else { .None } }
 
 fn params_of(request: std.json.Value) -> std.json.Value { if request.get_view("params") is .Some(p) { p.to_owned() } else { std.json.Value.Null } }
 
@@ -212,7 +209,7 @@ fn a2a(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync
 {
     let who = agent_called(agents, req.param(0) ?? "")?
     let request = json_body(req)?
-    let id = rpc_id(request) ?? "null"
+    let id = rpc_id(request)? ?? "null"
     let version = req.header("a2a-version") ?? ""
     if !version.is_empty() && !version.starts_with("1.") { return rpc_error(id, Refused { why: "This server speaks A2A 1.0.", rpc: BAD_VERSION }) }
     a2a_call(meta.request_id, id, text_at(request, "method"), params_of(request), who, caller, jobs) catch { Refused { why, rpc, .. } => rpc_error(id, Refused { why, rpc }), _ => ? }
@@ -269,7 +266,7 @@ fn a2a_send(viewer: u64, id: str, params: std.json.Value, who: AgentInfo, caller
         }
         return a2a_follow(viewer, id, task, style, caller)?
     }
-    let wanted = text_at(message, "contextId")
+    let wanted = brief(text_at(message, "contextId"))?
     let fresh = new_id()?
     let session = if wanted.is_empty() { create_session(fresh, caller.id)?; fresh } else { session_known_as(wanted, "a2a:$wanted", caller.id, fresh)? }
     let thread = if wanted.is_empty() { session } else { wanted }
@@ -339,7 +336,7 @@ fn mcp(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync
     needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     let request = json_body(req)?
-    let .Some(id) = rpc_id(request) else { return .Reply(http.Response.status(202)) }
+    let .Some(id) = rpc_id(request)? else { return .Reply(http.Response.status(202)) }
     let version = req.header("mcp-protocol-version") ?? ""
     if !version.is_empty() && version != MCP_MODERN && !MCP_LEGACY.contains(version) {
         return .Reply(http.Response.text(400, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$MCP_BAD_VERSION,\"message\":\"Unsupported protocol version\",\"data\":{\"supported\":[\"$MCP_MODERN\",\"${std.text.join(MCP_LEGACY, "\",\"")}\"],\"requested\":${json(version)}}}}").with_content_type("application/json"))
@@ -378,7 +375,7 @@ fn mcp_ask(viewer: u64, id: str, params: std.json.Value, caller: Caller, jobs: s
     for a in agents { if "ask_${slug(a.name, "_")}" == name { who = .Some(a.clone()) } }
     let .Some(found) = who else { fail Refused { why: "There is no tool $name." } }
     let args = if params.get_view("arguments") is .Some(a) { a.to_owned() } else { std.json.Value.Null }
-    let progress = if params.get_view("_meta") is .Some(m) && m.get_view("progressToken") is .Some(t) { t.encode() } else { "" }
+    let progress = if params.get_view("_meta") is .Some(m) && m.get_view("progressToken") is .Some(t) { brief(t.encode())? } else { "" }
     let conversation = text_at(args, "conversation")
     if conversation.is_empty() {
         conversation = new_id()?

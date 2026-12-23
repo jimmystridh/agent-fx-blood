@@ -120,8 +120,7 @@ fn openai_begin(viewer: u64, place: Place, caller: Caller, who: AgentInfo, jobs:
     needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     let run = new_id()?
-    let stream = begin_as(run, viewer, place.session, caller, who.name, place.message, jobs, listener)?
-    if place.more is .Some(more) { let _ = say_in_run(run, caller.id, std.json.encode(more))? }
+    let stream = begin_as(run, viewer, place.session, caller, who.name, place.messages, jobs, listener)?
     if !later { return move stream }
     Hub.leave(viewer)
     let theirs = listener.clone()
@@ -140,7 +139,8 @@ fn chat_completions(meta: http.RequestMeta, req: http.Request, caller: Caller, j
     asking.brought = openai_brought(request, notes, "")?
     let with_usage = if request.get_view("stream_options") is .Some(o) { yes_at(o, "include_usage") } else { false }
     let asked = OpenAiRequest { model: text_at(request, "model"), at: now, with_usage }
-    let place = place_for(turns, "", asking, who.name, BRIEF)?
+    let fresh = new_id()?
+    let place = place_for(turns, "", asking, who.name, fresh, "$BRIEF$fresh")?
     let style: Style = if yes_at(request, "stream") { .Chat } else { .ChatWhole }
     openai_begin(meta.request_id, place, asking, who, jobs, Listener { style, asked, is_data: !asking.brought.answer_schema.is_empty() }, false)?
 }
@@ -157,18 +157,22 @@ fn responses(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: st
     asking.brought = openai_brought(request, notes, text_at(request, "instructions"))?
     let previous = text_at(request, "previous_response_id")
     let known = ""
+    let fresh = new_id()?
+    let outside = "${if request.get_view("store") is .Some(kept) && kept.as_bool() == .Some(false) { BRIEF } else { "openai:" }}$fresh"
     if !previous.is_empty() {
         let run = if previous.starts_with("resp_") { previous[5..previous.len()].clone() } else { previous }
         known = session_of(run, caller.id)? ?? ""
         if known.is_empty() { fail Refused { status: 404, code: "previous_response_not_found", why: "There is no response $previous." } }
         if latest_run(known)? != .Some(run) { fail Refused { status: 409, code: "not_latest", why: "The conversation has gone on after that response, and only its latest one can be followed." } }
     } else if request.get_view("conversation") is .Some(c) && !c.is_null() {
-        let name = c.as_str() ?? text_at(c, "id")
+        let name = brief(c.as_str() ?? text_at(c, "id"))?
         if name.is_empty() { fail Refused { why: "The conversation has no id." } }
-        known = session_known_as(name, "openai:$name", caller.id, new_id()?)?
+        outside = "openai:$name"
+        known = session_called(name, outside, caller.id)? ?? ""
     }
     let asked = OpenAiRequest { model: text_at(request, "model"), at: now, previous, tools: json_at(request, "tools", "[]"), metadata: json_at(request, "metadata", "{}"), instructions: json_at(request, "instructions", "null") }
-    let place = place_for(turns, known, asking, who.name, if request.get_view("store") is .Some(kept) && kept.as_bool() == .Some(false) { BRIEF } else { "openai:" })?
+    if asked.tools.len() + asked.metadata.len() + asked.instructions.len() > MOST_BROUGHT_BYTES { fail Refused { why: "The tools, the metadata and the instructions are too long together." } }
+    let place = place_for(turns, known, asking, who.name, fresh, outside)?
     let later = yes_at(request, "background")
     let style: Style = if yes_at(request, "stream") && !later { .Responses } else { .ResponsesWhole }
     openai_begin(meta.request_id, place, asking, who, jobs, Listener { style, asked, is_data: !asking.brought.answer_schema.is_empty() }, later)?

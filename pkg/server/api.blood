@@ -219,18 +219,30 @@ fn accepted(file: NewFile) -> agent.Part needs { std.sys.Random } fails { sql.Er
     .File { id: new_id()?, name, media_type, data: file.data.clone() }
 }
 
-/// Saves the files in the session, and returns the message without their contents.
-fn message_of(session: str, input: str, files: Vec<NewFile>) -> agent.Message needs { sql.Db, std.sys.Random } fails { sql.Error, Unacceptable } {
+/// The message with the contents of its files, if it is one that can be answered.
+fn whole_message(input: str, files: Vec<NewFile>) -> agent.Message needs { std.sys.Random } fails { sql.Error, Unacceptable } {
     if input.trim().is_empty() && files.is_empty() { fail Unacceptable { why: "Write something first." } }
     if input.len() > LARGEST_INPUT_BYTES { fail Unacceptable { why: "That's too long for a message. Send it as a text file instead." } }
-    if text_bytes_in(session, "")? > MOST_TEXT_BYTES { fail Unacceptable { why: "This conversation has grown too long. Start a new one." } }
     if files.len() > MOST_FILES { fail Unacceptable { why: "Send at most $MOST_FILES files at a time." } }
     let whole: Vec<agent.Part> = []
-    let bytes = if files.is_empty() { 0 } else { file_bytes_in(session)? }
-    for f in files { bytes += f.data.len().to_i64(); whole.push(accepted(f)?) }
-    if bytes > MOST_FILE_BYTES { fail Unacceptable { why: "This conversation has no room for more files. Start a new one, or send smaller files." } }
-    for f in whole { add_file(session, f)? }
-    without_contents(agent.Message.user_with(whole, input))
+    for f in files { whole.push(accepted(f)?) }
+    agent.Message.user_with(whole, input)
+}
+
+fn file_bytes_of(m: agent.Message) -> i64 {
+    let bytes: i64 = 0
+    for p in m.parts { if p is .File { data, .. } { bytes += data.len().to_i64() } }
+    bytes
+}
+
+/// Saves the files in the session, and returns the message without their contents.
+fn message_of(session: str, input: str, files: Vec<NewFile>) -> agent.Message needs { sql.Db, std.sys.Random } fails { sql.Error, Unacceptable } {
+    let whole = whole_message(input, files)?
+    if text_bytes_in(session, "")? > MOST_TEXT_BYTES { fail Unacceptable { why: "This conversation has grown too long. Start a new one." } }
+    let bytes = file_bytes_of(whole)
+    if bytes > 0 && file_bytes_in(session)? + bytes > MOST_FILE_BYTES { fail Unacceptable { why: "This conversation has no room for more files. Start a new one, or send smaller files." } }
+    for f in whole.parts { add_file(session, f)? }
+    without_contents(whole)
 }
 
 fn forget_files(m: agent.Message) needs { sql.Db } fails { sql.Error } {
@@ -375,7 +387,7 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
                 add_file(document, file)?
                 let run = new_id()?
                 let message = agent.Message { role: .user, parts: [.File { id: document.clone(), name: name.clone(), media_type: media_type.clone(), data: "" }] }
-                if !(create_run(run, document, caller, READER, std.json.encode(message))? is .Queued) {
+                if !(create_run(run, document, caller, READER, [message])? is .Queued) {
                     let _ = delete_document(document, caller.id)?
                     return problem(503, "full", "Too many conversations are waiting. Try again in a minute.")
                 }

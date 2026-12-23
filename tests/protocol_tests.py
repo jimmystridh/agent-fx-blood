@@ -209,6 +209,51 @@ async def openai_responses_work(s, http):
     failed = await respond(model="trouble", input="status 400"); assert failed.status == "failed" and failed.error.message, failed
     await refused(client.responses.retrieve("resp_nothing"), openai.NotFoundError)
 
+async def results_and_questions_can_come_together(s, http):
+    client = openai_client(s, http); respond = client.responses.create; user = lambda text: {"role": "user", "content": text}
+    tools = [{"type": "function", **PAINT}]; picture = "data:image/png;base64," + base64.b64encode(PNG).decode()
+    order = "tools " + json.dumps([["paint", {"color": "both"}]])
+    first = await respond(model="trouble", input=order, tools=tools); [call] = first.output
+    result = {"type": "function_call_output", "call_id": call.call_id, "output": "It is both"}
+    failed = await respond(model="trouble", input=[result, user("status 400")], previous_response_id=first.id, tools=tools); assert failed.status == "failed", failed
+    again = await respond(model="trouble", input=[result, user("say both now")], previous_response_id=first.id, tools=tools); assert again.output_text.strip() == "both now", again
+    asked_with = [r for r in mock_model.requests if words(r["messages"][-1]) == "say both now"]; assert len(asked_with) == 1, "it was asked once, with all of it"
+    seen = talk("say both now"); assert [m["content"] for m in seen if m["role"] == "tool"] == ["It is both"] and words(seen[0]) == order, seen
+    assert "waiting" in (await refused(respond(model="trouble", input=[result], previous_response_id=again.id), openai.ConflictError)).message
+    more = await respond(model="trouble", input="say after both", previous_response_id=again.id); assert more.output_text.strip() == "after both", more
+    await client.chat.completions.create(model="trouble", messages=[user("tools shown elsewhere"), {"role": "assistant", "tool_calls": [{"id": "x2", "type": "function", "function": {"name": "paint", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "x2", "content": "ok"}, user([{"type": "image_url", "image_url": {"url": picture}}])])
+    seen = talk("tools shown elsewhere"); assert seen[-2]["role"] == "tool" and any(p["type"] == "image_url" for p in seen[-1]["content"]), seen
+
+async def a_thread_that_was_refused_can_be_sent_again(s, http):
+    user = lambda content: {"id": str(uuid.uuid4()), "role": "user", "content": content}; noted = {"id": "a", "role": "assistant", "content": "Noted"}
+    async def send(thread, *messages): return await http.post(f"{url(s)}/ag-ui/trouble", json={"threadId": thread, "runId": "r", "messages": list(messages), "tools": [], "context": [], "state": {}, "forwardedProps": {}})
+    for thread in (str(uuid.uuid4()), "ends with a colon:"):
+        bad = [{"type": "text", "text": "I like coffee"}, {"type": "binary", "mimeType": "image/png", "data": base64.b64encode(b"\x00\xff\xfe").decode()}]
+        assert (await send(thread, user(bad), noted, user("say never"))).status_code == 400
+        order = f"say sent again {len(thread)}"; reply = await send(thread, user("I like tea"), noted, user(order))
+        assert reply.status_code == 200 and [m["content"] for m in talk(order)] == ["I like tea", "Noted", order], (reply.text[:300], talk(order))
+        order += " and on"; assert (await send(thread, user("I like tea"), noted, user("x"), noted, user(order))).status_code == 200
+        assert len(talk(order)) == 5, "it went on in the same conversation"
+    thread = str(uuid.uuid4()); replies = await asyncio.gather(*(send(thread, user("I like tea"), noted, user(f"say at once {i}")) for i in range(4)))
+    codes = sorted(r.status_code for r in replies); assert codes[0] == 200 and set(codes) <= {200, 409}, codes
+    ids = psql(f"SELECT count(*), count(DISTINCT s.id) FROM sessions s JOIN runs r ON r.session = s.id JOIN events e ON e.run = r.id AND e.seq = 1 WHERE s.outside = 'ag-ui:{thread}' AND e.body LIKE '%I like tea%'", s.database)
+    assert ids == "1|1", f"the past is saved once: {ids}"
+
+async def other_programs_are_kept_within_limits(s, http):
+    long = "x" * 501; user = {"role": "user", "content": "say x"}
+    post = lambda path, body: http.post(f"{url(s)}{path}", json=body)
+    for more in ({"instructions": "i" * 300_000}, {"metadata": {"k": "v" * 300_000}}, {"conversation": long}):
+        assert (await post("/v1/responses", {"model": "trouble", "input": "say x"} | more)).status_code == 400, list(more)
+    for thread, run in ((long, "r"), ("t", long)): assert (await post("/ag-ui/trouble", {"threadId": thread, "runId": run, "messages": [{"id": "1"} | user], "tools": [], "context": [], "state": {}, "forwardedProps": {}})).status_code == 400
+    say = lambda id, **more: {"jsonrpc": "2.0", "id": id, "method": "SendMessage", "params": {"message": {"messageId": "1", "role": "ROLE_USER", "parts": [{"text": "say x"}]} | more}}
+    for path, body in (("/a2a/trouble", say(1, contextId=long)), ("/a2a/trouble", say(long)), ("/mcp", {"jsonrpc": "2.0", "id": long, "method": "ping"})):
+        reply = await post(path, body); assert "at most 500" in reply.text and len(reply.text) < 1000, reply.text[:300]
+    chat = lambda turns: post("/v1/chat/completions", {"model": "trouble", "messages": [m for i in range(turns // 2) for m in ({"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": f"a{i}"})] + [{"role": "user", "content": "say long past"}]})
+    began = time.monotonic(); reply = await chat(1900); took = time.monotonic() - began
+    assert reply.status_code == 200 and len(talk("say long past")) == 1901 and took < 5, (reply.text[:200], took)
+    assert (await chat(2100)).status_code == 413
+
 async def mcp_offers_the_agents_as_tools(s, http):
     for mode in ("auto", "legacy"):
         async with McpClient(f"{url(s)}/mcp", mode=mode) as client:
@@ -281,7 +326,7 @@ async def agent_framework_can_use_it_as_openai(s, http):
         assert len(pieces) > 1 and (await stream.get_final_response()).text.strip() == f"streamed {Client.__name__}", (Client, pieces)
         assert talk(f"say streamed {Client.__name__}")[0]["content"] == f"say hello {Client.__name__}"
 
-TESTS = [ag_ui_pages_have_tools_and_a_state, openai_chat_completions_work, openai_responses_work, agent_framework_can_use_it_as_openai, a2a_streams_an_answer, a2a_goes_on_with_a_conversation, a2a_adds_to_cancels_and_follows_a_task, a2a_files_and_failures_get_through, ag_ui_events_are_valid, mcp_offers_the_agents_as_tools,
+TESTS = [ag_ui_pages_have_tools_and_a_state, openai_chat_completions_work, openai_responses_work, results_and_questions_can_come_together, a_thread_that_was_refused_can_be_sent_again, other_programs_are_kept_within_limits, agent_framework_can_use_it_as_openai, a2a_streams_an_answer, a2a_goes_on_with_a_conversation, a2a_adds_to_cancels_and_follows_a_task, a2a_files_and_failures_get_through, ag_ui_events_are_valid, mcp_offers_the_agents_as_tools,
          agent_framework_can_use_it_over_a2a, agent_framework_can_use_it_over_ag_ui, agent_framework_can_use_it_over_mcp]
 
 async def attempt(test, s):

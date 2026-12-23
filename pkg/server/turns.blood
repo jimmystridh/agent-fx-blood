@@ -8,7 +8,6 @@ const MOST_PAST_BYTES: u64 = 1048576
 /// A message of a conversation that the program keeps itself.
 struct Turn { role: agent.Role, words: Words = Words {}, calls: Vec<agent.Part> = [], done: Vec<Done> = [] }
 
-
 /// What the program did itself, as far as the agent asked for it.
 struct Done { id: str, content: str, is_error: bool = false }
 
@@ -29,12 +28,14 @@ fn run_and_call(name: str) -> (str, str) {
     (name[5..start].clone(), name[start + 1..name.len()].clone())
 }
 
-/// Where a question goes on: in a conversation that this server has, or in a new one.
-struct Place { session: str, message: agent.Message, more: Option<agent.Message> = .None }
+/// Where a question goes on: in a conversation that this server has, or in a new one. `messages` are
+/// what the run begins with.
+struct Place { session: str, messages: Vec<agent.Message> }
 
 /// `known` is the conversation to go on with. If it is empty, the program has sent all of it, and the
-/// new one here is known by the name `called`, to which its ID is added if that ends with a colon.
-fn place_for(turns: Vec<Turn>, known: str, caller: Caller, who: str, called: str) -> Place needs { sql.Db, std.sys.Random } fails { sql.Error, Refused } {
+/// new one here gets the ID `fresh`, and is known by the name `outside`.
+fn place_for(turns: Vec<Turn>, known: str, caller: Caller, who: str, fresh: str, outside: str) -> Place needs { sql.Db, std.sys.Random } fails { sql.Error, Refused } {
+    if caller.brought.problem() is .Some(why) { fail Refused { why } }
     let start = turns.len()
     while start > 0 && !(turns[start - 1].role is .assistant) { start -= 1 }
     let said = Words {}
@@ -44,6 +45,7 @@ fn place_for(turns: Vec<Turn>, known: str, caller: Caller, who: str, called: str
         for f in turns[i].words.files { said.files.push(f.clone()) }
         for d in turns[i].done { done.push(d.clone()) }
     }
+    let says_something = !said.text.is_empty() || !said.files.is_empty()
     let session = known.clone()
     // A run that waits for these results still has all that led to them, also what models only give
     // back to themselves.
@@ -55,26 +57,56 @@ fn place_for(turns: Vec<Turn>, known: str, caller: Caller, who: str, called: str
         for d in done { let (_, id) = run_and_call(d.id); own.push(Done { id, content: d.content.clone(), is_error: d.is_error }) }
         let parts = if latest_run(session)? == .Some(waiting) { results_for(calls_left(session)?, own) } else { [] }
         if !parts.is_empty() {
-            let more: Option<agent.Message> = if said.text.is_empty() && said.files.is_empty() { .None } else { .Some(acceptable(session, said)?) }
-            return Place { session, message: agent.Message { role: .tool, parts }, more }
+            let messages: Vec<agent.Message> = [agent.Message { role: .tool, parts }]
+            if says_something { messages.push(acceptable(session, said)?) }
+            return Place { session, messages }
         }
-        if !known.is_empty() && said.text.is_empty() && said.files.is_empty() { fail Refused { status: 409, code: "not_waiting", why: "Nobody is waiting for the results of these calls." } }
+        if !known.is_empty() && !says_something { fail Refused { status: 409, code: "not_waiting", why: "Nobody is waiting for the results of these calls." } }
     }
-    if known.is_empty() {
-        session = new_id()?
-        let _ = session_known_as(session, if called.ends_with(":") { "$called$session" } else { called }, caller.id, session)?
-        let past: Vec<agent.Message> = []
-        let bytes: u64 = 0
-        for t in turns.slice(0, start) { bytes += t.words.text.len(); for d in t.done { bytes += d.content.len() } }
-        if bytes > MOST_PAST_BYTES { fail Refused { status: 413, code: "too_much", why: "That's too long a conversation to begin with." } }
-        for t in turns.slice(0, start) {
-            if past.is_empty() && !(t.role is .user) { continue }
-            past.push(if t.role is .user { acceptable(session, t.words)? } else if t.role is .tool { tool_message(t.done) } else { t.answer() })
-        }
-        if !past.is_empty() { add_past(new_id()?, session, caller, who, past)? }
-        if !done.is_empty() { return Place { session, message: tool_message(done), more: if said.text.is_empty() { .None } else { .Some(acceptable(session, said)?) } } }
+    if !known.is_empty() { return Place { session: known.clone(), messages: [acceptable(known, said)?] } }
+    let past = past_of(turns.slice(0, start))?
+    let now: Vec<agent.Message> = if done.is_empty() { [] } else { [tool_message(done)] }
+    if says_something || done.is_empty() { now.push(proper(said)?) }
+    let bytes: i64 = 0
+    for m in past { bytes += file_bytes_of(m) }
+    for m in now { bytes += file_bytes_of(m) }
+    if bytes > MOST_FILE_BYTES { fail Refused { status: 413, code: "too_much", why: "A conversation has no room for that many files. Send fewer or smaller ones." } }
+    let session = begin_session(fresh, outside, caller, who, new_id()?, past, now)?
+    // Another request began it a moment ago, with the same past.
+    if session != fresh { return Place { session, messages: [acceptable(session, said)?] } }
+    let short: Vec<agent.Message> = []
+    for m in now { short.push(without_contents(m)) }
+    Place { session, messages: short }
+}
+
+/// More would take the database long, and no model gets much out of that many.
+const MOST_PAST_TURNS: u64 = 2000
+
+/// What was said before, beginning with the user. Nothing is saved yet.
+fn past_of(turns: Vec<Turn>) -> Vec<agent.Message> needs { std.sys.Random } fails { sql.Error, Refused } {
+    let bytes: u64 = 0
+    for t in turns { bytes += t.words.text.len(); for d in t.done { bytes += d.content.len() } }
+    if bytes > MOST_PAST_BYTES || turns.len() > MOST_PAST_TURNS { fail Refused { status: 413, code: "too_much", why: "That's too long a conversation to begin with." } }
+    let past: Vec<agent.Message> = []
+    for t in turns {
+        if past.is_empty() && !(t.role is .user) { continue }
+        past.push(if t.role is .user { proper(t.words)? } else if t.role is .tool { tool_message(t.done) } else { t.answer() })
     }
-    Place { session, message: acceptable(session, said)? }
+    past
+}
+
+/// What the user said as a message, with the contents of its files.
+fn proper(said: Words) -> agent.Message needs { std.sys.Random } fails { sql.Error, Refused } {
+    whole_message(said.text, said.files) catch { Unacceptable { why } => fail Refused { status: 400, code: "no_input", why }, _ => ? }
+}
+
+/// Other programs' names for conversations, runs and requests are repeated in answers and looked up in
+/// an index, and both get slow or fail if they are long.
+const LONGEST_OUTSIDE_NAME: u64 = 500
+
+fn brief(name: str) -> str fails { Refused } {
+    if name.len() > LONGEST_OUTSIDE_NAME { fail Refused { why: "An ID can be at most $LONGEST_OUTSIDE_NAME bytes long." } }
+    name.clone()
 }
 
 fn Turn.answer(t: Turn) -> agent.Message {

@@ -61,16 +61,22 @@ fn create_session(id: str, owner: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("INSERT INTO sessions(id, owner) VALUES(?, ?)", [sql.text(id), sql.text(owner)])?
 }
 
-/// Queues a run with the user's message as its first event, if the session is theirs and idle.
-fn create_run(id: str, session: str, caller: Caller, agent: str, message: str) -> Created needs { sql.Db } fails { sql.Error } {
+fn encoded(messages: Vec<agent.Message>) -> str {
+    let bodies: Vec<str> = []
+    for m in messages { bodies.push(std.json.encode(m)) }
+    std.json.encode(bodies)
+}
+
+/// Queues a run that begins with `messages`, if the session is the caller's and idle.
+fn create_run(id: str, session: str, caller: Caller, agent: str, messages: Vec<agent.Message>) -> Created needs { sql.Db } fails { sql.Error } {
     if sql.scalar<i64>("SELECT count(*) FROM runs WHERE status = 'queued'", [])? >= MOST_QUEUED { return .Full }
     let added = try sql.exec(
-        "WITH r AS (INSERT INTO runs(id, session, agent, owner_email, brought) SELECT ?, id, ?, ?, ? FROM sessions WHERE id = ? AND owner = ? RETURNING id) INSERT INTO events(run, seq, kind, body) SELECT id, 1, 'message', ? FROM r",
-        [sql.text(id), sql.text(agent), sql.text(caller.email), sql.text(std.json.encode(caller.brought)), sql.text(session), sql.text(caller.id), sql.text(message)],
+        "WITH r AS (INSERT INTO runs(id, session, agent, owner_email, brought) SELECT ?, id, ?, ?, ? FROM sessions WHERE id = ? AND owner = ? RETURNING id) INSERT INTO events(run, seq, kind, body) SELECT r.id, t.n, 'message', t.body FROM r, json_array_elements_text(?::json) WITH ORDINALITY AS t(body, n)",
+        [sql.text(id), sql.text(agent), sql.text(caller.email), sql.text(std.json.encode(caller.brought)), sql.text(session), sql.text(caller.id), sql.text(encoded(messages))],
     )
     match added {
-        .Ok(1) => .Queued
-        .Ok(_) => .NoSession
+        .Ok(0) => .NoSession
+        .Ok(_) => .Queued
         .Err(.UniqueViolation) => .Busy
         .Err(e) => fail e
     }
@@ -209,18 +215,33 @@ fn session_known_as(name: str, outside: str, owner: str, fresh: str) -> str need
     sql.scalar<str>("SELECT id FROM sessions WHERE owner = ? AND outside = ?", [sql.text(owner), sql.text(outside)])?
 }
 
+/// The user's conversation with this ID, or else the one that clients of another protocol know by
+/// `outside`, if there is one.
 fn session_called(name: str, outside: str, owner: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
     sql.scalar_opt<str>("SELECT id FROM sessions WHERE owner = ? AND (id = ? OR outside = ?) LIMIT 1", [sql.text(owner), sql.text(name), sql.text(outside)])?
 }
 
-/// Puts what was said elsewhere before the session's first run, as a run that is over.
-fn add_past(run: str, session: str, caller: Caller, agent: str, messages: Vec<agent.Message>) needs { sql.Db } fails { sql.Error } {
-    let bodies: Vec<str> = []
-    for m in messages { bodies.push(std.json.encode(m)) }
+@derive(std.Json)
+struct KeptFile { id: str, name: str, media_type: str, data: str }
+
+fn add_files(m: agent.Message, mut files: Vec<KeptFile>) {
+    for p in m.parts { if p is .File { id, name, media_type, data } { files.push(KeptFile { id: id.clone(), name: name.clone(), media_type: media_type.clone(), data: data.clone() }) } }
+}
+
+/// Begins a conversation that clients know by `outside`, with what was said elsewhere as a run that is
+/// over, and with the files of those messages and of `now`. All of it or nothing is saved. Returns the
+/// conversation's ID, which isn't `fresh` if there is one by that name already.
+fn begin_session(fresh: str, outside: str, caller: Caller, agent: str, past_run: str, past: Vec<agent.Message>, now: Vec<agent.Message>) -> str needs { sql.Db } fails { sql.Error } {
+    let files: Vec<KeptFile> = []
+    let short: Vec<agent.Message> = []
+    for m in past { short.push(without_contents(m)) }
+    for m in past { add_files(m, mut files) }
+    for m in now { add_files(m, mut files) }
     let _ = sql.exec(
-        "WITH r AS (INSERT INTO runs(id, session, agent, owner_email, status) VALUES(?, ?, ?, ?, 'completed') RETURNING id) INSERT INTO events(run, seq, kind, body) SELECT r.id, t.n, 'message', t.body FROM r, json_array_elements_text(?::json) WITH ORDINALITY AS t(body, n)",
-        [sql.text(run), sql.text(session), sql.text(agent), sql.text(caller.email), sql.text(std.json.encode(bodies))],
+        "WITH s AS (INSERT INTO sessions(id, owner, outside) VALUES(?, ?, ?) ON CONFLICT (owner, outside) DO NOTHING RETURNING id), r AS (INSERT INTO runs(id, session, agent, owner_email, status) SELECT ?, id, ?, ?, 'completed' FROM s WHERE ? RETURNING id), e AS (INSERT INTO events(run, seq, kind, body) SELECT r.id, t.n, 'message', t.body FROM r, json_array_elements_text(?::json) WITH ORDINALITY AS t(body, n)) INSERT INTO files(id, session, name, media_type, data) SELECT f.id, s.id, f.name, f.media_type, f.data FROM s, json_to_recordset(?::json) AS f(id TEXT, name TEXT, media_type TEXT, data TEXT)",
+        [sql.text(fresh), sql.text(caller.id), sql.text(outside), sql.text(past_run), sql.text(agent), sql.text(caller.email), sql.bool(!past.is_empty()), sql.text(encoded(short)), sql.text(std.json.encode(files))],
     )?
+    sql.scalar<str>("SELECT id FROM sessions WHERE owner = ? AND outside = ?", [sql.text(caller.id), sql.text(outside)])?
 }
 
 /// What clients of another protocol call the conversation.
@@ -228,15 +249,16 @@ fn outside_name(session: str) -> str needs { sql.Db } fails { sql.Error } {
     sql.scalar_opt<str>("SELECT coalesce(outside, '') FROM sessions WHERE id = ?", [sql.text(session)])? ?? ""
 }
 
-/// The calls that the session's latest run left to the program that asked.
+/// The calls that the session's latest run left to the program that asked, unless it went on without them.
 fn calls_left(session: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     let ids: Vec<str> = []
-    for e in sql.query_as<Body>("SELECT body::json->>'id' AS body FROM events WHERE kind = 'tool.left' AND run = (SELECT id FROM runs WHERE session = ? AND status = 'completed' ORDER BY created_at DESC, id DESC LIMIT 1)", [sql.text(session)])? { ids.push(e.body.clone()) }
+    for e in sql.query_as<Body>("SELECT e.body::json->>'id' AS body FROM events e WHERE e.kind = 'tool.left' AND e.run = (SELECT id FROM runs WHERE session = ? AND status = 'completed' ORDER BY created_at DESC, id DESC LIMIT 1) AND e.seq > (SELECT max(seq) FROM events WHERE run = e.run AND kind = 'message')", [sql.text(session)])? { ids.push(e.body.clone()) }
     ids
 }
 
+/// The session's latest run, apart from those that came to nothing, since their questions are sent again.
 fn latest_run(session: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    sql.scalar_opt<str>("SELECT id FROM runs WHERE session = ? ORDER BY created_at DESC, id DESC LIMIT 1", [sql.text(session)])?
+    sql.scalar_opt<str>("SELECT id FROM runs WHERE session = ? AND status NOT IN ('failed', 'cancelled') ORDER BY created_at DESC, id DESC LIMIT 1", [sql.text(session)])?
 }
 
 /// `at` is when the run was asked for, in seconds since 1970.
