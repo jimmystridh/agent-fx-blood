@@ -10,12 +10,33 @@ pub enum Part {
     ToolResult { id: str, content: str, is_error: bool }
     /// Provider data that must be sent back unchanged, such as signed reasoning.
     Opaque { provider: str, json: str }
+    /// A picture, PDF or text from the user. `data` is base64, or empty where it is kept elsewhere
+    /// under `id`.
+    File { id: str, name: str, media_type: str, data: str }
+    /// What the provider's own web search found. Models don't get it back.
+    ///
+    /// `suggestions` is HTML that Google requires to be shown with the answer, exactly as it is. It
+    /// isn't safe to put into a page, so give it a frame of its own.
+    Sources { links: Vec<Link>, marks: Vec<Mark>, suggestions: str }
 }
+
+@derive(std.Json, Eq, Show)
+pub struct Link { title: str, url: str }
+
+/// The message's text up to byte `end` relies on the link number `link`.
+@derive(std.Json, Eq, Show, Copy)
+pub struct Mark { end: u64, link: u64 }
 
 @derive(std.Json, Eq, Show)
 pub struct Message { role: Role, parts: Vec<Part> }
 
 pub fn Message.user(text: str) -> Message { Message { role: .user, parts: [.Text { text: text.clone() }] } }
+
+pub fn Message.user_with(files: Vec<Part>, text: str) -> Message {
+    let parts = files.clone()
+    if !text.is_empty() { parts.push(.Text { text: text.clone() }) }
+    Message { role: .user, parts }
+}
 
 /// All text parts, joined.
 pub fn Message.text(m: Message) -> str {

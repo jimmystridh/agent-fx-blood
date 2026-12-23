@@ -9,6 +9,13 @@ pub struct Config {
     /// Reasoning counts too, so a low limit can cut an answer off before it starts.
     max_output_tokens: u64 = 16000
     effort: Option<Effort> = .None
+    /// Lets the provider search the web, where the model's layer supports it.
+    web_search: bool = false
+    /// Conversations that have grown beyond about this many tokens are shortened before a new
+    /// question is answered. See [[shortened]]. Zero never shortens them.
+    shorten_above: u64 = 100000
+    /// Sent along with every question that a step of a workflow asks. See [[ask]].
+    files: Vec<Part> = []
 }
 
 @derive(Eq, Show)
@@ -53,6 +60,9 @@ pub fn turns_in(messages: [Message]) -> u64 {
 
 /// What the user asked in this run.
 pub fn Progress.question(p: Progress) -> str { if p.added.is_empty() { "" } else { p.added[0].text() } }
+
+/// The files that came with the question.
+pub fn Progress.files(p: Progress) -> Vec<Part> { if p.added.is_empty() { [] } else { p.added[0].parts.filter({ part => part is .File { .. } }) } }
 
 const OUTCOME_UNKNOWN: str = "This call was interrupted, and it isn't known whether it took effect. Check before trying again."
 
@@ -110,6 +120,14 @@ fn run_tools(step: str, parts: [Part], specs: [ToolSpec], progress: Progress) ->
     results
 }
 
+/// Takes in what the user has added to the conversation meanwhile. Returns whether there was anything.
+fn listen(step: str, mut messages: Vec<Message>) -> bool needs { Events } {
+    if !step.is_empty() { return false }
+    let heard = Events.heard()
+    for m in heard { add(step, mut messages, m.clone()) }
+    !heard.is_empty()
+}
+
 fn wants_tools(m: Message) -> bool { m.parts.any({ p => p is .ToolCall { .. } }) }
 
 /// Answers `input`, calling tools until the model has nothing more to ask for.
@@ -119,10 +137,10 @@ pub fn run(config: Config, history: [Message], input: str) -> Outcome needs { Mo
     resume(config, history, Progress { added: [question] })?
 }
 
-/// Continues a run from `progress`. Finished tool calls are not repeated, and calls that may have
+/// Continues a run from `progress`, and takes in what the user adds while it goes on. Finished tool calls are not repeated, and calls that may have
 /// taken effect run again only if they are marked as safe to.
 pub fn resume(config: Config, history: [Message], progress: Progress) -> Outcome needs { Model, Toolbox, Events, std.tasks.Tasks } fails { RunError } {
-    work("", config, history, progress, .None)?
+    work("", config, shortened(config, history), progress, .None)?
 }
 
 fn work(step: str, config: Config, history: [Message], progress: Progress, answer: Option<str>) -> Outcome needs { Model, Toolbox, Events, std.tasks.Tasks } fails { RunError } {
@@ -141,10 +159,16 @@ fn work(step: str, config: Config, history: [Message], progress: Progress, answe
     loop {
         let last = messages[messages.len() - 1].clone()
         if last.role is .assistant {
-            if !wants_tools(last) {
+            if !wants_tools(last) && !listen(step, mut messages) {
                 return Outcome { text: last.text(), stop, added: messages.slice(history.len, messages.len()), usage, turns }
             }
-            add(step, mut messages, Message { role: .tool, parts: run_tools(step, last.parts, specs, progress) })
+            if wants_tools(last) {
+                let results = run_tools(step, last.parts, specs, progress)
+                let handed_over = hands_over(last.parts, results)
+                add(step, mut messages, Message { role: .tool, parts: results })
+                if handed_over { return Outcome { text: "", stop: .HandedOver, added: messages.slice(history.len, messages.len()), usage, turns } }
+                let _ = listen(step, mut messages)
+            }
         }
         if turns == config.max_turns { fail .TooManyTurns { limit: config.max_turns } }
         turns += 1
@@ -157,6 +181,7 @@ fn work(step: str, config: Config, history: [Message], progress: Progress, answe
             max_output_tokens: config.max_output_tokens
             effort: config.effort
             answer: answer.clone()
+            web_search: config.web_search
             step: step.clone()
         }
         Events.emit(step, .ModelAsked { provider: config.provider.clone(), model: config.model.clone() })

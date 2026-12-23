@@ -1,0 +1,97 @@
+namespace agent
+
+/// An agent that others can hand the conversation over to. `about` says what for.
+@derive(Eq, Show)
+pub struct Colleague { name: str, about: str }
+
+const HAND_OVER: str = "hand_over"
+
+@derive(std.Json)
+struct HandOver { to: str }
+
+/// Lets the model hand the conversation over to one of `colleagues`, who then talks to the user. See [[team]].
+pub layer Toolbox.HandOver(colleagues: Vec<Colleague>): Toolbox needs { Toolbox } {
+    fn specs() -> Vec<ToolSpec> {
+        let names: Vec<str> = []
+        let about = ""
+        for c in colleagues {
+            names.push(std.json.encode(c.name))
+            about.push("\n- ${c.name}: ${c.about}")
+        }
+        let all = Toolbox.specs()
+        if !names.is_empty() {
+            all.push(ToolSpec {
+                name: HAND_OVER.clone()
+                description: "Hands the conversation over to a colleague, who sees all of it and answers the user in your place. Use it when a colleague is better suited, and say nothing more yourself. Your colleagues:$about"
+                schema: "{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\",\"enum\":[${std.text.join(names, ",")}]}},\"required\":[\"to\"],\"additionalProperties\":false}"
+                safe_to_retry: true
+            })
+        }
+        all
+    }
+    fn call(name: str, args: str) -> str fails { ToolError } {
+        if name != HAND_OVER { return Toolbox.call(name, args)? }
+        let asked = std.json.decode<HandOver>(args) catch { std.json.Bad { .. } => fail ToolError { why: "say who to hand over to" } }
+        if !colleagues.any({ c => c.name == asked.to }) { fail ToolError { why: "there is no colleague named ${asked.to}" } }
+        "${asked.to} has the conversation now."
+    }
+}
+
+fn succeeded(results: [Part], id: str) -> bool { results.any({ r => r is .ToolResult { id: done, is_error, .. } && done == id && !is_error }) }
+
+fn hands_over(calls: [Part], results: [Part]) -> bool {
+    calls.any({ c => c is .ToolCall { id, name, .. } && name == HAND_OVER && succeeded(results, id) })
+}
+
+/// Who has the conversation after `messages`, which began with `first`.
+pub fn holder(first: str, messages: [Message]) -> str {
+    let who = first.clone()
+    for i in 1..std.num.max(messages.len, 1) {
+        for c in messages[i - 1].parts {
+            if c is .ToolCall { id, name, args } && name == HAND_OVER && succeeded(messages[i].parts, id) {
+                let asked = try std.json.decode<HandOver>(args)
+                if asked is .Ok(h) { who = h.to.clone() }
+            }
+        }
+    }
+    who
+}
+
+const MOST_HAND_OVERS: u64 = 8
+
+/// Answers with several agents that pass the conversation between them, using [[Toolbox.HandOver]].
+/// `turn` lets the agent of that name go on from where the run is, usually with [[resume]]. The
+/// agent that answered last also gets the user's next question.
+pub fn team(first: str, history: [Message], progress: Progress, turn: (str, Progress) -> Outcome fails E) -> Outcome fails { RunError, E } {
+    let so_far = progress.clone()
+    for _ in 0..=MOST_HAND_OVERS {
+        let said = history.to_vec()
+        for m in so_far.added { said.push(m.clone()) }
+        let outcome = turn(holder(first, said), so_far)?
+        if !(outcome.stop is .HandedOver) { return outcome }
+        so_far = Progress { added: outcome.added.clone(), turns_forgiven: so_far.turns_forgiven, steps: so_far.steps.clone() }
+    }
+    fail .TooManyTurns { limit: MOST_HAND_OVERS }
+}
+
+/// What one agent said in a discussion.
+@derive(std.Json, Eq, Show)
+pub struct Remark { speaker: str, text: str }
+
+/// A discussion as the agents in it read it.
+pub fn minutes(question: str, remarks: [Remark]) -> str {
+    let out = "The question: $question"
+    for r in remarks { out.push("\n\n${r.speaker} said:\n${r.text}") }
+    out
+}
+
+/// Lets several agents discuss a question. `next` picks who speaks, and ends the discussion with
+/// nobody. `speak` gets a name for its step, who speaks, and what has been said, and usually calls [[ask]].
+pub fn discuss(question: str, most_remarks: u64, next: (Vec<Remark>) -> Option<str> fails E, speak: (str, str, str) -> str fails E) -> Vec<Remark> fails E {
+    let remarks: Vec<Remark> = []
+    while remarks.len() < most_remarks {
+        let .Some(speaker) = next(remarks)? else { break }
+        remarks.push(Remark { speaker: speaker.clone(), text: speak("$speaker/${remarks.len() + 1}", speaker, minutes(question, remarks))? })
+    }
+    remarks
+}

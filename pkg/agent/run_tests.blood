@@ -71,6 +71,7 @@ test "events follow the run in order" {
                 .ModelAsked { model, .. } => model.clone()
                 .TokensUsed { .. } => "usage"
                 .StepStarted { .. } | .StepFinished { .. } | .StepFailed { .. } => "step"
+                .HistoryShortened { .. } => "shortened"
             })
         }
         assert std.text.join(kinds, " ") == "user $CONFIG_MODEL usage assistant start finish tool $CONFIG_MODEL text usage assistant"

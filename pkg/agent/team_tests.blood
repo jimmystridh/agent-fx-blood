@@ -1,0 +1,76 @@
+namespace agent.team_tests
+
+bundle Office = { std.tasks.PoolTasks, agent.Toolbox.Empty, agent.Events.Record }
+
+fn config(name: str) -> agent.Config { agent.Config { model: name.clone() } }
+
+fn ask_team(history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome needs { agent.Model, agent.Toolbox, agent.Events, std.tasks.Tasks } fails { agent.RunError } {
+    agent.team("Desk", history, progress, { who, so_far =>
+        let other = if who == "Desk" { "Expert" } else { "Desk" }
+        provide { agent.Toolbox.HandOver([agent.Colleague { name: other, about: "the rest" }]) } { agent.resume(config(who), history, so_far)? }
+    })?
+}
+
+fn question(text: str) -> agent.Progress { agent.Progress { added: [agent.Message.user(text)] } }
+
+test "a colleague takes the conversation over, and keeps it" {
+    provide { Office, agent.Model.Script([.use_tool("1", "hand_over", r#"{"to":"Expert"}"#), .say("42"), .say("Still 42")]) } {
+        let out = ask_team([], question("Why?"))?
+        assert out.text == "42" && out.added.len() == 4
+        let asked = agent.Script.requests()
+        assert asked[0].model == "Desk" && asked[1].model == "Expert"
+        assert asked[1].messages == out.added.slice(0, 3)
+        assert asked[0].tools[0].description.contains("Expert: the rest")
+        assert agent.holder("Desk", out.added) == "Expert"
+        assert ask_team(out.added, question("Sure?"))?.text == "Still 42"
+        assert agent.Script.requests()[2].model == "Expert"
+    }
+}
+
+test "an interrupted run goes on with whoever had the conversation" {
+    provide { Office, agent.Model.Script([.use_tool("1", "hand_over", r#"{"to":"Expert"}"#), .say("42"), .say("43")]) } {
+        let out = ask_team([], question("Why?"))?
+        assert ask_team([], agent.Progress { added: out.added.slice(0, 3) })?.text == "43"
+        assert agent.Script.requests()[2].model == "Expert"
+    }
+}
+
+test "nobody can hand over to a stranger, or for ever" {
+    provide { Office, agent.Model.Script([.use_tool("1", "hand_over", r#"{"to":"Boss"}"#), .say("Then I'll answer.")]) } {
+        assert ask_team([], question("Why?"))?.text == "Then I'll answer."
+        assert agent.Script.requests()[1].model == "Desk"
+    }
+    let endless: Vec<agent.ScriptStep> = []
+    for i in 0..12 { endless.push(.use_tool("$i", "hand_over", if i % 2 == 0 { r#"{"to":"Expert"}"# } else { r#"{"to":"Desk"}"# })) }
+    provide { Office, agent.Model.Script(endless) } { assert (try ask_team([], question("Why?"))) is .Err(.TooManyTurns { .. }) }
+}
+
+test "in a discussion everyone hears what was said" {
+    provide { Office, agent.Steps.Of(question("")), agent.Model.Script([.say("Yes"), .say("No"), .say("Maybe")]) } {
+        let remarks = agent.discuss("Is it?", 3, { said => .Some(if said.len() % 2 == 0 { "Ann" } else { "Bo" }) }, { step, who, minutes => agent.ask(step, config(who), minutes)? })?
+        assert remarks.len() == 3 && remarks[2] == agent.Remark { speaker: "Ann", text: "Maybe" }
+        let asked = agent.Script.requests()
+        assert asked[2].step == "Ann/3" && asked[1].model == "Bo"
+        assert asked[2].messages[0].text() == "The question: Is it?\n\nAnn said:\nYes\n\nBo said:\nNo"
+    }
+}
+
+/// Passes on one message for each time it is asked.
+layer Interrupting(move words: Vec<str>): agent.Events {
+    let left: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(words)
+    fn emit(step: str, event: agent.Event) {}
+    fn commit() {}
+    fn heard() -> Vec<agent.Message> {
+        let next = std.sync.Shared.with_mutex(left, { mut l => l.pop() ?? "" })
+        if next.is_empty() { [] } else { [agent.Message.user(next)] }
+    }
+}
+
+test "what the user adds is heard between turns and before the end" {
+    provide { std.tasks.PoolTasks, agent.Toolbox.Empty, Interrupting(["And why?", "In Swedish"]), agent.Model.Script([.use_tool("1", "nothing", "{}"), .say("Ja"), .say("Därför")]) } {
+        let out = agent.run(config("m"), [], "Is it?")?
+        assert out.text == "Därför" && out.turns == 3
+        let last = agent.Script.requests()[2].messages
+        assert last[3].text() == "In Swedish" && last[4].text() == "Ja" && last[5].text() == "And why?"
+    }
+}

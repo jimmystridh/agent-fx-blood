@@ -1,0 +1,56 @@
+namespace agent.shorten_tests
+
+fn said(role: agent.Role, bytes: u64) -> agent.Message { agent.Message { role, parts: [.Text { text: std.text.repeat("abcd", bytes / 4) }] } }
+
+/// Exchanges of 100 tokens each.
+fn exchanges(count: u64) -> Vec<agent.Message> {
+    let all: Vec<agent.Message> = []
+    for _ in 0..count { all.push(said(.user, 40)); all.push(said(.assistant, 360)) }
+    all
+}
+
+fn config(above: u64) -> agent.Config { agent.Config { model: "m", shorten_above: above } }
+
+bundle Quiet = { std.tasks.PoolTasks, agent.Toolbox.Empty, agent.Events.Record }
+
+test "a short conversation is left alone" {
+    provide { Quiet, agent.Model.Script([.say("Hi")]) } {
+        let _ = agent.run(config(1000), exchanges(10), "Hello")?
+        assert agent.Script.requests()[0].messages.len() == 21
+        assert agent.Script.requests().len() == 1
+    }
+}
+
+test "a long conversation becomes a summary and its last exchanges" {
+    provide { Quiet, agent.Model.Script([.say("They like ABBA."), .say("Hi")]) } {
+        let history = exchanges(11)
+        let out = agent.run(config(1000), history, "Hello")?
+        let asked = agent.Script.requests()
+        assert asked[0].step == "summary" && asked[0].tools.is_empty() && asked[0].messages[0].text().starts_with("User: abcd")
+        // 200 tokens may stay: two exchanges, after the summary and its answer.
+        assert asked[1].messages.len() == 7
+        assert asked[1].messages[0].text().contains("They like ABBA.") && asked[1].messages[1].role is .assistant
+        assert asked[1].messages.slice(2, 6) == history.slice(18, 22)
+        assert asked[1].messages[6].text() == "Hello"
+        assert out.added.len() == 2 && out.text == "Hi"
+        let shortened = agent.Recorded.events("").filter({ e => e is .HistoryShortened { .. } })
+        assert shortened.len() == 1 && shortened[0] is .HistoryShortened { summary, kept } && summary == "They like ABBA." && kept == 4
+        assert agent.with_summary(history, "They like ABBA.", 4) == asked[1].messages.slice(0, 6)
+        assert agent.Recorded.events("").all({ e => !(e is .TextDelta { text } && text.contains("ABBA")) })
+    }
+}
+
+test "when the last exchange alone is too long, only the summary stays" {
+    provide { Quiet, agent.Model.Script([.say("Short."), .say("Hi")]) } {
+        let _ = agent.run(config(1000), [said(.user, 40), said(.assistant, 8000)], "Hello")?
+        assert agent.Script.requests()[1].messages.len() == 3
+    }
+}
+
+test "without a summary the whole conversation is used" {
+    provide { Quiet, agent.Model.Script([.Fail { failure: agent.ModelFailure { error: .Overloaded } }, .say("Hi")]) } {
+        let out = agent.run(config(1000), exchanges(11), "Hello")?
+        assert out.text == "Hi" && agent.Script.requests()[1].messages.len() == 23
+        assert agent.Recorded.events("").any({ e => e is .StepFailed { step } && step == "summary" })
+    }
+}

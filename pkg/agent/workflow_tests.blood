@@ -35,6 +35,15 @@ fn kinds(events: [agent.Event]) -> str {
 @derive(std.Json, agent.Schema, Eq, Show)
 struct Plan { questions: Vec<str>, deep: bool }
 
+test "files go along with a step's question" {
+    provide { std.tasks.PoolTasks, agent.Toolbox.Empty, agent.Events.Record, agent.Steps.Of(agent.Progress { added: [] }), agent.Model.Script([.say("A cat")]) } {
+        let picture: agent.Part = .File { id: "1", name: "a.png", media_type: "image/png", data: "AAAA" }
+        let progress = agent.Progress { added: [agent.Message.user_with([picture], "What is it?")] }
+        let _ = agent.ask("look", agent.Config { model: "m", files: progress.files() }, progress.question())?
+        assert agent.Script.requests()[0].messages[0] == progress.added[0]
+    }
+}
+
 test "an agent in a step stays out of the conversation" {
     provide { Quiet, agent.Steps.Of(agent.Progress { added: [] }) } {
         assert agent.ask("greet", config(), "hi")? == "you said hi"

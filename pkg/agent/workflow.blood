@@ -68,7 +68,7 @@ pub fn ask_for<T: std.Json + Schema>(step: str, config: Config, input: str) -> T
     while before.added.len() > 1 && is_unusable<T>(before.added[before.added.len() - 1]) { let _ = before.added.pop() ?? Message.user("") }
     let text = work_in(step, config, input, before, .Some(schema.clone()))?
     let value = decoded<T>(step, text) catch {
-        RunError.Unusable { .. } => decoded<T>(step, work(step, config, [], Progress { added: [Message.user(input)] }, .Some(schema))?.text)?
+        RunError.Unusable { .. } => decoded<T>(step, work(step, config, [], Progress { added: [Message.user_with(config.files, input)] }, .Some(schema))?.text)?
         _ => ?
     }
     finish_step(step, value)
@@ -98,7 +98,7 @@ fn work_in(step: str, config: Config, input: str, before: StepProgress, answer: 
     Events.emit("", .StepStarted { step: step.clone() })
     let progress = Progress { added: before.added.clone(), started: before.started.clone(), results: before.results.clone(), turns_forgiven: before.turns_forgiven }
     if progress.added.is_empty() {
-        let question = Message.user(input)
+        let question = Message.user_with(config.files, input)
         Events.emit(step, .MessageAdded { message: question.clone() })
         progress.added.push(question)
     }

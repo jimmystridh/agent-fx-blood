@@ -17,12 +17,20 @@ pub struct Request {
     effort: Option<Effort> = .None
     /// JSON Schema that the final answer must follow, if it isn't meant to be read as text.
     answer: Option<str> = .None
+    /// Whether the provider may search the web. A layer that can't offer it fails the request.
+    web_search: bool = false
     /// The step in which text is reported. See [[Events]].
     step: str = ""
 }
 
 @derive(Eq, Show, Copy)
-pub enum Stop { EndTurn, ToolUse, MaxTokens }
+pub enum Stop {
+    EndTurn
+    ToolUse
+    MaxTokens
+    /// The agent passed the conversation on. See [[team]].
+    HandedOver
+}
 
 @derive(Eq, Show)
 pub struct Reply { parts: Vec<Part>, stop: Stop, usage: Usage = Usage {} }
