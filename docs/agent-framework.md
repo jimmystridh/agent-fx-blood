@@ -61,7 +61,7 @@ The Agent Framework columns give the stage of each feature, read from its source
 | Several calls at once | on by default | off by default | ✅ | Only tools marked as safe to repeat. Others run in order. |
 | Limits on turns and time | released | MEAI | ✅ | 20 turns, 90 seconds a call, 15 minutes a run |
 | A tool that crashes or hangs its process | – | – | ✅ | Each run has its own process. The model is told, and the run goes on. |
-| Human approval | released | released | ❌ | Left out on purpose |
+| Human approval | released | released | ✅ | Before a tool is used. The answer can wait for days without holding anything, and be given on the chat page, over A2A, AG-UI, MCP or OpenAI's Responses. |
 | Limits per tool | released | – | ✅ | `Toolbox.AtMost` |
 | Tools that the client runs | released | released | ✅ | Over AG-UI and OpenAI's API. The run ends there, and goes on once the result comes. |
 | Changing tools during a run | experimental | sample | ✅ | A toolbox is asked again before every turn |
@@ -112,7 +112,7 @@ The Agent Framework columns give the stage of each feature, read from its source
 | Live progress | released | released | ✅ | |
 | Workflow offered as an agent | released | released | ✅ | |
 | Workflows inside workflows | released | released | ✅ | Graphs inside graphs, and functions that call functions |
-| Waiting for a person | released | released | ❌ | An agent can only end its answer with a question |
+| Waiting for a person | released | released | 🟡 | For a yes or no with a note. No forms with other questions. |
 | Restarting from any earlier point | released | released | ✅ | From any finished step, also in the chat page |
 | Diagrams | released | released | ✅ | Mermaid text, not a picture |
 | Workflows in YAML | released | released | ❌ | |
@@ -129,7 +129,7 @@ The Agent Framework columns give the stage of each feature, read from its source
 | Deployment files for Google Cloud Run | – | – | ✅ | |
 | OpenAI-compatible endpoints | preview | preview | ✅ | Chat Completions and Responses. Tested with OpenAI's own Python library and Agent Framework's. |
 | A2A | preview | preview | ✅ | Version 1.0. No push notifications. Tested with the official client and Agent Framework's. |
-| AG-UI | released | preview | ✅ | With tools and state of the page's own. Tested with the official types, and Agent Framework's client for messages and tools. |
+| AG-UI | released | preview | ✅ | With tools and state of the page's own. Tested with the official types, and Agent Framework's client for messages, tools and approvals. |
 | Hosting in Foundry | preview | preview | ❌ | |
 | Azure Functions | separate extension | separate extension | ❌ | |
 | Telegram and ChatKit | preview | – | ❌ | |

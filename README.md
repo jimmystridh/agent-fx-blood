@@ -6,6 +6,7 @@ Run AI agents on a server, in [Blood](https://github.com/anomalyco/blood).
 - **Many models, one interface.** Gemini, Claude, OpenAI, Azure, and anything that speaks Chat Completions, such as Ollama. A conversation can change model halfway, and another model can step in when one fails.
 - **Files, web search and code.** Images, PDFs, recordings and text go to the model. Gemini's answers link to the pages they came from, and it can calculate and draw charts with Python.
 - **MCP servers** over HTTP or as child processes, with their tools, prompts and resources.
+- **Approval by a person.** An agent asks before it uses a tool that changes something, and a workflow can ask before it goes on. The answer can come days later.
 - **Workflows that survive restarts.** They are plain code with saved steps, or graphs. Agents can hand over to each other, discuss a question, or work for a manager that plans.
 - **Agents and skills in files.** An agent without code of its own is [a YAML file](docs/files.md).
 - **A server** with sign-in, a chat page, saved conversations, memory, search in your own documents by words and by meaning, traces, metrics and logs. Each run has its own process, so a tool that crashes or hangs hurts nobody else, and a deployment in the middle of an answer loses nothing.

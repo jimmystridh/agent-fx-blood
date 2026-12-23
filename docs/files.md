@@ -29,12 +29,12 @@ tools:
 | `model.provider`, `model.apiType` | Which of the program's model layers it uses. The assistant knows `Google` (also if it is left out) and `Anthropic`, both through Google Cloud, and no `apiType`. |
 | `model.id` | The model. The program's own choice if it is left out. |
 | `model.options` | `temperature`, `topP`, `maxOutputTokens`, and `chatToolMode` (`auto`, `none` or `required`) |
-| `tools` | `function` names one of the program's own tools. `mcp` adds the tools of a server over HTTP, or only its `allowedTools`. `web_search` and `code_interpreter` are run by the model's provider, in the assistant only with Google's models. |
+| `tools` | `function` names one of the program's own tools. `mcp` adds the tools of a server over HTTP, or only its `allowedTools`. Its `approvalMode` says which of them a person has to approve: `always`, `never`, or `specify` with `alwaysRequireApprovalTools` and `neverRequireApprovalTools`. Without it, and for tools that `specify` doesn't name, that is every tool that the server doesn't mark as read-only. `web_search` and `code_interpreter` are run by the model's provider, in the assistant only with Google's models. |
 | `outputSchema` | The answer is JSON of this shape: objects, arrays, texts, numbers and booleans, with a `description` and for texts an `enum`. A property that isn't `required` may be `null`. |
 
 A text that begins with `=Env.` is read from that environment variable, so that addresses can differ between places. The assistant allows at most three MCP servers per agent.
 
-Anything else in the file is refused, and so are settings that this library can't follow: `approvalMode` other than `never`, `allowMultipleToolCalls: false`, and the kinds `Workflow` and `Hosted`. Otherwise an agent could quietly do something else than its file says.
+Anything else in the file is refused, and so are settings that this library can't follow: `allowMultipleToolCalls: false`, and the kinds `Workflow` and `Hosted`. Otherwise an agent could quietly do something else than its file says.
 
 ## Skills
 

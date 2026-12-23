@@ -1,8 +1,8 @@
 # agent-fx-blood: a Blood-native agent library
 
-Status: draft 9, 2026-12-23. M0 to M6 are built; GitHub, BigQuery, tracing and metrics wait for keys and decisions (section 9). The packages are called `agent`. Checked against Blood 0.0.19 on macOS arm64 and Linux.
+Status: draft 10, 2026-12-24. M0 to M7 are built; GitHub, BigQuery, tracing and metrics wait for keys and decisions (section 9). The packages are called `agent`. Checked against Blood 0.0.19 on macOS arm64 and Linux.
 
-**New since draft 8:** graphs, a manager agent, starting over from a step, agents as tools, limits per tool, tools and state of the program that asks, OpenAI's API, agents and skills in files, recordings, visible thoughts, running code, search by meaning, MCP prompts and resources, logs.
+**New since draft 9:** a person can approve what an agent wants to do (section 4.15).
 
 ## 1. Goal
 
@@ -14,8 +14,9 @@ A Blood library for running AI agents on a server, used by colleagues as an inte
 - runs multi-step workflows that resume after a failure or a deployment
 - survives a crash in any single tool or agent
 - can be used by other programs over A2A, AG-UI, MCP and OpenAI's API
+- asks its user before it changes something
 
-**Not goals:** compatibility with Microsoft Agent Framework's Python or .NET API ([what it has and this doesn't](docs/agent-framework.md)), customer-facing production use, loading plugins at runtime, or a human approval step.
+**Not goals:** compatibility with Microsoft Agent Framework's Python or .NET API ([what it has and this doesn't](docs/agent-framework.md)), customer-facing production use, or loading plugins at runtime.
 
 ## 2. Decisions
 
@@ -29,7 +30,7 @@ A Blood library for running AI agents on a server, used by colleagues as an inte
 | D6 | All state is in Postgres (Cloud SQL) | Cloud Run's disk is memory that disappears with the instance, and requests can reach any instance. |
 | D7 | A run belongs to one instance at a time, through a lease with a counter | An instance can vanish at any moment. The counter stops one that lost a run from writing to it later. |
 | D8 | The set of agents and tools is fixed at compile time | Follows from D2. MCP tools are the exception: they are found at runtime and called by name. |
-| D9 | A tool runs as soon as the model asks for it | No approval step is needed. Tools check the user's rights themselves (section 7). |
+| D9 | A tool that is marked `needs_approval` runs only after its user has approved that call. A run that waits for this has no process, and holds nothing but its rows in the database. | What a model reads can mislead it, so a person has to see what it's about to change. People may take days to answer, and deployments come in between. |
 | D10 | Blood is pinned to 0.0.19, with Clang 19 on Linux | There is no compatibility promise before 1.0. Clang 16 is documented as enough, but failed on generated code. |
 
 ## 3. Architecture
@@ -130,6 +131,7 @@ The derive generates `layer Weather.Tools: agent.Toolbox`, with a name, descript
 - Tools may fail only with `agent.ToolError`, so the author chooses what the model sees. The failure goes back as an error result and doesn't end the run.
 - These mistakes are compile errors: a tool without a doc comment, any other failure type, a parameter type without a schema, an enum that carries data, and a type that contains itself.
 - Duplicate tool names are refused before the model is asked.
+- `@agent.tool(needs_approval: true)` marks tools that a person has to approve (section 4.15).
 - `@agent.tool(safe_to_retry: true)` marks tools that may run again after an interruption. The default is not safe (section 6).
 - Tools learn who the user is from the `Caller` that the application passes to their layer (section 4.6).
 
@@ -232,7 +234,7 @@ provide { MyNodes.Live } { agent.run_graph(review, question)? }
 - **Reach:** `.Address` for a server over HTTP, or `.Program` for one started as a child process. HTTP is plain, to the gateway, which handles TLS and adds the key. The worker never sees it.
 - **Versions:** `2026-07-28`, which has no handshake, and the older ones back to `2024-11-05`. The client finds out which one a server speaks, and notices when an update changes it.
 - Tool names get the server's name as a prefix. `only` limits which tools are offered: GitHub's 23 read-only tools would add 64 KB to every model request.
-- Tools that the server marks as read-only count as `safe_to_retry`.
+- Tools that the server marks as read-only count as `safe_to_retry`. The others need the user's approval, unless `approval` says otherwise. The mark is only what the server says about itself, so use `Always` for one you don't trust.
 - The list of tools is kept for an hour in a file, so most runs start without asking the server.
 - If a server can't be reached, the run goes on without its tools.
 - With `with_prompts`, each of the server's prompts becomes a tool that returns its text. With `with_resources`, one tool lists the resources and another reads them. Both are off by default, because they take up room in every request.
@@ -321,6 +323,28 @@ When the text of a conversation has grown beyond `Config.shorten_above` (100,000
 
 `agent.files` reads agents in Agent Framework's YAML format and skills in the format of [Agent Skills](https://agentskills.io). [docs/files.md](docs/files.md) describes both. What can't be followed is refused, never ignored.
 
+### 4.15 Approval by a person (**built**)
+
+```blood
+/// Sends a letter.
+@agent.tool(needs_approval: true)
+fn send(to: str, text: str) -> str fails { agent.ToolError }
+```
+
+- The user sees the tool's name and exactly the arguments it will get, and approves or declines, with a note if they like. They can also approve the tool for the rest of the conversation. If they write something else instead, that counts as no.
+- The loop asks about all such calls of a turn at once, before it runs any of them. A call that isn't approved gets an error result that says why, and the model goes on. A note that came with an approval is added to the result.
+- An approval is for one call: its ID, in one message of one run. It is saved before the tool starts. After an interruption the run asks again only about what is still open, and keeps to what was decided even if the tool has stopped needing approval by then.
+- `Toolbox.AskFirst(names)` marks tools of the toolboxes below it. An agent there that could use one of them by itself then needs approval too.
+- In a workflow, `agent.approve(name, what)` is a step that waits for a yes or no. The answer is for that exact text. If a resumed run puts together another one, the user is asked again, so build it from the results of saved steps.
+- An agent that is a tool of another doesn't get tools that need approval, since its call can't be put aside. In a step of a workflow it does.
+- `Events.decide` is where a program asks its user. `Events.Ignore` and `Events.Record` decline everything, and `Events.ApproveAll` is for programs whose tools are safe to leave alone.
+
+**On the server:** a run that has nothing left to do but wait is put aside after 1.5 seconds. Its status becomes `waiting`, its worker is stopped, and its place and memory are free. If other steps of a workflow are still open without a sign of life, that takes 30 seconds. An answer puts the run back in the queue, and any instance can take it. Nothing reminds the user, but the list of conversations marks those that wait. They are deleted like all others after 90 days without a new question.
+
+Calls through Chat Completions, and MCP clients that can't show a question, have nobody to ask. Their agents are told so and do without.
+
+**In `apps/assistant`** only `forget`, which deletes a remembered fact, asks. All other tools only read, or save a fact that the user can see and delete.
+
 ## 5. Server
 
 ### 5.1 Cloud Run settings
@@ -367,6 +391,7 @@ Access is a list of people or a Google group with the role "IAP-secured Web App 
 | `GET /v1/runs/{id}/suggestions` | Google's search suggestions, as a page for a sandboxed frame |
 | `GET /v1/runs/{id}/events?after=N` | Reconnect to a run, on any instance |
 | `POST /v1/runs/{id}/resume` | Continue a failed or cancelled run, if it is the latest one. With `{"from_step": NAME}`, start any finished run over from that step. SSE stream. |
+| `POST /v1/runs/{id}/decisions` with `{"decisions": [{approval, approved, note, always}]}` | Approve or decline what the run asked. `approval` is the number of the `approval.asked` event. All of the decisions count, or none: 409 if one of them isn't open any more. |
 | `DELETE /v1/runs/{id}` | Cancel: at once on the instance that has the run, and within 5 seconds through another |
 | `GET /v1/facts`, `DELETE /v1/facts/{id}` | What the user asked it to remember |
 | `GET /v1/documents`, `POST /v1/documents`, `DELETE /v1/documents/{id}` | The user's documents |
@@ -385,6 +410,8 @@ Access is a list of people or a Google group with the role "IAP-secured Web App 
 ### 5.4 Events
 
 `message`, `run.started`, `turn.restarted`, `text.delta`, `text.saved`, `tool.started`, `tool.finished`, `usage`, `run.finished`, and `run.stopped` for an ending that was undone by continuing. Steps send `step.started`, `step.finished` and `step.failed`, and what happens inside one is sent as `step.message`, `step.tool.started` and so on, with the step's name. Workers send the same events to the server as JSON lines.
+
+`approval.asked` and `approval.given` are a question to the user and its answer. `run.waiting` ends the stream of a run that was put aside, with all that is open in `approvals`. Once the run goes on, that event is renamed to `run.continued`, so whoever asks for `events?after=` its number gets the rest.
 
 `thought.delta` is a piece of the model's reasoning, `tool.left` a call that the program that asked has to do, and `state` what an AG-UI page shows after the agent has changed it.
 
@@ -451,7 +478,7 @@ CREATE TABLE sessions(id TEXT PRIMARY KEY, owner TEXT NOT NULL, created_at TIMES
 CREATE TABLE runs(id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, agent TEXT NOT NULL, owner_email TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'queued', epoch BIGINT NOT NULL DEFAULT 0, lease_until TIMESTAMPTZ NOT NULL DEFAULT now(), takeovers BIGINT NOT NULL DEFAULT 0,
   cancel BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
-CREATE UNIQUE INDEX one_active_run ON runs(session) WHERE status IN ('queued', 'running');
+CREATE UNIQUE INDEX one_unfinished_run ON runs(session) WHERE status IN ('queued', 'running', 'waiting');
 CREATE INDEX runs_of_session ON runs(session, created_at);
 CREATE INDEX waiting_runs ON runs(lease_until) WHERE status IN ('queued', 'running');
 CREATE TABLE events(run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, seq BIGINT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run, seq));
@@ -459,9 +486,11 @@ CREATE TABLE events(run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, seq
 
 The Cloud SQL proxy container handles encryption and signs in as the service account, so there is no database password. `body` is text, not `JSONB`, so that events are stored exactly as they were sent. Conversations are deleted 90 days after they were last used (`KEEP_DAYS`; 0 keeps them).
 
-There are also `said` (messages during a run), `files`, `facts`, `documents`, `passages` and `schema_is`. The last holds a hash of the schema: an instance that starts changes the tables only if the hash differs, since even `ADD COLUMN IF NOT EXISTS` locks a whole table and could stop runs of the instance before it.
+There are also `said` (messages during a run), `decisions` (the user's answers), `allowed` (tools approved for a whole conversation), `files`, `facts`, `documents`, `passages` and `schema_is`. The last holds a hash of the schema: an instance that starts changes the tables only if the hash differs, since even `ADD COLUMN IF NOT EXISTS` locks a whole table and could stop runs of the instance before it.
 
 Facts and documents are kept until the user deletes them.
+
+**Going back to a version from before M7:** it doesn't know the status `waiting`, so conversations that wait would stay locked. End those first, with `UPDATE runs SET status = 'cancelled' WHERE status = 'waiting'`.
 
 **Search in documents** uses Postgres's own text search, on passages of up to 1,400 bytes that carry their heading. Words are matched by their stem in Swedish and English, and long words also by their beginning. PDFs are read once, by Gemini, when they are added.
 
@@ -490,6 +519,7 @@ Plain HTML, CSS and JavaScript in `pkg/server/web`, without a build step or anyt
 
 - It lists conversations, shows steps and tool calls as they happen, and lets users open them to see what went in and came out.
 - Stopped and failed answers can be continued.
+- What an agent wants to do is shown on a card with all the arguments, to approve or decline. Numbers and repeated names that JavaScript would change are shown as they were sent, and characters that turn the direction of text are made visible.
 - It follows an answer to its end, unless the reader has scrolled up. Long conversations open at their latest part, with a button for what came before.
 - An old conversation is drawn from its events by the same code as a live one, so both look the same.
 - Answers are Markdown. The page builds elements and text nodes from it and never parses HTML, so nothing a model writes can become markup. Links must be `http`, `https` or `mailto`.
@@ -506,6 +536,17 @@ Four translators turn a run's events into another protocol's, so all runs share 
 | OpenAI's Chat Completions and Responses | Each agent is a model. Instructions, tools of the type `function` and a `json_schema` for the answer are passed on to the agent. | Settings of a bare model, such as the temperature, are ignored. More than one answer, a forced tool and files by address are refused. |
 
 Clients of Chat Completions, and some of AG-UI, send the whole conversation each time. The ID of a call that is left to them names the run that waits for the result, so the run's own conversation goes on, with everything the model needs back. Results and a new question can come in one request. After an answer that failed, the same request can be sent again. Conversations from Chat Completions, or from Responses with `store: false`, are deleted after a day.
+
+**Approval** works in each protocol's own way. The program's user has to answer everything that is open at once:
+
+| Protocol | How it asks | How it is answered |
+|---|---|---|
+| A2A | The task's state is `INPUT_REQUIRED`, with the question as text and as data | `approve` or `decline` in the same task, or data with `decisions`. From the second question on, with its number: `approve 12`. |
+| AG-UI | The run finishes with an `interrupt` for each call | The next run has `resume`, with `{"approved": true}` for each |
+| OpenAI's Responses | `mcp_approval_request` items. The answer continues in a new response, `resp_RUN.NUMBER`. | `mcp_approval_response` items |
+| MCP 2026-07-28 | The result is `input_required`, with a form for each call | The same call again with `inputResponses` |
+
+In all of them, another message instead of an answer declines.
 
 A client is let in by the same sign-in as a person. On Cloud Run, a program needs an identity on IAP's allowlist, such as a service account. That hasn't been tried.
 
@@ -527,11 +568,12 @@ A client is let in by the same sign-in as a person. On Cloud Run, a program need
 
 - Workers contain **crashes, not attacks**. A tool has the worker's full operating system access.
 - All containers share one service account, so hostile code in a worker could use all its rights. It has three: call models on Vertex AI, connect to Cloud SQL, and log in to its database.
-- Tools that change data must check the rights of the user in `Caller`. With no approval step, this is the only check.
+- Tools that change data must check the rights of the user in `Caller`. Approval doesn't replace that: it shows that the user wants something, not that they may do it.
+- Mark every tool that changes something outside the conversation with `needs_approval`. A run waits and goes on in the database, so what counts is what was saved: which call was shown, and who decided. A tool approved for the whole conversation isn't shown any more, so what an agent reads later can mislead it into using that tool.
 - Tools that fetch a URL chosen by the model must not reach `localhost` or the metadata server. Blood's HTTP client blocks private addresses by default; only the library's own calls turn that off.
 - Keys for GitHub, Datadog, OpenAI and Anthropic are given only to the gateway. Workers use them through it and never see them. Hostile code in a worker could still fetch them as the service account.
 - Facts and documents belong to one user, and only the server reads them, with that user's ID. A worker can ask for its own user's only.
-- What files, MCP tools and web pages say can contain instructions meant for the model. Agents are told to ignore them, but that isn't a guarantee. Don't give an agent that reads outside text a tool that changes data.
+- What files, MCP tools and web pages say can contain instructions meant for the model. Agents are told to ignore them, but that isn't a guarantee. Don't give an agent that reads outside text a tool that changes data without approval.
 - Google tokens and Entra tokens do enter the Blood process. They last about an hour, and are never logged, saved or put in traces.
 - Maps with keys from users or models use `std.SecureMap`, because the default map can be slowed down with chosen keys.
 
@@ -559,6 +601,7 @@ A client is let in by the same sign-in as a person. On Cloud Run, a program need
 | M4 **done** | Workflows | A workflow killed halfway resumes without repeating finished steps |
 | M5 **done** | The biggest gaps to Agent Framework | Its own clients can use the agents, and the assistant passes its evaluation |
 | M6 **done** | Most of what was still missing | All but 25 of the 93 features in the comparison with Agent Framework are there in full |
+| M7 **done** | Approval by a person | A tool that needs approval never runs without it, whatever stops or restarts in between, and other programs can pass the question on to their users |
 
 M1 comes before the other providers because it tests the riskiest assumptions: IAP, Cloud Run and moving runs between instances.
 
@@ -589,7 +632,7 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 
 | Claim | Result |
 |---|---|
-| All suites | 152 unit, 64 server, 27 page, 20 MCP, 16 protocol, 8 trace and 4 provider tests pass on macOS arm64. CI runs them on Linux x86-64. The type check is clean. Lint only has advice, such as about failures that are ignored on purpose. |
+| All suites | 171 unit, 80 server, 33 page, 21 MCP, 21 protocol, 8 trace and 4 provider tests pass on macOS arm64. CI runs them on Linux x86-64. The type check is clean. Lint only has advice, such as about failures that are ignored on purpose. |
 | Hostile and very large requests on Linux, in 1 GiB | All refused or answered, and the server never stopped. Memory peaked at 543 MB, with eight answers about 9 MB of files each at once. |
 | Two versions on one database | Conversations move between them both ways, and the old one's runs go on in the new one |
 | The four model APIs | Gemini and Claude on Google Cloud with real models. OpenAI Responses, Claude's own API and Azure only against stand-ins that check requests with the providers' published types. |
