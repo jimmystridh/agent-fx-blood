@@ -44,14 +44,20 @@ fn hands_over(calls: [Part], results: [Part]) -> bool {
 }
 
 /// Who has the conversation after `messages`, which began with `first`.
-pub fn holder(first: str, messages: [Message]) -> str {
-    let who = first.clone()
-    for i in 1..std.num.max(messages.len, 1) {
-        for c in messages[i - 1].parts {
-            if c is .ToolCall { id, name, args } && name == HAND_OVER && succeeded(messages[i].parts, id) {
-                let asked = try std.json.decode<HandOver>(args)
-                if asked is .Ok(h) { who = h.to.clone() }
+pub fn holder(first: str, messages: [Message]) -> str { last_hand_over(messages) ?? first.clone() }
+
+/// Who got the conversation last, from the calls or from what a summary kept of them.
+fn last_hand_over(messages: [Message]) -> Option<str> {
+    let who: Option<str> = .None
+    for i in 0..messages.len {
+        for p in messages[i].parts {
+            let asked = match p {
+                .ToolCall { id, name, args } => if name == HAND_OVER && i + 1 < messages.len && succeeded(messages[i + 1].parts, id) { args.clone() } else { "" }
+                .Opaque { provider, json } => if provider == HAND_OVER { json.clone() } else { "" }
+                _ => ""
             }
+            let read = try std.json.decode<HandOver>(asked)
+            if read is .Ok(h) { who = .Some(h.to.clone()) }
         }
     }
     who

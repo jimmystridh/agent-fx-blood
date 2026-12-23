@@ -54,3 +54,17 @@ test "without a summary the whole conversation is used" {
         assert agent.Recorded.events("").any({ e => e is .StepFailed { step } && step == "summary" })
     }
 }
+
+test "a summary keeps the files, and who has the conversation" {
+    let pdf = agent.Part.File { id: "f", name: "a.pdf", media_type: "application/pdf", data: std.text.repeat("abcd", 2000000) }
+    let handed = agent.Message { role: .assistant, parts: [.ToolCall { id: "1", name: "hand_over", args: r#"{"to":"Expert"}"# }] }
+    let done = agent.Message { role: .tool, parts: [.ToolResult { id: "1", content: "ok", is_error: false }] }
+    let history = [agent.Message.user_with([pdf.clone()], "Read this"), handed, done, said(.assistant, 40), agent.Message.user("Thanks"), said(.assistant, 40)]
+    assert agent.estimated_tokens(history) < 100
+    let once = agent.with_summary(history, "They sent a PDF.", 2)
+    assert once.len() == 4 && once[0].parts[0] == pdf && once[0].text().contains("They sent a PDF.")
+    assert agent.holder("Desk", history) == "Expert" && agent.holder("Desk", once) == "Expert"
+    let twice = agent.with_summary(once, "As before.", 0)
+    assert twice.len() == 2 && twice[0].parts[0] == pdf && agent.holder("Desk", twice) == "Expert"
+    assert agent.holder("Desk", agent.with_summary([agent.Message.user("Hi"), said(.assistant, 40)], "Hi.", 0)) == "Desk"
+}

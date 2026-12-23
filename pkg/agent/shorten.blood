@@ -5,12 +5,10 @@ const SUMMARISING: str = "Below is the beginning of a conversation between a use
 const LONGEST_RESULT_TO_SUMMARISE: u64 = 2000
 /// The part of [[Config]]'s `shorten_above` that the latest messages may take up afterwards.
 const KEPT_SHARE: u64 = 5
-const TOKENS_IN_PICTURE: u64 = 1500
 const BYTES_PER_TOKEN: u64 = 4
-/// For base64 of a PDF. Its pages count both as text and as pictures.
-const PDF_BYTES_PER_TOKEN: u64 = 40
 
-/// A guess that is good enough to tell a long conversation from a short one.
+/// A guess that is good enough to tell a long conversation from a short one. Files don't count, since
+/// shortening keeps them.
 pub fn estimated_tokens(messages: [Message]) -> u64 {
     let tokens: u64 = 0
     for m in messages {
@@ -19,23 +17,28 @@ pub fn estimated_tokens(messages: [Message]) -> u64 {
                 .Text { text } => text.len() / BYTES_PER_TOKEN
                 .ToolCall { args, .. } => args.len() / BYTES_PER_TOKEN
                 .ToolResult { content, .. } => content.len() / BYTES_PER_TOKEN
-                .File { media_type, data, .. } => if media_type.starts_with("image/") { TOKENS_IN_PICTURE } else if media_type.starts_with("text/") { data.len() / BYTES_PER_TOKEN } else { data.len() / PDF_BYTES_PER_TOKEN }
-                .Opaque { .. } | .Sources { .. } => 0
+                .File { .. } | .Opaque { .. } | .Sources { .. } => 0
             }
         }
     }
     tokens
 }
 
-/// How a summary stands in for the messages it replaces.
-pub fn summary_messages(summary: str) -> Vec<Message> {
-    [Message.user("The conversation so far, in short:\n\n$summary"), Message { role: .assistant, parts: [.Text { text: "Thanks, I'll go on from there." }] }]
+/// How a summary stands in for the messages it replaces. Their files are kept, since the user may ask
+/// about them again, and so is who has the conversation. See [[holder]].
+pub fn summary_messages(summary: str, replaced: [Message]) -> Vec<Message> {
+    let files: Vec<Part> = []
+    for m in replaced { for p in m.parts { if p is .File { .. } { files.push(p.clone()) } } }
+    let answer = Message { role: .assistant, parts: [.Text { text: "Thanks, I'll go on from there." }] }
+    if last_hand_over(replaced) is .Some(to) { answer.parts.push(.Opaque { provider: HAND_OVER.clone(), json: std.json.encode(HandOver { to }) }) }
+    [Message.user_with(files, "The conversation so far, in short:\n\n$summary"), answer]
 }
 
 /// Applies an `Event.HistoryShortened` to the messages it was about.
 pub fn with_summary(history: [Message], summary: str, kept: u64) -> Vec<Message> {
-    let messages = summary_messages(summary)
-    for i in history.len.saturating_sub(kept)..history.len { messages.push(history[i].clone()) }
+    let from = history.len.saturating_sub(kept)
+    let messages = summary_messages(summary, history[0..from])
+    for i in from..history.len { messages.push(history[i].clone()) }
     messages
 }
 
