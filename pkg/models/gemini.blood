@@ -1,0 +1,174 @@
+namespace agent.models
+
+const GEMINI: str = "gemini"
+
+/// Gemini's own API on Google Cloud. `models_url` ends in `/publishers/google/models` and is plain
+/// HTTP to a local proxy that handles TLS.
+///
+/// Its web search is Google's Web Grounding for Enterprise, which doesn't log what is searched for.
+pub layer agent.Model.Gemini(models_url: str): agent.Model
+    needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+{
+    fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
+        let so_far = GeminiReply {}
+        let outcome: Result<agent.Reply, agent.ModelError> = try {
+            stream(Call { url: "$models_url/${request.model}:streamGenerateContent?alt=sse", body: gemini_body(request) }, { chunk =>
+                let text = so_far.add(chunk)
+                if !text.is_empty() { agent.Events.emit(request.step, .TextDelta { text }) }
+                Step.More
+            })?
+            so_far.finish(calls_in(request.messages))?
+        }
+        match outcome { .Ok(reply) => reply.clone(), .Err(error) => fail failure(error, so_far.text_sent) }
+    }
+}
+
+fn calls_in(messages: [agent.Message]) -> u64 {
+    let calls: u64 = 0
+    for m in messages { for p in m.parts { if p is .ToolCall { .. } { calls += 1 } } }
+    calls
+}
+
+/// Gemini signs its reasoning on the calls it makes, and refuses calls without a signature. This
+/// value is Google's own for calls that another model made.
+const NOT_SIGNED: str = "skip_thought_signature_validator"
+
+/// Results name the tool, not only the call.
+fn tool_called(messages: [agent.Message], id: str) -> str {
+    for m in messages { for p in m.parts { if p is .ToolCall { id: asked, name, .. } && asked == id { return name.clone() } } }
+    "unknown"
+}
+
+fn gemini_args(args: str) -> str {
+    let parsed = try std.json.Value.parse(args)
+    if parsed is .Ok(v) && v.is_object() { args.clone() } else { "{\"INVALID_JSON\":${quoted(args)}}" }
+}
+
+fn gemini_parts(r: agent.Request, m: agent.Message) -> str {
+    for p in m.parts { if p is .Opaque { provider, json } && provider == GEMINI { return json.clone() } }
+    let parts: Vec<str> = []
+    for p in m.parts {
+        match p {
+            .Text { text } => if !text.is_empty() { parts.push("{\"text\":${quoted(text)}}") }
+            .ToolCall { name, args, .. } => parts.push("{\"functionCall\":{\"name\":${quoted(name)},\"args\":${gemini_args(args)}},\"thoughtSignature\":\"$NOT_SIGNED\"}")
+            .ToolResult { id, content, is_error } => parts.push("{\"functionResponse\":{\"name\":${quoted(tool_called(r.messages, id))},\"response\":{\"${if is_error { "error" } else { "output" }}\":${quoted(content)}}}}")
+            .File { name, media_type, data, .. } => parts.push(if text_file(name, media_type, data) is .Some(text) { "{\"text\":${quoted(text)}}" } else { "{\"inlineData\":{\"mimeType\":${quoted(media_type)},\"data\":\"$data\"}}" })
+            .Opaque { .. } | .Sources { .. } => {}
+        }
+    }
+    std.text.join(parts, ",")
+}
+
+fn gemini_body(r: agent.Request) -> str {
+    let contents: Vec<str> = []
+    for m in r.messages {
+        let parts = gemini_parts(r, m)
+        if !parts.is_empty() { contents.push("{\"role\":\"${if m.role is .assistant { "model" } else { "user" }}\",\"parts\":[$parts]}") }
+    }
+    let functions: Vec<str> = []
+    for t in r.tools { functions.push("{\"name\":${quoted(t.name)},\"description\":${quoted(t.description)},\"parametersJsonSchema\":${t.schema}}") }
+    let tools: Vec<str> = []
+    if !functions.is_empty() { tools.push("{\"functionDeclarations\":[${std.text.join(functions, ",")}]}") }
+    if r.web_search { tools.push("{\"enterpriseWebSearch\":{}}") }
+    let system = if r.system.is_empty() { "" } else { ",\"systemInstruction\":{\"parts\":[{\"text\":${quoted(r.system)}}]}" }
+    let tool_list = if tools.is_empty() { "" } else { ",\"tools\":[${std.text.join(tools, ",")}]" }
+    let effort = if r.effort is .Some(e) { ",\"thinkingConfig\":{\"thinkingLevel\":\"${e.name()}\"}" } else { "" }
+    let format = if r.answer is .Some(schema) { ",\"responseMimeType\":\"application/json\",\"responseJsonSchema\":$schema" } else { "" }
+    "{\"contents\":[${std.text.join(contents, ",")}]$system$tool_list,\"generationConfig\":{\"maxOutputTokens\":${r.max_output_tokens}$effort$format}}"
+}
+
+/// A piece of the reply. `other` is a part that isn't plain text, exactly as it came.
+struct GeminiPiece { text: str = "", other: Option<std.json.Value> = .None }
+
+struct GeminiReply { pieces: Vec<GeminiPiece> = [], links: Vec<agent.Link> = [], marks: Vec<agent.Mark> = [], suggestions: str = "", text_sent: bool = false, finish: str = "", blocked: str = "", usage: agent.Usage = agent.Usage {} }
+
+fn is_true(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(found) { found.as_bool() ?? false } else { false } }
+
+/// Takes in one chunk and returns the text it added.
+fn GeminiReply.add(mut a: GeminiReply, chunk: std.json.Value) -> str {
+    if chunk.get_view("usageMetadata") is .Some(found) {
+        let u = found.to_owned()
+        a.usage = agent.Usage { input_tokens: number_at(u, "promptTokenCount") + number_at(u, "toolUsePromptTokenCount"), output_tokens: number_at(u, "candidatesTokenCount") + number_at(u, "thoughtsTokenCount"), cached_input_tokens: number_at(u, "cachedContentTokenCount") }
+    }
+    if chunk.get_view("promptFeedback") is .Some(f) { a.blocked = text_at(f.to_owned(), "blockReason") }
+    let .Some(candidates) = chunk.get_view("candidates") else { return "" }
+    let .Some(first) = candidates.at_view(0) else { return "" }
+    let candidate = first.to_owned()
+    let finish = text_at(candidate, "finishReason")
+    if !finish.is_empty() { a.finish = finish }
+    let added = ""
+    if candidate.get_view("content") is .Some(content) && content.get_view("parts") is .Some(parts) {
+        for i in 0..parts.len() { if parts.at_view(i) is .Some(p) { added.push(a.take_part(p.to_owned())) } }
+    }
+    if candidate.get_view("groundingMetadata") is .Some(found) { a.ground(found.to_owned()) }
+    if !added.is_empty() { a.text_sent = true }
+    added
+}
+
+fn GeminiReply.take_part(mut a: GeminiReply, part: std.json.Value) -> str {
+    let text = text_at(part, "text")
+    if part.get_view("text").is_none() || part.get_view("thoughtSignature").is_some() || is_true(part, "thought") {
+        a.pieces.push(GeminiPiece { other: .Some(part.clone()) })
+        return if is_true(part, "thought") { "" } else { text }
+    }
+    let last = a.pieces.len()
+    if last > 0 && a.pieces[last - 1].other.is_none() { a.pieces[last - 1].text.push(text) } else { a.pieces.push(GeminiPiece { text: text.clone() }) }
+    text
+}
+
+fn GeminiReply.ground(mut a: GeminiReply, g: std.json.Value) {
+    if g.get_view("searchEntryPoint") is .Some(shown) { a.suggestions = text_at(shown.to_owned(), "renderedContent") }
+    let (all_chunks, all_supports) = (g.get_view("groundingChunks"), g.get_view("groundingSupports"))
+    let .Some(chunks) = all_chunks else { return }
+    let pages: Vec<agent.Link> = []
+    for i in 0..chunks.len() {
+        let page = if chunks.at_view(i) is .Some(c) && c.get_view("web") is .Some(web) { web.to_owned() } else { std.json.Value.Null }
+        pages.push(agent.Link { title: text_at(page, "title"), url: text_at(page, "uri") })
+    }
+    let .Some(supports) = all_supports else { return }
+    for i in 0..supports.len() {
+        let .Some(found) = supports.at_view(i) else { continue }
+        let support = found.to_owned()
+        let end = if support.get_view("segment") is .Some(s) { number_at(s.to_owned(), "endIndex") } else { 0 }
+        let .Some(used) = support.get_view("groundingChunkIndices") else { continue }
+        for k in 0..used.len() {
+            let at = if used.at_view(k) is .Some(n) { n.as_u64() ?? pages.len() } else { pages.len() }
+            if at < pages.len() && !pages[at].url.is_empty() { note_page(mut a.links, mut a.marks, pages[at].title, pages[at].url, end) }
+        }
+    }
+}
+
+/// `calls_before` keeps the names of calls apart, since Gemini doesn't always name them.
+fn GeminiReply.finish(a: GeminiReply, calls_before: u64) -> agent.Reply fails { agent.ModelError } {
+    if !a.blocked.is_empty() { fail .Refused { why: "Google's safety check stopped the question (${a.blocked})" } }
+    let raw: Vec<str> = []
+    let parts: Vec<agent.Part> = []
+    let calls = calls_before
+    for p in a.pieces {
+        match p.other {
+            .None => if !p.text.is_empty() { raw.push("{\"text\":${quoted(p.text)}}"); parts.push(.Text { text: p.text.clone() }) }
+            .Some(part) => {
+                raw.push(part.encode())
+                let text = text_at(part, "text")
+                if !text.is_empty() && !is_true(part, "thought") { parts.push(.Text { text }) }
+                if part.get_view("functionCall") is .Some(found) {
+                    let call = found.to_owned()
+                    calls += 1
+                    let id = text_at(call, "id")
+                    parts.push(.ToolCall { id: if id.is_empty() { "call_$calls" } else { id }, name: text_at(call, "name"), args: if call.get_view("args") is .Some(args) { args.encode() } else { "{}" } })
+                }
+            }
+        }
+    }
+    let stop: agent.Stop = match a.finish {
+        "" => fail .Transport { why: "the stream ended early" }
+        "MAX_TOKENS" => .MaxTokens
+        "STOP" => if calls > calls_before { .ToolUse } else { .EndTurn }
+        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "OTHER" => fail .Overloaded
+        reason => fail .Refused { why: "Google's safety check stopped the reply ($reason)" }
+    }
+    let whole: Vec<agent.Part> = if raw.is_empty() { [] } else { [.Opaque { provider: GEMINI.clone(), json: std.text.join(raw, ",") }] }
+    for p in parts { whole.push(p.clone()) }
+    if !a.links.is_empty() || !a.suggestions.is_empty() { whole.push(.Sources { links: a.links.clone(), marks: a.marks.clone(), suggestions: a.suggestions.clone() }) }
+    agent.Reply { parts: whole, stop, usage: a.usage }
+}

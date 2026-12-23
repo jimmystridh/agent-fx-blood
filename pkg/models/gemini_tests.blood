@@ -1,0 +1,90 @@
+namespace agent.models_tests
+
+// Recorded from gemini-3.8-flash on Google Cloud's EU endpoint, with signatures and addresses shortened.
+fn gemini_calls() -> Vec<str> { [
+    r#"{"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "current", "args": {"city": "Oslo"}, "id": "call_3796403689958762630"}, "thoughtSignature": "sig+/=="}]}}], "usageMetadata": {"trafficType": "ON_DEMAND"}, "modelVersion": "gemini-3.8-flash"}"#
+    r#"{"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "current", "args": {"city": "Bergen"}, "id": "call_3796403689958763659"}}]}}], "usageMetadata": {"trafficType": "ON_DEMAND"}, "modelVersion": "gemini-3.8-flash"}"#
+    r#"{"candidates": [{"content": {"role": "model", "parts": [{"text": ""}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 24, "candidatesTokenCount": 30, "totalTokenCount": 54, "trafficType": "ON_DEMAND", "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 24}], "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 30}]}, "modelVersion": "gemini-3.8-flash"}"#
+] }
+
+fn gemini_search() -> Vec<str> { [
+    r#"{"candidates": [{"content": {"role": "model", "parts": [{"text": "The newest stable feature release of Python is Python 3.15 (specifically version 3.1"}]}}], "usageMetadata": {"trafficType": "ON_DEMAND"}, "modelVersion": "gemini-3.8-flash"}"#
+    r#"{"candidates": [{"content": {"role": "model", "parts": [{"text": "5.3), which initially launched in October 2026"}]}}], "usageMetadata": {"trafficType": "ON_DEMAND"}, "modelVersion": "gemini-3.8-flash"}"#
+    r#"{"candidates": [{"content": {"role": "model", "parts": [{"text": ". Its predecessor, Python 3.14, was released in October 2025 and introduced major features"}]}}], "usageMetadata": {"trafficType": "ON_DEMAND"}, "modelVersion": "gemini-3.8-flash"}"#
+    r#"{"candidates": [{"content": {"role": "model", "parts": [{"text": " such as official support for free-threaded CPython and template string literals"}]}}], "usageMetadata": {"trafficType": "ON_DEMAND"}, "modelVersion": "gemini-3.8-flash"}"#
+    r#"{"candidates": [{"content": {"role": "model", "parts": [{"text": "."}]}}], "usageMetadata": {"trafficType": "ON_DEMAND"}, "modelVersion": "gemini-3.8-flash"}"#
+    r#"{"candidates": [{"content": {"role": "model", "parts": [{"text": "", "thoughtSignature": "sig+/=="}]}, "finishReason": "STOP", "groundingMetadata": {"webSearchQueries": ["python 3 latest stable release site python org", "python release schedule python org"], "searchEntryPoint": {"renderedContent": "<style>.chip{}</style><a class=\"chip\" href=\"https://www.google.com/search?q=python\">python</a>"}, "groundingChunks": [{"web": {"uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/1", "title": "python.org", "domain": "python.org"}}, {"web": {"uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/2", "title": "python.org", "domain": "python.org"}}, {"web": {"uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/3", "title": "python.org", "domain": "python.org"}}, {"web": {"uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/4", "title": "python.org", "domain": "python.org"}}], "groundingSupports": [{"segment": {"endIndex": 130, "text": "The newest stable feature release of Python is Python 3.15 (specifically version 3.15.3), which initially launched in October 2026"}, "groundingChunkIndices": [0, 1]}, {"segment": {"startIndex": 132, "endIndex": 300, "text": "Its predecessor, Python 3.14, was released in October 2025 and introduced major features such as official support for free-threaded CPython and template string literals"}, "groundingChunkIndices": [2, 3]}]}}], "usageMetadata": {"promptTokenCount": 62, "candidatesTokenCount": 100, "totalTokenCount": 630, "trafficType": "ON_DEMAND", "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 62}], "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 100}], "thoughtsTokenCount": 468}, "modelVersion": "gemini-3.8-flash"}"#
+] }
+
+fn read_gemini(chunks: Vec<str>) -> agent.models.GeminiReply fails { std.json.Bad } {
+    let a = agent.models.GeminiReply {}
+    for c in chunks { let _ = a.add(std.json.Value.parse(c)?) }
+    a
+}
+
+fn gemini_request(messages: Vec<agent.Message>) -> std.json.Value fails { std.json.Bad } {
+    let tool = agent.ToolSpec { name: "current", description: "Current temperature", schema: "{\"type\":\"object\"}" }
+    std.json.Value.parse(agent.models.gemini_body(agent.Request { model: "gemini-3.8-flash", system: "Be \"brief\".", messages: messages.clone(), tools: [tool], max_output_tokens: 100, effort: .Some(.low), web_search: true }))?
+}
+
+fn parts_of(body: std.json.Value, message: u64) -> std.json.Value fails { std.NotFound } { body.get("contents")?.at(message)?.get("parts")? }
+
+test "Gemini's tool calls are read, and go back with their signatures" {
+    let reply = read_gemini(gemini_calls())?.finish(0)?
+    assert reply.stop is .ToolUse
+    assert reply.parts.len() == 3
+    assert reply.parts[1] is .ToolCall { id, name, args } && id == "call_3796403689958762630" && name == "current" && args.contains("Oslo")
+    assert reply.parts[2] is .ToolCall { args, .. } && args.contains("Bergen")
+    assert reply.usage.input_tokens == 24 && reply.usage.output_tokens == 30
+    let results = agent.Message { role: .tool, parts: [.ToolResult { id: "call_3796403689958762630", content: "4", is_error: false }, .ToolResult { id: "call_3796403689958763659", content: "no reply", is_error: true }] }
+    let body = gemini_request([agent.Message.user("Temperature?"), agent.Message { role: .assistant, parts: reply.parts }, results])?
+    let calls = parts_of(body, 1)?
+    assert calls.at(0)?.get("thoughtSignature")?.as_str() == .Some("sig+/==")
+    assert calls.at(0)?.get("functionCall")?.get("args")?.get("city")?.as_str() == .Some("Oslo")
+    let given = parts_of(body, 2)?
+    assert given.at(0)?.get("functionResponse")?.get("name")?.as_str() == .Some("current")
+    assert given.at(0)?.get("functionResponse")?.get("response")?.get("output")?.as_str() == .Some("4")
+    assert given.at(1)?.get("functionResponse")?.get("response")?.get("error")?.as_str() == .Some("no reply")
+}
+
+test "Gemini's web sources are kept with the text they support" {
+    let a = read_gemini(gemini_search())?
+    assert a.text_sent
+    let reply = a.finish(0)?
+    assert reply.stop is .EndTurn
+    let said = agent.Message { role: .assistant, parts: reply.parts.clone() }
+    assert said.text().starts_with("The newest stable feature release of Python is Python 3.15 (specifically version 3.15.3)")
+    let .Sources { links, marks, suggestions } = reply.parts[reply.parts.len() - 1] else { assert false; return }
+    assert suggestions.contains("class=\"chip\"")
+    assert !links.is_empty() && !marks.is_empty()
+    for m in marks { assert m.link < links.len() && m.end <= said.text().len() }
+    assert links.all({ l => l.title == "python.org" && l.url.starts_with("https://") })
+}
+
+test "a request to Gemini offers web search and takes over another model's calls" {
+    let body = gemini_request([
+        agent.Message.user_with([.File { id: "f1", name: "a.png", media_type: "image/png", data: "AAAA" }, .File { id: "f2", name: "å.txt", media_type: "text/plain", data: "aGVq" }, .File { id: "f3", name: "gone.pdf", media_type: "application/pdf", data: "" }], "What is this?")
+        agent.Message { role: .assistant, parts: [.Opaque { provider: "anthropic", json: "{}" }, .ToolCall { id: "toolu_1", name: "current", args: "not json" }] }
+    ])?
+    assert body.get("tools")?.at(1)?.get("enterpriseWebSearch")?.is_object()
+    assert body.get("generationConfig")?.get("thinkingConfig")?.get("thinkingLevel")?.as_str() == .Some("low")
+    let asked = parts_of(body, 0)?
+    assert asked.at(0)?.get("inlineData")?.get("mimeType")?.as_str() == .Some("image/png")
+    assert (asked.at(1)?.get("text")?.as_str() ?? "").contains("hej")
+    assert (asked.at(2)?.get("text")?.as_str() ?? "").contains("no longer available")
+    assert asked.at(3)?.get("text")?.as_str() == .Some("What is this?")
+    let call = parts_of(body, 1)?.at(0)?
+    assert call.get("thoughtSignature")?.as_str() == .Some("skip_thought_signature_validator")
+    assert call.get("functionCall")?.get("args")?.get("INVALID_JSON")?.as_str() == .Some("not json")
+}
+
+test "Gemini's refusals and broken replies are told apart" {
+    let blocked = read_gemini([r#"{"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}}"#])?
+    assert (try blocked.finish(0)) is .Err(.Refused { .. })
+    let stopped = read_gemini([r#"{"candidates": [{"content": {"parts": [{"text": "I"}]}, "finishReason": "SAFETY"}]}"#])?
+    assert (try stopped.finish(0)) is .Err(.Refused { .. })
+    let malformed = read_gemini([r#"{"candidates": [{"finishReason": "MALFORMED_FUNCTION_CALL"}]}"#])?
+    assert (try malformed.finish(0)) is .Err(.Overloaded)
+    let cut = read_gemini([r#"{"candidates": [{"content": {"parts": [{"text": "I"}]}}]}"#])?
+    assert (try cut.finish(0)) is .Err(.Transport { .. })
+}

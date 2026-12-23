@@ -6,6 +6,7 @@ pub layer agent.Model.OpenAiChat(url: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
+        if request.web_search { fail failure(.BadRequest { why: NO_WEB_SEARCH.clone() }, false) }
         let so_far = ChatReply {}
         let outcome: Result<agent.Reply, agent.ModelError> = try {
             stream(Call { url: url.clone(), body: chat_body(request) }, { chunk =>

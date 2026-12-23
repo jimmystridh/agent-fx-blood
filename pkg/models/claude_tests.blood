@@ -114,3 +114,11 @@ test "Claude's failures become errors the agent can act on" {
     assert short is .Err(e) && e is .Transport { .. }
     assert agent.models.error_for(400, .None, r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 1000001 tokens > 1000000 maximum"}}"#) == agent.ModelError.ContextTooLong
 }
+
+test "pictures, PDFs and text files reach Claude in its own form" {
+    let files: Vec<agent.Part> = [.File { id: "1", name: "a.png", media_type: "image/png", data: "AAAA" }, .File { id: "2", name: "b.pdf", media_type: "application/pdf", data: "BBBB" }, .File { id: "3", name: "c.csv", media_type: "text/csv", data: "aGVq" }]
+    let content = claude_request([agent.Message.user_with(files, "")], [])?.get("messages")?.at(0)?.get("content")?
+    assert content.at(0)?.get("type")?.as_str() == .Some("image") && content.at(0)?.get("source")?.get("data")?.as_str() == .Some("AAAA")
+    assert content.at(1)?.get("type")?.as_str() == .Some("document") && content.at(1)?.get("source")?.get("media_type")?.as_str() == .Some("application/pdf")
+    assert content.at(2)?.get("text")?.as_str() == .Some("<file name=\"c.csv\">\nhej\n</file>")
+}

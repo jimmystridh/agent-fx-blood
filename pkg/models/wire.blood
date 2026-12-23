@@ -53,6 +53,28 @@ fn stream(call: Call, take: (std.json.Value) -> Step)
     if failure is .Some(error) { fail error.clone() }
 }
 
+/// A text file as part of the message. Pictures and PDFs have forms of their own in every API.
+fn text_file(name: str, media_type: str, data: str) -> Option<str> {
+    if data.is_empty() { return .Some("[The file $name is no longer available.]") }
+    if !media_type.starts_with("text/") && media_type != "application/json" { return .None }
+    let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)
+    let text = if bytes is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+    .Some("<file name=${quoted(name)}>\n$text\n</file>")
+}
+
+fn data_url(media_type: str, data: str) -> str { "data:$media_type;base64,$data" }
+
+fn is_picture(media_type: str) -> bool { media_type.starts_with("image/") }
+
+/// Notes that the text up to `end` relies on a page, which is listed once however often it's cited.
+fn note_page(mut links: Vec<agent.Link>, mut marks: Vec<agent.Mark>, title: str, url: str, end: u64) {
+    let at = links.find_index({ l => l.url == url }) ?? links.len()
+    if at == links.len() { links.push(agent.Link { title: title.clone(), url: url.clone() }) }
+    if !marks.any({ m => m.end == end && m.link == at }) { marks.push(agent.Mark { end, link: at }) }
+}
+
+const NO_WEB_SEARCH: str = "this model can't search the web here"
+
 fn quoted(s: str) -> str { std.json.encode(s) }
 
 fn text_at(v: std.json.Value, key: str) -> str {

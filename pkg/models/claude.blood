@@ -8,6 +8,7 @@ pub layer agent.Model.ClaudeOnGoogle(models_url: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
+        if request.web_search { fail failure(.BadRequest { why: NO_WEB_SEARCH.clone() }, false) }
         let headers: Vec<(str, str)> = [("anthropic-beta", THINKING_CONTROLS)]
         ask_claude(request.step, Call { url: "$models_url/${request.model}:streamRawPredict", headers, body: claude_body(request, "\"anthropic_version\":\"vertex-2023-10-16\"") })?
     }
@@ -19,6 +20,7 @@ pub layer agent.Model.Claude(url: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
+        if request.web_search { fail failure(.BadRequest { why: NO_WEB_SEARCH.clone() }, false) }
         let headers: Vec<(str, str)> = [("anthropic-version", "2026-10-21"), ("anthropic-beta", THINKING_CONTROLS)]
         ask_claude(request.step, Call { url: url.clone(), headers, body: claude_body(request, "\"model\":${quoted(request.model)}") })?
     }
@@ -67,6 +69,11 @@ fn claude_block(p: agent.Part) -> Option<str> {
         .ToolCall { id, name, args } => .Some("{\"type\":\"tool_use\",\"id\":${quoted(claude_id(id))},\"name\":${quoted(name)},\"input\":${claude_input(args)}}")
         .ToolResult { id, content, is_error } => .Some("{\"type\":\"tool_result\",\"tool_use_id\":${quoted(claude_id(id))},\"content\":${quoted(content)},\"is_error\":$is_error}")
         .Opaque { provider, json } => if provider == CLAUDE { .Some(json.clone()) } else { .None }
+        .File { name, media_type, data, .. } => .Some(if text_file(name, media_type, data) is .Some(text) { "{\"type\":\"text\",\"text\":${quoted(text)}}" } else {
+            let kind = if is_picture(media_type) { "image" } else { "document" }
+            "{\"type\":\"$kind\",\"source\":{\"type\":\"base64\",\"media_type\":${quoted(media_type)},\"data\":\"$data\"}}"
+        })
+        .Sources { .. } => .None
     }
 }
 

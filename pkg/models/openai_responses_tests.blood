@@ -70,3 +70,15 @@ test "Responses failures become errors the agent can act on" {
     let r = try read_response([response_answer()[0].clone()])?.finish()
     assert r is .Err(e) && e is .Transport { .. }
 }
+
+test "files and web search follow OpenAI's Responses format, and citations are kept" {
+    let files: Vec<agent.Part> = [.File { id: "1", name: "a.png", media_type: "image/png", data: "AAAA" }, .File { id: "2", name: "b.pdf", media_type: "application/pdf", data: "BBBB" }]
+    let body = std.json.Value.parse(agent.models.responses_body(agent.Request { model: "m", system: "", messages: [agent.Message.user_with(files, "What?")], tools: [], max_output_tokens: 100, web_search: true }))?
+    assert body.get("tools")?.at(0)?.get("type")?.as_str() == .Some("web_search")
+    assert body.get("input")?.at(0)?.get("content")?.at(0)?.get("image_url")?.as_str() == .Some("data:image/png;base64,AAAA")
+    assert body.get("input")?.at(1)?.get("content")?.at(0)?.get("file_data")?.as_str() == .Some("data:application/pdf;base64,BBBB")
+    let a = agent.models.ResponseReply { status: "completed" }
+    a.keep(std.json.Value.parse(r#"{"type":"message","content":[{"type":"output_text","text":"Räv. Ok","annotations":[{"type":"url_citation","url":"https://a.example","title":"A","start_index":0,"end_index":4}]}]}"#)?)
+    let reply = a.finish()?
+    assert reply.parts[reply.parts.len() - 1] is .Sources { links, marks, .. } && links[0].title == "A" && marks[0].end == 5
+}

@@ -112,3 +112,13 @@ test "status codes become errors the agent can act on" {
     assert agent.models.error_for(400, .None, r#"[{"error":{"code":400,"message":"Function call is missing a thought_signature"}}]"#) == agent.ModelError.BadRequest { why: "Function call is missing a thought_signature" }
     assert agent.models.error_for(400, .None, r#"{"error":{"message":"The input token count exceeds the maximum"}}"#) == agent.ModelError.ContextTooLong
 }
+
+test "files follow the Chat Completions format, and plain text stays plain" {
+    let files: Vec<agent.Part> = [.File { id: "1", name: "a.png", media_type: "image/png", data: "AAAA" }, .File { id: "2", name: "b.pdf", media_type: "application/pdf", data: "BBBB" }]
+    let body = std.json.Value.parse(agent.models.chat_body(request([agent.Message.user("Hi"), agent.Message.user_with(files, "What?")], [])))?
+    assert body.get("messages")?.at(1)?.get("content")?.as_str() == .Some("Hi")
+    let content = body.get("messages")?.at(2)?.get("content")?
+    assert content.at(0)?.get("image_url")?.get("url")?.as_str() == .Some("data:image/png;base64,AAAA")
+    assert content.at(1)?.get("file")?.get("filename")?.as_str() == .Some("b.pdf")
+    assert content.at(2)?.get("text")?.as_str() == .Some("What?")
+}

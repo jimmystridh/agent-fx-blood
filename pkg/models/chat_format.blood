@@ -36,9 +36,23 @@ fn assistant_message(m: agent.Message) -> str {
     with_extra("{\"role\":\"assistant\",\"content\":$content$tool_calls}", attachment_for(m.parts, ""))
 }
 
+/// Plain text if there are no files, since not every server knows the longer form.
+fn chat_content(m: agent.Message) -> str {
+    let parts: Vec<str> = []
+    for p in m.parts {
+        if p is .Text { text } { parts.push("{\"type\":\"text\",\"text\":${quoted(text)}}") }
+        if p is .File { name, media_type, data, .. } {
+            parts.push(if text_file(name, media_type, data) is .Some(text) { "{\"type\":\"text\",\"text\":${quoted(text)}}" }
+                else if is_picture(media_type) { "{\"type\":\"image_url\",\"image_url\":{\"url\":\"${data_url(media_type, data)}\"}}" }
+                else { "{\"type\":\"file\",\"file\":{\"filename\":${quoted(name)},\"file_data\":\"${data_url(media_type, data)}\"}}" })
+        }
+    }
+    if m.parts.any({ p => p is .File { .. } }) { "[${std.text.join(parts, ",")}]" } else { quoted(m.text()) }
+}
+
 fn push_message(mut out: Vec<str>, m: agent.Message) {
     match m.role {
-        .user => out.push("{\"role\":\"user\",\"content\":${quoted(m.text())}}"),
+        .user => out.push("{\"role\":\"user\",\"content\":${chat_content(m)}}"),
         .assistant => out.push(assistant_message(m)),
         .tool => {
             for p in m.parts {
