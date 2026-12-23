@@ -1,0 +1,165 @@
+namespace agent
+
+/// Leads from one node of a [[Graph]] to another. With `when`, only what was sent with that choice
+/// goes this way.
+@derive(std.Json, Eq, Show)
+pub struct Edge { from: str, to: str, when: str = "" }
+
+/// A workflow as nodes and the ways between them. It holds only names, so it can be checked, drawn
+/// and tested without running anything. What each node does is up to [[Nodes]].
+@derive(std.Json, Eq, Show)
+pub struct Graph {
+    start: str
+    edges: Vec<Edge>
+    /// Nodes that wait until every node that leads to them has sent something.
+    joins: Vec<str> = []
+    /// Graphs may go in circles, until this many nodes have worked.
+    most_visits: u64 = 100
+    /// Comes before the name of every step, to tell the steps of a graph inside another one apart.
+    prefix: str = ""
+}
+
+/// One node's turn. `inputs` holds one message, or for a node that joins, one from each node before
+/// it in the order of the graph's edges.
+@derive(Eq, Show)
+pub struct Visit { step: str, node: str, inputs: Vec<str> }
+
+/// What a node sends on. `choice` decides between ways that have a `when`.
+@derive(std.Json, Eq, Show)
+pub struct Sent { text: str, choice: str = "" }
+
+/// Does what the nodes of a graph are for. Each should do its work in the step it is given, usually
+/// with [[ask]] or [[step]], so that a resumed run repeats nothing. A node that is visited again gets
+/// a new step: `check/1`, `check/2`.
+pub shareable service Nodes { fn visit(v: Visit) -> Sent fails { RunError } }
+
+/// What came out at a node that nothing followed.
+@derive(std.Json, Eq, Show)
+pub struct Output { node: str, text: str }
+
+/// Every node after the one before it.
+pub fn Graph.chain(nodes: Vec<str>) -> Graph {
+    let edges: Vec<Edge> = []
+    for i in 1..std.num.max(nodes.len(), 1) { edges.push(Edge { from: nodes[i - 1].clone(), to: nodes[i].clone() }) }
+    Graph { start: if nodes.is_empty() { "" } else { nodes[0].clone() }, edges }
+}
+
+/// `first`, then all of `side_by_side` at the same time, then `last` with what they all sent.
+pub fn Graph.side_by_side(first: str, side_by_side: Vec<str>, last: str) -> Graph {
+    let edges: Vec<Edge> = []
+    for n in side_by_side { edges.push(Edge { from: first.clone(), to: n.clone() }) }
+    for n in side_by_side { edges.push(Edge { from: n.clone(), to: last.clone() }) }
+    Graph { start: first.clone(), edges, joins: [last.clone()] }
+}
+
+pub fn Graph.nodes(g: Graph) -> Vec<str> {
+    let all: Vec<str> = [g.start.clone()]
+    for e in g.edges {
+        if !all.contains(e.from) { all.push(e.from.clone()) }
+        if !all.contains(e.to) { all.push(e.to.clone()) }
+    }
+    all
+}
+
+/// What is wrong with the graph, or nothing.
+pub fn Graph.problem(g: Graph) -> Option<str> {
+    if g.start.is_empty() { return .Some("it has no start") }
+    let reached: Vec<str> = [g.start.clone()]
+    let next: u64 = 0
+    while next < reached.len() {
+        for e in g.edges { if e.from == reached[next] && !reached.contains(e.to) { reached.push(e.to.clone()) } }
+        next += 1
+    }
+    for n in g.nodes() {
+        if n.is_empty() || n.contains("/") { return .Some("\"$n\" can't be the name of a node") }
+        if !reached.contains(n) { return .Some("nothing leads to $n") }
+    }
+    for n in g.joins {
+        if !g.edges.any({ e => e.to == n }) { return .Some("nothing leads to $n, which waits for all before it") }
+        if g.edges.any({ e => e.to == n && !e.when.is_empty() }) { return .Some("$n waits for all before it, so a way to it can't depend on a choice") }
+    }
+    for i in 0..g.edges.len() {
+        for j in 0..i { if g.edges[i] == g.edges[j] { return .Some("there are two of the same way from ${g.edges[i].from} to ${g.edges[i].to}") } }
+    }
+    .None
+}
+
+fn drawn(text: str) -> str { text.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace("\n", " ") }
+
+fn place(nodes: Vec<str>, node: str) -> u64 { nodes.find_index({ n => n == node }) ?? 0 }
+
+/// The graph as a Mermaid diagram, which GitHub and many editors draw.
+pub fn Graph.mermaid(g: Graph) -> str {
+    let nodes = g.nodes()
+    let out = "flowchart TD\n"
+    for i in 0..nodes.len() {
+        let label = drawn(nodes[i])
+        out.push(if nodes[i] == g.start { "  n$i([\"$label\"])\n" } else if g.joins.contains(nodes[i]) { "  n$i{{\"$label\"}}\n" } else { "  n$i[\"$label\"]\n" })
+    }
+    for e in g.edges { out.push("  n${place(nodes, e.from)} -->${if e.when.is_empty() { "" } else { "|\"${drawn(e.when)}\"|" }} n${place(nodes, e.to)}\n") }
+    out
+}
+
+/// A message on its way to a node.
+struct Parcel { edge: u64, to: str, text: str }
+
+/// Runs a graph, and returns what came out where it ended. In each round, every node with a message
+/// works at the same time as the others, and what they send arrives in the next round.
+pub fn run_graph(g: Graph, input: str) -> Vec<Output> needs { Nodes, std.tasks.Tasks } fails { RunError } {
+    if g.problem() is .Some(why) { fail .BadGraph { why } }
+    let visited: std.Map<str, u64> = std.Map.new()
+    let outputs: Vec<Output> = []
+    let parcels: Vec<Parcel> = [Parcel { edge: 0, to: g.start.clone(), text: input.clone() }]
+    let visits_left = g.most_visits
+    while true {
+        let visits = g.next_visits(mut parcels, mut visited)
+        if visits.is_empty() { break }
+        if visits.len() > visits_left { fail .TooManyTurns { limit: g.most_visits } }
+        visits_left -= visits.len()
+        let sent = std.tasks.for_n_bounded(visits.len(), 8, { i => try Nodes.visit(visits[i]) })
+        for i in 0..visits.len() {
+            let s = match sent[i] { .Ok(s) => s.clone(), .Err(e) => fail e.clone() }
+            let went = false
+            for at in 0..g.edges.len() {
+                let e = g.edges[at]
+                if e.from == visits[i].node && (e.when.is_empty() || e.when == s.choice) {
+                    parcels.push(Parcel { edge: at, to: e.to.clone(), text: s.text.clone() })
+                    went = true
+                }
+            }
+            if !went { outputs.push(Output { node: visits[i].node.clone(), text: s.text.clone() }) }
+        }
+    }
+    outputs
+}
+
+/// Takes the parcels of the nodes that can work now, and leaves those of nodes that still wait.
+fn Graph.next_visits(g: Graph, mut parcels: Vec<Parcel>, mut visited: std.Map<str, u64>) -> Vec<Visit> {
+    let all: Vec<Visit> = []
+    for node in g.nodes() {
+        let own = parcels.filter({ p => p.to == node })
+        if own.is_empty() { continue }
+        let rest = parcels.filter({ p => p.to != node })
+        if g.joins.contains(node) {
+            let inputs: Vec<str> = []
+            let used: Vec<u64> = []
+            for at in 0..g.edges.len() {
+                if g.edges[at].to != node { continue }
+                for i in 0..own.len() { if own[i].edge == at { inputs.push(own[i].text.clone()); used.push(i); break } }
+            }
+            if inputs.len() < g.edges.filter({ e => e.to == node }).len() { continue }
+            for i in 0..own.len() { if !used.contains(i) { rest.push(own[i].clone()) } }
+            all.push(g.visit(node, inputs, mut visited))
+        } else {
+            for p in own { all.push(g.visit(node, [p.text.clone()], mut visited)) }
+        }
+        parcels = rest
+    }
+    all
+}
+
+fn Graph.visit(g: Graph, node: str, inputs: Vec<str>, mut visited: std.Map<str, u64>) -> Visit {
+    let n = (visited.lookup(node) ?? 0) + 1
+    visited.insert(node.clone(), n)
+    Visit { step: "${g.prefix}$node/$n", node: node.clone(), inputs: inputs.clone() }
+}

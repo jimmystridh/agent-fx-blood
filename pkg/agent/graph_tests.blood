@@ -1,0 +1,91 @@
+namespace agent.graph_tests
+
+fn way(from: str, to: str, when: str = "") -> agent.Edge { agent.Edge { from: from.clone(), to: to.clone(), when: when.clone() } }
+
+/// Adds the node's name to what it gets. `check` is content once it has seen three drafts.
+layer agent.Nodes.Trail: agent.Nodes needs { agent.Steps, agent.Events } {
+    fn visit(v: agent.Visit) -> agent.Sent fails { agent.RunError } {
+        agent.step<agent.Sent>(v.step, { =>
+            let text = "${std.text.join(v.inputs, "+")}>${v.node}"
+            agent.Sent { text, choice: if v.node == "check" && !v.step.ends_with("/3") { "again" } else { "good" } }
+        })?
+    }
+}
+
+/// Runs a graph of its own in the node `b`.
+layer agent.Nodes.Outer: agent.Nodes needs { agent.Nodes, std.tasks.Tasks } {
+    fn visit(v: agent.Visit) -> agent.Sent fails { agent.RunError } {
+        if v.node != "b" { return agent.Nodes.visit(v)? }
+        let inner = agent.Graph.chain(["a"])
+        inner.prefix = "${v.step}/"
+        agent.Sent { text: agent.run_graph(inner, v.inputs[0])?[0].text.clone() }
+    }
+}
+
+fn outcome(g: agent.Graph, input: str, before: agent.Progress) -> str needs { agent.Events, std.tasks.Tasks } {
+    provide { agent.Steps.Of(before), agent.Nodes.Trail } {
+        let ran = try agent.run_graph(g, input)
+        match ran {
+            .Ok(out) => std.text.join(out.map({ o => "${o.node}: ${o.text}" }), " | ")
+            .Err(e) => std.text.show(e)
+        }
+    }
+}
+
+test "messages follow the ways between the nodes" {
+    provide { std.tasks.PoolTasks, agent.Events.Record } {
+        assert outcome(agent.Graph.chain(["a", "b", "c"]), "x", agent.Progress { added: [] }) == "c: x>a>b>c"
+        assert outcome(agent.Graph.side_by_side("a", ["b", "c"], "d"), "x", agent.Progress { added: [] }) == "d: x>a>b+x>a>c>d"
+        assert outcome(agent.Graph.chain(["a"]), "x", agent.Progress { added: [] }) == "a: x>a"
+    }
+}
+
+fn drafts() -> agent.Graph { agent.Graph { start: "draft", edges: [way("draft", "check"), way("check", "draft", "again"), way("check", "send", "good")] } }
+
+test "a choice decides the way, also in circles" {
+    provide { std.tasks.PoolTasks, agent.Events.Record } {
+        assert outcome(drafts(), "x", agent.Progress { added: [] }) == "send: x>draft>check>draft>check>draft>check>send"
+        let short = drafts()
+        short.most_visits = 5
+        assert outcome(short, "x", agent.Progress { added: [] }).contains("TooManyTurns")
+    }
+}
+
+test "a node that joins waits for the longest way" {
+    provide { std.tasks.PoolTasks, agent.Events.Record } {
+        let g = agent.Graph { start: "a", edges: [way("a", "b"), way("b", "c"), way("a", "d"), way("c", "d")], joins: ["d"] }
+        assert outcome(g, "x", agent.Progress { added: [] }) == "d: x>a+x>a>b>c>d"
+    }
+}
+
+test "a resumed graph repeats no finished node" {
+    provide { std.tasks.PoolTasks, agent.Events.Record } {
+        let done = agent.StepProgress { step: "a/1", result: .Some("{\"text\":\"saved\",\"choice\":\"\"}") }
+        assert outcome(agent.Graph.chain(["a", "b"]), "x", agent.Progress { added: [], steps: [done] }) == "b: saved>b"
+    }
+}
+
+test "a graph can be part of another one's step names" {
+    provide { std.tasks.PoolTasks, agent.Events.Record, agent.Steps.Of(agent.Progress { added: [] }), agent.Nodes.Trail, agent.Nodes.Outer } {
+        let out = agent.run_graph(agent.Graph.chain(["a", "b"]), "x")?
+        assert out == [agent.Output { node: "b", text: "x>a>a" }]
+    }
+}
+
+test "a graph that can't work is refused before it starts" {
+    assert drafts().problem() is .None
+    assert agent.Graph { start: "", edges: [] }.problem() == .Some("it has no start")
+    assert agent.Graph { start: "a", edges: [way("b", "c")] }.problem() == .Some("nothing leads to b")
+    assert agent.Graph { start: "a", edges: [way("a", "b/c")] }.problem() == .Some("\"b/c\" can't be the name of a node")
+    assert agent.Graph { start: "a", edges: [way("a", "b"), way("a", "b")] }.problem() == .Some("there are two of the same way from a to b")
+    assert agent.Graph { start: "a", edges: [way("a", "b", "yes")], joins: ["b"] }.problem() == .Some("b waits for all before it, so a way to it can't depend on a choice")
+    assert agent.Graph { start: "a", edges: [], joins: ["a"] }.problem() == .Some("nothing leads to a, which waits for all before it")
+}
+
+test "a graph can be drawn" {
+    let g = drafts()
+    g.edges.push(way("send", "file \"it\""))
+    g.edges.push(way("draft", "file \"it\""))
+    g.joins = ["file \"it\""]
+    assert g.mermaid() == "flowchart TD\n  n0([\"draft\"])\n  n1[\"check\"]\n  n2[\"send\"]\n  n3{{\"file &quot;it&quot;\"}}\n  n0 --> n1\n  n1 -->|\"again\"| n0\n  n1 -->|\"good\"| n2\n  n2 --> n3\n  n0 --> n3\n"
+}

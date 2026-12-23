@@ -43,6 +43,8 @@ pub enum RunError {
     CutOff
     DuplicateTool { name: str }
     UnknownAgent { name: str }
+    /// A workflow's graph can't be run. See [[Graph.problem]].
+    BadGraph { why: str }
     /// Two steps of a workflow have the same name, or one has none.
     RepeatedStep { step: str }
     /// The model's answer, or a saved one, doesn't have the type that the workflow asked for.

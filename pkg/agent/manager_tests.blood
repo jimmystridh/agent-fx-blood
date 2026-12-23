@@ -1,0 +1,52 @@
+namespace agent.manager_tests
+
+const TEAM: Vec<agent.Colleague> = [agent.Colleague { name: "Ann", about: "looks things up" }, agent.Colleague { name: "Bo", about: "counts" }]
+
+layer agent.Crew.Echo: agent.Crew needs { agent.Steps } {
+    fn work(step: str, who: str, task: str) -> str fails { agent.RunError } {
+        if task == "fail" { fail .CutOff }
+        let _ = agent.Steps.begin(step)?
+        "$who did $task"
+    }
+}
+
+fn job(who: str, task: str) -> str { "{\"who\":\"$who\",\"task\":\"$task\"}" }
+fn plan(jobs: str) -> agent.ScriptStep { agent.ScriptStep.say("{\"missing\":[],\"steps\":[\"look\"],\"assignments\":[$jobs]}") }
+priv fn review(is_done: bool, is_progress: bool, jobs: str) -> agent.ScriptStep { agent.ScriptStep.say("{\"state\":\"s\",\"is_done\":$is_done,\"is_progress\":$is_progress,\"assignments\":[$jobs]}") }
+
+/// The reports, in short, and how many steps were begun.
+fn managed(move replies: Vec<agent.ScriptStep>, limits: agent.ManagerLimits) -> str needs { std.tasks.Tasks } fails { agent.RunError } {
+    provide { agent.Events.Ignore, agent.Toolbox.Empty, agent.Steps.Of(agent.Progress { added: [] }), agent.Crew.Echo, agent.Model.Script(move replies) } {
+        let reports = agent.manage(agent.Config { model: "m" }, "Why?", TEAM, limits)?
+        let all: Vec<str> = []
+        for r in reports { all.push(r.text.split("]\n")[1].clone()) }
+        std.text.join(all, ", ")
+    }
+}
+
+test "a manager gives out work until it is done" {
+    provide { std.tasks.PoolTasks } {
+        let two = "${job("Ann", "a")},${job("Bo", "b")}"
+        assert managed([plan(two), review(false, true, job("Bo", "c")), review(true, true, "")], agent.ManagerLimits {})? == "Ann did a, Bo did b, Bo did c"
+    }
+}
+
+test "a manager who gets stuck makes a new plan, and gives up after that" {
+    provide { std.tasks.PoolTasks } {
+        let again: Vec<agent.ScriptStep> = [plan(job("Ann", "a")), review(false, false, job("Ann", "b")), review(false, false, job("Ann", "x")), plan(job("Bo", "c")), review(false, true, "")]
+        assert managed(move again, agent.ManagerLimits {})? == "Ann did a, Ann did b, Bo did c"
+    }
+}
+
+test "failures and unknown colleagues don't stop the work" {
+    provide { std.tasks.PoolTasks } {
+        assert managed([plan("${job("Eve", "a")},${job("Ann", "fail")},${job("Bo", "b")}"), review(true, true, "")], agent.ManagerLimits {})? == "[This couldn't be done.], Bo did b"
+    }
+}
+
+test "the rounds and the work in each are limited" {
+    provide { std.tasks.PoolTasks } {
+        let many = "${job("Ann", "a")},${job("Ann", "b")},${job("Ann", "c")}"
+        assert managed([plan(many), review(false, true, many)], agent.ManagerLimits { most_rounds: 2, most_at_once: 2 })? == "Ann did a, Ann did b, Ann did a, Ann did b"
+    }
+}
