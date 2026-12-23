@@ -7,6 +7,8 @@ pub enum Event {
     ThoughtDelta { text: str }
     ToolStarted { id: str, name: str, args: str }
     ToolFinished { id: str, content: str, is_error: bool }
+    /// The program that asked has to use this tool itself.
+    ToolLeft { id: str, name: str, args: str }
     MessageAdded { message: Message }
     /// The model's turn has begun. `provider` and `model` are the names in the run's [[Config]].
     ModelAsked { provider: str, model: str }

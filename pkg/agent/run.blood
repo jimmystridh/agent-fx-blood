@@ -128,11 +128,26 @@ fn settle(step: str, c: Call, specs: [ToolSpec], progress: Progress) -> Part nee
     result
 }
 
+fn is_callers(specs: [ToolSpec], name: str) -> bool { specs.any({ s => s.name == name && s.is_callers }) }
+
+/// Tells the caller of the calls that only it can do. Returns whether there were any.
+fn leave_to_caller(step: str, parts: [Part], specs: [ToolSpec]) -> bool needs { Events } {
+    let any = false
+    for p in parts {
+        let .ToolCall { id, name, args } = p else { continue }
+        if !is_callers(specs, name) { continue }
+        Events.emit(step, .ToolLeft { id: id.clone(), name: name.clone(), args: args.clone() })
+        any = true
+    }
+    any
+}
+
 /// Runs calls that change nothing side by side, up to eight at once, and all others one at a time in the order asked.
 fn run_tools(step: str, parts: [Part], specs: [ToolSpec], progress: Progress, earlier: [Message]) -> Vec<Part> needs { Toolbox, Events, std.tasks.Tasks } {
     let calls: Vec<Call> = []
     for p in parts {
         let .ToolCall { id, name, args } = p else { continue }
+        if is_callers(specs, name) { continue }
         let limit = if specs.find_index({ s => s.name == name }) is .Some(at) { specs[at].most_calls } else { 0 }
         let used = calls_of(name, earlier) + calls.filter({ c => c.name == name }).len()
         calls.push(Call { id: id.clone(), name: name.clone(), args: args.clone(), too_many: if limit > 0 && used >= limit { .Some(limit) } else { .None } })
@@ -176,8 +191,43 @@ fn note_on_pictures(answer: Message) -> str {
     "[Note from the application: the user was shown ${if pictures == 1 { "a picture" } else { "$pictures pictures" }} with the answer above$how]\n\n"
 }
 
+const NEVER_DONE: str = "This was never done, or nobody said what came of it."
+
+/// Models want one message with the results of all calls right after the message that made them. The
+/// caller's results come in a message of their own, or never, if the user went on without them.
+fn with_all_results(messages: [Message]) -> Vec<Message> {
+    let out: Vec<Message> = []
+    let i: u64 = 0
+    while i < messages.len {
+        let m = messages[i].clone()
+        i += 1
+        if m.role is .tool { out.push(in_words(m)); continue }
+        if !(m.role is .assistant) || !wants_tools(m) { out.push(move m); continue }
+        let results: Vec<Part> = []
+        while i < messages.len && messages[i].role is .tool {
+            for r in messages[i].parts { results.push(r.clone()) }
+            i += 1
+        }
+        let is_last = i == messages.len && results.is_empty()
+        if !is_last { for c in m.parts { if c is .ToolCall { id, .. } && !has_result(results, id) { results.push(.ToolResult { id: id.clone(), content: NEVER_DONE.clone(), is_error: true }) } } }
+        out.push(move m)
+        if !results.is_empty() { out.push(Message { role: .tool, parts: results }) }
+    }
+    out
+}
+
+/// Results whose calls are no longer in the conversation, because it has been shortened.
+fn in_words(results: Message) -> Message {
+    let text = "[What came of what you asked for before:]"
+    for r in results.parts { if r is .ToolResult { content, .. } { text.push("\n$content") } }
+    Message.user(text)
+}
+
+fn has_result(results: [Part], id: str) -> bool { results.any({ r => r is .ToolResult { id: of, .. } && of == id }) }
+
 /// The messages as the model gets them.
-fn with_notes(messages: [Message], note: str) -> Vec<Message> {
+fn with_notes(all: [Message], note: str) -> Vec<Message> {
+    let messages = with_all_results(all)
     let out: Vec<Message> = []
     let shown = ""
     for m in messages {
@@ -251,6 +301,9 @@ fn work(step: str, config: Config, history: [Message], progress: Progress, answe
     let stop: Stop = .EndTurn
     loop {
         let last = messages[messages.len() - 1].clone()
+        // Interrupted after the other tools' results were saved, and before the run could end.
+        let was_left = last.role is .tool && messages.len() > history.len + 1 && leave_to_caller(step, messages[messages.len() - 2].parts, specs)
+        if was_left { return Outcome { text: "", stop: .LeftToCaller, added: messages.slice(history.len, messages.len()), usage, turns } }
         if last.role is .assistant {
             if !wants_tools(last) && !listen(step, mut messages) {
                 return Outcome { text: last.text(), stop, added: messages.slice(history.len, messages.len()), usage, turns }
@@ -258,7 +311,8 @@ fn work(step: str, config: Config, history: [Message], progress: Progress, answe
             if wants_tools(last) {
                 let results = run_tools(step, last.parts, specs, progress, messages.slice(history.len, messages.len() - 1))
                 let handed_over = hands_over(last.parts, results)
-                add(step, mut messages, Message { role: .tool, parts: results })
+                if !results.is_empty() { add(step, mut messages, Message { role: .tool, parts: results }) }
+                if leave_to_caller(step, last.parts, specs) { return Outcome { text: last.text(), stop: .LeftToCaller, added: messages.slice(history.len, messages.len()), usage, turns } }
                 if handed_over { return Outcome { text: "", stop: .HandedOver, added: messages.slice(history.len, messages.len()), usage, turns } }
                 let _ = listen(step, mut messages)
             }

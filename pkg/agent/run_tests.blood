@@ -73,6 +73,7 @@ test "events follow the run in order" {
                 .TokensUsed { .. } => "usage"
                 .StepStarted { .. } | .StepFinished { .. } | .StepFailed { .. } => "step"
                 .HistoryShortened { .. } => "shortened"
+                .ToolLeft { .. } => "left"
             })
         }
         assert std.text.join(kinds, " ") == "user $CONFIG_MODEL usage assistant start finish tool $CONFIG_MODEL text usage assistant"
@@ -369,5 +370,39 @@ test "a model gets the user's files back, but not the pictures it made" {
         let asked = agent.Script.requests()[0].messages
         assert asked[0].parts.len() == 2 && asked[1].parts == [code, .Text { text: "Done" }]
         assert asked[2].text() == "[Note from the application: the user was shown a picture with the answer above, drawn with this code:\nplt.show()\n]\n\nThanks"
+    }
+}
+
+fn paint() -> agent.ToolSpec { agent.ToolSpec { name: "paint", description: "Paints the page.", schema: "{}" } }
+fn result(id: str, content: str) -> agent.Part { .ToolResult { id: id.clone(), content: content.clone(), is_error: false } }
+
+test "a tool of the caller ends the run, and its result goes on with it" {
+    provide { Tools, agent.Toolbox.OfCaller([paint(), agent.ToolSpec { name: "add", description: "theirs", schema: "{}" }]), agent.Events.Record, agent.Model.Script([
+        .Reply { reply: agent.Reply { parts: [.ToolCall { id: "1", name: "add", args: r#"{"a":1,"b":2}"# }, .ToolCall { id: "2", name: "paint", args: "{}" }], stop: .ToolUse } },
+        .say("It is painted."),
+        .say("Never mind.")
+    ]) } {
+        assert agent.Toolbox.specs().filter({ s => s.name == "add" }).len() == 1
+        let first = agent.run(config(), [], "Add and paint")?
+        assert first.stop == .LeftToCaller && first.added.len() == 3
+        assert result_of(first.added[2]) == ("3", false)
+        assert agent.Recorded.events("").filter({ e => e is .ToolLeft { .. } }) == [.ToolLeft { id: "2", name: "paint", args: "{}" }]
+
+        let painted = agent.Message { role: .tool, parts: [result("2", "blue")] }
+        let second = agent.resume(config(), first.added, agent.Progress { added: [painted] })?
+        assert second.text == "It is painted." && second.added.len() == 2
+        let third = agent.run(config(), first.added, "Forget it")?
+        assert third.text == "Never mind."
+        let asked = agent.Script.requests()
+        assert asked[1].messages[2] == agent.Message { role: .tool, parts: [result("1", "3"), result("2", "blue")] }
+        assert asked[2].messages[2].parts.len() == 2 && asked[2].messages[2].parts[1] is .ToolResult { is_error: true, .. }
+    }
+}
+
+test "a run that was interrupted while it left a call ends the same way" {
+    provide { Tools, agent.Toolbox.OfCaller([paint()]), agent.Events.Record, agent.Model.Script([.say("Not asked.")]) } {
+        let calls = agent.Message { role: .assistant, parts: [.ToolCall { id: "1", name: "add", args: "{}" }, .ToolCall { id: "2", name: "paint", args: "{}" }] }
+        let out = agent.resume(config(), [], agent.Progress { added: [agent.Message.user("Add and paint"), calls, agent.Message { role: .tool, parts: [result("1", "3")] }] })?
+        assert out.stop == .LeftToCaller && agent.Script.requests().is_empty()
     }
 }

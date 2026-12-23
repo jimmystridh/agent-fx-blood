@@ -1,8 +1,9 @@
 namespace agent
 
 /// `most_calls` is how often the model may use the tool to answer one question. Zero means no limit.
-@derive(Eq, Show)
-pub struct ToolSpec { name: str, description: str, schema: str, safe_to_retry: bool = false, most_calls: u64 = 0 }
+/// `is_callers` is for tools of the program that asked. See [[Toolbox.OfCaller]].
+@derive(std.Json, Eq, Show)
+pub struct ToolSpec { name: str, description: str, schema: str, safe_to_retry: bool = false, most_calls: u64 = 0, is_callers: bool = false }
 
 /// What the model is told when a tool fails.
 @derive(Eq, Show)
@@ -17,6 +18,24 @@ pub shareable service Toolbox {
 pub layer Toolbox.Empty: Toolbox {
     fn specs() -> Vec<ToolSpec> { [] }
     fn call(name: str, args: str) -> str fails { ToolError } { fail ToolError { why: "unknown tool $name" } }
+}
+
+/// Adds tools that only the program that asked can use, such as one that changes what its page shows.
+/// When the model calls one, the run ends with `LeftToCaller`. The caller does what was asked for,
+/// and goes on by answering a message with the role `tool` that holds the results. A tool below this
+/// one with the same name comes first.
+pub layer Toolbox.OfCaller(tools: Vec<ToolSpec>): Toolbox needs { Toolbox } {
+    fn specs() -> Vec<ToolSpec> {
+        let all = Toolbox.specs()
+        for t in tools {
+            if all.any({ s => s.name == t.name }) { continue }
+            let theirs = t.clone()
+            theirs.is_callers = true
+            all.push(move theirs)
+        }
+        all
+    }
+    fn call(name: str, args: str) -> str fails { ToolError } { Toolbox.call(name, args)? }
 }
 
 /// Leaves out the named tools of the toolboxes below it.

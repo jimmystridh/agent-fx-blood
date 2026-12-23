@@ -46,6 +46,8 @@ pub enum Stop {
     MaxTokens
     /// The agent passed the conversation on. See [[team]].
     HandedOver
+    /// The model wants a tool that only the program that asked can use. See [[Toolbox.OfCaller]].
+    LeftToCaller
 }
 
 @derive(Eq, Show)
