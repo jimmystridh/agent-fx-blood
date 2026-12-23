@@ -5,7 +5,7 @@ namespace agent.server
 // model, such as the temperature, are ignored.
 
 /// What the answer has to repeat from the request. `tools`, `metadata` and `instructions` are JSON.
-struct OpenAiRequest { model: str = "", at: i64 = 0, with_usage: bool = false, previous: str = "", tools: str = "[]", metadata: str = "{}", instructions: str = "null" }
+struct OpenAiRequest { model: str = "", at: i64 = 0, with_usage: bool = false, previous: str = "", tools: str = "[]", metadata: str = "{}", instructions: str = "null", store: bool = true }
 
 fn openai_problem(r: Refused) -> http.Outcome {
     let kind = if r.status >= 500 { "server_error" } else { "invalid_request_error" }
@@ -158,7 +158,8 @@ fn responses(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: st
     let previous = text_at(request, "previous_response_id")
     let known = ""
     let fresh = new_id()?
-    let outside = "${if request.get_view("store") is .Some(kept) && kept.as_bool() == .Some(false) { BRIEF } else { "openai:" }}$fresh"
+    let store = if request.get_view("store") is .Some(kept) && kept.as_bool() == .Some(false) { false } else { true }
+    let outside = "${if store { "openai:" } else { BRIEF }}$fresh"
     if !previous.is_empty() {
         let run = if previous.starts_with("resp_") { previous[5..previous.len()].clone() } else { previous }
         known = session_of(run, caller.id)? ?? ""
@@ -170,7 +171,7 @@ fn responses(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: st
         outside = "openai:$name"
         known = session_called(name, outside, caller.id)? ?? ""
     }
-    let asked = OpenAiRequest { model: text_at(request, "model"), at: now, previous, tools: json_at(request, "tools", "[]"), metadata: json_at(request, "metadata", "{}"), instructions: json_at(request, "instructions", "null") }
+    let asked = OpenAiRequest { model: text_at(request, "model"), at: now, previous, tools: json_at(request, "tools", "[]"), metadata: json_at(request, "metadata", "{}"), instructions: json_at(request, "instructions", "null"), store }
     if asked.tools.len() + asked.metadata.len() + asked.instructions.len() > MOST_BROUGHT_BYTES { fail Refused { why: "The tools, the metadata and the instructions are too long together." } }
     let place = place_for(turns, known, asking, who.name, fresh, outside)?
     let later = yes_at(request, "background")
@@ -296,5 +297,5 @@ fn Listener.response(l: Listener, status: str, why: str) -> str {
     let error = if why.is_empty() || status == "cancelled" { "null" } else { "{\"code\":\"server_error\",\"message\":${json(why)}}" }
     let usage = if l.used.input_tokens == 0 { "null" } else { "{\"input_tokens\":${l.used.input_tokens},\"input_tokens_details\":{\"cached_tokens\":${l.used.cached_input_tokens},\"cache_write_tokens\":0},\"output_tokens\":${l.used.output_tokens},\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":${l.used.input_tokens + l.used.output_tokens}}" }
     let previous = if l.asked.previous.is_empty() { "null" } else { json(l.asked.previous) }
-    "{\"id\":${json("resp_${l.run}")},\"object\":\"response\",\"created_at\":${l.asked.at},\"status\":\"$state\",\"error\":$error,\"incomplete_details\":null,\"instructions\":${l.asked.instructions},\"max_output_tokens\":null,\"model\":${json(l.asked.model)},\"output\":[${std.text.join(items, ",")}],\"parallel_tool_calls\":true,\"previous_response_id\":$previous,\"store\":true,\"temperature\":null,\"tool_choice\":\"auto\",\"tools\":${l.asked.tools},\"top_p\":null,\"truncation\":\"disabled\",\"usage\":$usage,\"metadata\":${l.asked.metadata}}"
+    "{\"id\":${json("resp_${l.run}")},\"object\":\"response\",\"created_at\":${l.asked.at},\"status\":\"$state\",\"error\":$error,\"incomplete_details\":null,\"instructions\":${l.asked.instructions},\"max_output_tokens\":null,\"model\":${json(l.asked.model)},\"output\":[${std.text.join(items, ",")}],\"parallel_tool_calls\":true,\"previous_response_id\":$previous,\"store\":${l.asked.store},\"temperature\":null,\"tool_choice\":\"auto\",\"tools\":${l.asked.tools},\"top_p\":null,\"truncation\":\"disabled\",\"usage\":$usage,\"metadata\":${l.asked.metadata}}"
 }

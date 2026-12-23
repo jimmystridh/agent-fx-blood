@@ -207,6 +207,7 @@ async def openai_responses_work(s, http):
         await asyncio.sleep(0.1)
     else: raise AssertionError("not cancelled")
     failed = await respond(model="trouble", input="status 400"); assert failed.status == "failed" and failed.error.message, failed
+    for store in (True, False): assert (await http.post(f"{url(s)}/v1/responses", json={"model": "trouble", "input": "say x", "store": store})).json()["store"] is store
     await refused(client.responses.retrieve("resp_nothing"), openai.NotFoundError)
 
 async def results_and_questions_can_come_together(s, http):
