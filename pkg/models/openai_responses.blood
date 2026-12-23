@@ -68,7 +68,7 @@ fn responses_body(r: agent.Request) -> str {
     if r.show_thoughts { reasoning.push("\"summary\":\"auto\"") }
     let effort = if reasoning.is_empty() { "" } else { ",\"reasoning\":{${std.text.join(reasoning, ",")}}" }
     let format = if r.answer is .Some(schema) { ",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"answer\",\"strict\":true,\"schema\":$schema}}" } else { "" }
-    "{\"model\":${quoted(r.model)},\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"${if r.run_code { ",\"code_interpreter_call.outputs\"" } else { "" }}],\"max_output_tokens\":${r.max_output_tokens}$system$tool_list${choice_field(r, { t => "{\"type\":\"function\",\"name\":${quoted(t)}}" })}${temperature_field(r)}$effort$format,\"input\":[${std.text.join(input, ",")}]}"
+    "{\"model\":${quoted(r.model)},\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"${if r.run_code { ",\"code_interpreter_call.outputs\"" } else { "" }}],\"max_output_tokens\":${r.max_output_tokens}$system$tool_list${choice_field(r, { t => "{\"type\":\"function\",\"name\":${quoted(t)}}" })}${sampling_fields(r)}$effort$format,\"input\":[${std.text.join(input, ",")}]}"
 }
 
 /// `thought` is what hasn't been passed on yet.

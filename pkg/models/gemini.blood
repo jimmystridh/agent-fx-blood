@@ -85,7 +85,7 @@ fn gemini_body(r: agent.Request) -> str {
     if r.show_thoughts { thinking.push("\"includeThoughts\":true") }
     let effort = if thinking.is_empty() { "" } else { ",\"thinkingConfig\":{${std.text.join(thinking, ",")}}" }
     let format = if r.answer is .Some(schema) { ",\"responseMimeType\":\"application/json\",\"responseJsonSchema\":$schema" } else { "" }
-    "{\"contents\":[${std.text.join(contents, ",")}]$system$tool_list${if functions.is_empty() { "" } else { choice }},\"generationConfig\":{\"maxOutputTokens\":${r.max_output_tokens}${temperature_field(r)}$effort$format}}"
+    "{\"contents\":[${std.text.join(contents, ",")}]$system$tool_list${if functions.is_empty() { "" } else { choice }},\"generationConfig\":{\"maxOutputTokens\":${r.max_output_tokens}${sampling_fields(r, "topP")}$effort$format}}"
 }
 
 /// A piece of the reply. `other` is a part that isn't plain text, exactly as it came. Text that is

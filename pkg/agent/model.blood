@@ -27,6 +27,7 @@ pub struct Request {
     effort: Option<Effort> = .None
     /// How freely the model picks its words, from 0. Newer Claude and OpenAI models refuse it.
     temperature: Option<f64> = .None
+    top_p: Option<f64> = .None
     tool_choice: ToolChoice = .Auto
     /// JSON Schema that the final answer must follow, if it isn't meant to be read as text.
     answer: Option<str> = .None

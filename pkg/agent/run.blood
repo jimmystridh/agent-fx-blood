@@ -11,6 +11,8 @@ pub struct Config {
     effort: Option<Effort> = .None
     /// How freely the model picks its words, from 0. Newer Claude and OpenAI models refuse it.
     temperature: Option<f64> = .None
+    /// Another way to say how freely, as the share of the likeliest words to pick from. Set only one.
+    top_p: Option<f64> = .None
     /// `Always` and `Only` hold until the model has used a tool, so that it can answer after that.
     tool_choice: ToolChoice = .Auto
     /// Lets the provider search the web, where the model's layer supports it.
@@ -20,6 +22,9 @@ pub struct Config {
     run_code: bool = false
     /// Shows what the model is thinking, in the provider's own summary.
     show_thoughts: bool = false
+    /// The JSON Schema of an object that every answer has to be, if it isn't empty. [[run_for]] and
+    /// [[ask_for]] write it for you and read the answer too.
+    answer_schema: str = ""
     /// Conversations that have grown beyond about this many tokens are shortened before a new
     /// question is answered. See [[shortened]]. Zero never shortens them.
     shorten_above: u64 = 100000
@@ -270,8 +275,9 @@ fn work(step: str, config: Config, history: [Message], progress: Progress, answe
             max_output_tokens: config.max_output_tokens
             effort: config.effort
             temperature: config.temperature
+            top_p: config.top_p
             tool_choice: if used_a_tool && config.tool_choice is .Always | .Only { .. } { .Auto } else { config.tool_choice.clone() }
-            answer: answer.clone()
+            answer: if answer.is_none() && !config.answer_schema.is_empty() { .Some(config.answer_schema.clone()) } else { answer.clone() }
             web_search: config.web_search
             run_code: config.run_code
             show_thoughts: config.show_thoughts

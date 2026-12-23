@@ -1,0 +1,76 @@
+namespace agent.files
+
+/// A file that can't be used, and what is wrong with it.
+@derive(std.Eq, std.Show)
+pub struct BadFile { path: str, why: str }
+
+struct Reader { doc: yaml.Doc, path: str }
+
+fn Reader.bad(r: Reader, why: str) -> BadFile { BadFile { path: r.path.clone(), why: why.clone() } }
+
+fn read_yaml(text: str, path: str) -> Reader fails { BadFile } {
+    let doc = yaml.parse(text) catch { e => fail BadFile { path: path.clone(), why: "line ${e.line}: ${e.msg}" } }
+    Reader { doc: move doc, path: path.clone() }
+}
+
+fn Reader.top(r: Reader) -> yaml.NodeId fails { BadFile } {
+    let .Some(id) = r.doc.root_id() else { fail r.bad("it is empty") }
+    if !(r.doc.kind(id) is .Map) { fail r.bad("it isn't a list of settings") }
+    id
+}
+
+fn Reader.keys(r: Reader, id: yaml.NodeId) -> Vec<str> {
+    let all: Vec<str> = []
+    for i in 0..r.doc.pair_count(id) {
+        if r.doc.at(id, i * 2) is .Some(key) { all.push(r.doc.as_str(key) ?? "") }
+    }
+    all
+}
+
+/// Settings that would be left out silently are refused instead, since the agent would not do what
+/// its file says.
+fn Reader.only(r: Reader, id: yaml.NodeId, place: str, known: Vec<str>) fails { BadFile } {
+    for key in r.keys(id) { if !known.contains(key) { fail r.bad("$key$place isn't supported") } }
+}
+
+/// The text at `key`. `=Env.NAME` stands for a variable of the environment, as in Agent Framework.
+fn Reader.text(r: Reader, id: yaml.NodeId, key: str) -> Option<str> needs { std.sys.Env } fails { BadFile } {
+    let .Some(node) = r.doc.get(id, key) else { return .None }
+    let .Some(text) = r.doc.as_str(node) else { fail r.bad("$key has to be text") }
+    if !text.starts_with("=") { return .Some(text) }
+    if !text.starts_with("=Env.") { fail r.bad("$key: only expressions like =Env.NAME are understood") }
+    let name = text[5..text.len()].clone()
+    let .Some(value) = std.sys.Env.var(name) else { fail r.bad("$key: $name isn't set") }
+    .Some(value)
+}
+
+fn Reader.number(r: Reader, id: yaml.NodeId, key: str) -> Option<f64> fails { BadFile } {
+    let .Some(node) = r.doc.get(id, key) else { return .None }
+    if r.doc.as_f64(node) is .Some(n) { return .Some(n) }
+    if r.doc.as_i64(node) is .Some(n) { return .Some(n.to_f64()) }
+    fail r.bad("$key has to be a number")
+}
+
+fn Reader.yes(r: Reader, id: yaml.NodeId, key: str, otherwise: bool) -> bool fails { BadFile } {
+    let .Some(node) = r.doc.get(id, key) else { return otherwise }
+    let .Some(value) = r.doc.as_bool(node) else { fail r.bad("$key has to be true or false") }
+    value
+}
+
+/// The parts of a list, or none if there is no such key.
+fn Reader.list(r: Reader, id: yaml.NodeId, key: str) -> Vec<yaml.NodeId> fails { BadFile } {
+    let .Some(node) = r.doc.get(id, key) else { return [] }
+    if !(r.doc.kind(node) is .Seq) { fail r.bad("$key has to be a list") }
+    let all: Vec<yaml.NodeId> = []
+    for i in 0..r.doc.child_count(node) { if r.doc.at(node, i) is .Some(child) { all.push(child) } }
+    all
+}
+
+fn Reader.texts(r: Reader, id: yaml.NodeId, key: str) -> Vec<str> fails { BadFile } {
+    let all: Vec<str> = []
+    for node in r.list(id, key)? {
+        let .Some(text) = r.doc.as_str(node) else { fail r.bad("$key has to be a list of words") }
+        all.push(text)
+    }
+    all
+}

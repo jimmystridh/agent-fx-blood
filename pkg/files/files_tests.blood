@@ -1,0 +1,112 @@
+namespace agent.files.files_tests
+
+const PROOFREADER: str = """
+kind: Prompt
+name: Proofreader
+description: Corrects texts
+instructions: |
+  Correct the text.
+  Change as little as you can.
+model:
+  id: =Env.MODEL
+  provider: Google
+  options: {temperature: 0.2, topP: 0.9, maxOutputTokens: 5000, chatToolMode: required}
+tools:
+  - {kind: function, name: Lookup, bindings: {look_up: look_up}, parameters: {properties: {}}}
+  - {kind: web_search}
+  - {kind: code_interpreter}
+  - kind: mcp
+    name: learn
+    url: https://example.com/mcp
+    approvalMode: {kind: never}
+    allowedTools: [docs_search]
+outputSchema:
+  properties:
+    text: {type: string, required: true, description: "The \\"new\\" text"}
+    changes: {kind: array, items: {kind: object, properties: [{name: why, kind: string, enum: [spelling, grammar], required: true}]}}
+"""
+
+layer std.sys.Env.Fake: std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> { if name == "MODEL" { .Some("gemini") } else { .None } }
+    ..
+}
+
+test "an agent file becomes an agent" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Fake } {
+            let a = agent.files.parse_agent(PROOFREADER, "p.yaml")?
+            assert a.name == "Proofreader" && a.about == "Corrects texts" && a.provider == "Google"
+            assert a.config.model == "gemini" && a.config.system == "Correct the text.\nChange as little as you can.\n"
+            assert a.config.temperature == .Some(0.2) && a.config.top_p == .Some(0.9) && a.config.max_output_tokens == 5000
+            assert a.config.tool_choice is .Always
+            assert a.config.web_search && a.config.run_code && a.tools == ["look_up"]
+            assert a.servers == [agent.files.McpServer { name: "learn", url: "https://example.com/mcp", only: ["docs_search"] }]
+            let schema = std.json.Value.parse(a.config.answer_schema)?
+            assert schema.get("required")?.encode() == "[\"text\",\"changes\"]"
+            assert schema.get("properties")?.get("text")?.encode() == "{\"type\":\"string\",\"description\":\"The \\\"new\\\" text\"}"
+            let change = schema.get("properties")?.get("changes")?.get("anyOf")?.at(0)?.get("items")?
+            assert change.get("properties")?.get("why")?.get("enum")?.encode() == "[\"spelling\",\"grammar\"]"
+            assert change.get("additionalProperties")?.encode() == "false"
+        }
+    }
+}
+
+fn problem(text: str) -> str needs { std.sys.Env } {
+    let read = try agent.files.parse_agent(text, "a.yaml")
+    match read { .Ok(_) => "none", .Err(e) => e.why.clone() }
+}
+
+test "a file that asks for more than there is gets refused" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Fake } {
+            assert problem("kind: Prompt\nname: A") == "none"
+            assert problem("kind: Workflow") == "kind has to be Prompt"
+            assert problem("kind: Prompt") == "it has no name"
+            assert problem("") == "it is empty" && problem("- a") == "it isn't a list of settings"
+            assert problem("kind: Prompt\nname: A\ntemprature: 1") == "temprature isn't supported"
+            assert problem("kind: Prompt\nname: A\nmodel: {options: {topK: 4}}") == "topK in the model's options isn't supported"
+            assert problem("kind: Prompt\nname: A\nmodel: {options: {temperature: warm}}") == "temperature has to be a number"
+            assert problem("kind: Prompt\nname: A\nmodel: {id: =Env.OTHER}") == "id: OTHER isn't set"
+            assert problem("kind: Prompt\nname: A\nmodel: {id: =Concat(1)}").contains("only expressions like")
+            assert problem("kind: Prompt\nname: A\ntools: [{kind: file_search}]").contains("file_search")
+            assert problem("kind: Prompt\nname: A\ntools: [{kind: mcp, url: u, approvalMode: {kind: always}}]").contains("approvalMode has to be never")
+            assert problem("kind: Prompt\nname: [\n").starts_with("line ")
+        }
+    }
+}
+
+const SKILL: str = "---\nname: minutes\ndescription: >\n  Writes minutes\n  of meetings.\n---\n# Minutes\n\nUse references/form.md.\n"
+
+test "skills are found, loaded and read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("skills")?
+        let home = folder.path()
+        defer std.r#test.TempDir.close_quiet(move folder)
+        std.sys.Fs.make_dir_all("$home/minutes/references")?
+        std.sys.Fs.make_dir_all("$home/notes")?
+        std.sys.write_text("$home/minutes/SKILL.md", SKILL)?
+        std.sys.write_text("$home/minutes/references/form.md", "The form.")?
+        std.sys.write_text("$home/minutes/.hidden", "x")?
+        std.sys.write_text("$home/secret", "x")?
+        let skills = agent.files.skills_in(home)?
+        assert skills == [agent.files.Skill { name: "minutes", about: "Writes minutes of meetings.", folder: "$home/minutes", files: ["references/form.md"] }]
+        provide { agent.Toolbox.Empty } {
+            provide { agent.Toolbox.Skills(skills) } {
+                let specs = agent.Toolbox.specs()
+                assert specs.len() == 2 && specs[0].description.contains("- minutes: Writes minutes of meetings.")
+                assert agent.Toolbox.call("load_skill", "{\"name\":\"minutes\"}")? == "# Minutes\n\nUse references/form.md.\n\n[Files of this skill: references/form.md]"
+                assert agent.Toolbox.call("read_skill_file", "{\"skill\":\"minutes\",\"file\":\"references/form.md\"}")? == "The form."
+                for file in ["../secret", ".hidden", "SKILL.md", "/etc/passwd"] {
+                    let got = try agent.Toolbox.call("read_skill_file", "{\"skill\":\"minutes\",\"file\":\"$file\"}")
+                    assert got is .Err(_)
+                }
+                assert (try agent.Toolbox.call("load_skill", "{\"name\":\"other\"}")) is .Err(_)
+            }
+            provide { agent.Toolbox.Skills([]) } { assert agent.Toolbox.specs().is_empty() }
+        }
+        std.sys.write_text("$home/minutes/SKILL.md", SKILL.replace("name: minutes", "name: other"))?
+        assert (try agent.files.skills_in(home)) is .Err(_)
+        std.sys.write_text("$home/minutes/SKILL.md", "# Minutes")?
+        assert (try agent.files.skills_in(home)) is .Err(_)
+    }
+}

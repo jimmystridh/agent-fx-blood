@@ -1,0 +1,112 @@
+namespace agent.files
+
+/// How to do one kind of task: a folder with instructions in `SKILL.md` and perhaps more files that
+/// those refer to. See https://agentskills.io.
+@derive(std.Eq, std.Show)
+pub struct Skill { name: str, about: str, folder: str, files: Vec<str> = [] }
+
+const LONGEST_SKILL_NAME: u64 = 64
+const LONGEST_SKILL_DESCRIPTION: u64 = 1024
+const DEEPEST_SKILL_FOLDER: u64 = 3
+
+/// Every skill in a folder, by name. A folder in it without a `SKILL.md` isn't a skill.
+pub fn skills_in(folder: str) -> Vec<Skill> needs { std.sys.Env, std.sys.Fs } fails { BadFile } {
+    let all: Vec<Skill> = []
+    for name in names_in(folder)? {
+        let home = std.path.join(folder, name)
+        let path = std.path.join(home, "SKILL.md")
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        let (header, _) = split_skill(read_text(path)?, path)?
+        let r = read_yaml(header, path)?
+        let top = r.top()?
+        let about = r.text(top, "description")? ?? ""
+        if r.text(top, "name")? != .Some(name.clone()) || !is_skill_name(name) { fail r.bad("its name has to be that of its folder, in lower-case letters, digits and hyphens") }
+        if about.trim().is_empty() || about.len() > LONGEST_SKILL_DESCRIPTION { fail r.bad("its description has to be between 1 and $LONGEST_SKILL_DESCRIPTION bytes long") }
+        let files: Vec<str> = []
+        add_files(home, "", DEEPEST_SKILL_FOLDER, mut files)?
+        all.push(Skill { name: name.clone(), about: about.trim().replace("\n", " "), folder: home, files })
+    }
+    all
+}
+
+fn is_skill_name(name: str) -> bool {
+    for c in name.chars() { if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' { return false } }
+    !name.is_empty() && name.len() <= LONGEST_SKILL_NAME
+}
+
+/// The settings at the top of a `SKILL.md`, and the instructions after them.
+fn split_skill(text: str, path: str) -> (str, str) fails { BadFile } {
+    let whole = text.replace("\r\n", "\n")
+    let end = if whole.starts_with("---\n") { try whole.find_from("\n---", 3) } else { std.Result<u64, NotFound>.Err(NotFound {}) }
+    let .Ok(at) = end else { fail BadFile { path: path.clone(), why: "it has to begin with its name and description between lines of ---" } }
+    (whole[4..std.num.max(at, 4)].clone(), whole[at + 4..whole.len()].trim().clone())
+}
+
+fn add_files(home: str, below: str, deeper: u64, mut files: Vec<str>) needs { std.sys.Fs } fails { BadFile } {
+    let folder = if below.is_empty() { home.clone() } else { std.path.join(home, below) }
+    let found = std.sys.Fs.list(folder) catch { _ => fail BadFile { path: folder.clone(), why: "the folder can't be read" } }
+    let here: Vec<str> = []
+    for f in found {
+        if f.name.starts_with(".") { continue }
+        let name = if below.is_empty() { f.name.clone() } else { "$below/${f.name}" }
+        if f.kind is .File && name != "SKILL.md" { here.push(name) } else if f.kind is .Dir && deeper > 0 { add_files(home, name, deeper - 1, mut files)? }
+    }
+    here.sort()
+    for name in here { files.push(name.clone()) }
+}
+
+@derive(std.Json)
+struct WhichSkill { name: str }
+@derive(std.Json)
+struct WhichFile { skill: str, file: str }
+
+const LOAD_SKILL: str = "load_skill"
+const READ_SKILL_FILE: str = "read_skill_file"
+
+/// Lets the model look up how to do a kind of task when it gets one. Until then it only sees what
+/// each skill is for, so there can be many. Scripts in a skill can be read but aren't run.
+pub layer agent.Toolbox.Skills(skills: Vec<Skill>): agent.Toolbox needs { agent.Toolbox, std.sys.Fs } {
+    fn specs() -> Vec<agent.ToolSpec> {
+        let all = agent.Toolbox.specs()
+        if skills.is_empty() { return all }
+        let lines: Vec<str> = []
+        let names: Vec<str> = []
+        for s in skills { lines.push("- ${s.name}: ${s.about}"); names.push(s.name.clone()) }
+        all.push(agent.ToolSpec {
+            name: LOAD_SKILL.clone()
+            description: "Returns the instructions for a kind of task. Load them before you begin with a task that one of these is for, and follow them:\n${std.text.join(lines, "\n")}"
+            schema: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"enum\":${std.json.encode(names)}}},\"required\":[\"name\"]}"
+            safe_to_retry: true
+        })
+        if skills.any({ s => !s.files.is_empty() }) {
+            all.push(agent.ToolSpec {
+                name: READ_SKILL_FILE.clone()
+                description: "Reads a file that belongs to a skill you have loaded, when its instructions refer to it."
+                schema: "{\"type\":\"object\",\"properties\":{\"skill\":{\"type\":\"string\"},\"file\":{\"type\":\"string\"}},\"required\":[\"skill\",\"file\"]}"
+                safe_to_retry: true
+            })
+        }
+        all
+    }
+    fn call(name: str, args: str) -> str fails { agent.ToolError } {
+        if name == LOAD_SKILL && !skills.is_empty() {
+            let which = std.json.decode<WhichSkill>(args) catch { _ => fail agent.ToolError { why: "say which skill, as text" } }
+            let skill = skill_called(skills, which.name)?
+            let path = std.path.join(skill.folder, "SKILL.md")
+            let (_, instructions) = try { split_skill(read_text(path)?, path)? } catch { BadFile { why, .. } => fail agent.ToolError { why: "the skill can't be read: $why" } }
+            return if skill.files.is_empty() { instructions } else { "$instructions\n\n[Files of this skill: ${std.text.join(skill.files, ", ")}]" }
+        }
+        if name == READ_SKILL_FILE && !skills.is_empty() {
+            let which = std.json.decode<WhichFile>(args) catch { _ => fail agent.ToolError { why: "say which skill and which file, as text" } }
+            let skill = skill_called(skills, which.skill)?
+            if !skill.files.contains(which.file) { fail agent.ToolError { why: "the skill has no such file. It has: ${std.text.join(skill.files, ", ")}" } }
+            return read_text(std.path.join(skill.folder, which.file)) catch { BadFile { why, .. } => fail agent.ToolError { why: "the file can't be read: $why" } }
+        }
+        agent.Toolbox.call(name, args)?
+    }
+}
+
+fn skill_called(skills: Vec<Skill>, name: str) -> Skill fails { agent.ToolError } {
+    for s in skills { if s.name == name { return s.clone() } }
+    fail agent.ToolError { why: "there is no skill called $name" }
+}

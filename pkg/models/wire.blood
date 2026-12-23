@@ -1,6 +1,11 @@
 namespace agent.models
 
-fn temperature_field(r: agent.Request) -> str { if r.temperature is .Some(t) { ",\"temperature\":${std.text.show(t)}" } else { "" } }
+/// How freely the model picks its words. `top_p` is what the API calls that setting.
+fn sampling_fields(r: agent.Request, top_p: str = "top_p") -> str {
+    let fields = if r.temperature is .Some(t) { ",\"temperature\":${std.text.show(t)}" } else { "" }
+    if r.top_p is .Some(p) { fields.push(",\"$top_p\":${std.text.show(p)}") }
+    fields
+}
 
 const LONGEST_REPLY_MS: u64 = 600000
 const LONGEST_SILENCE_MS: u64 = 120000

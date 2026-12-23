@@ -94,7 +94,7 @@ fn chat_body(r: agent.Request) -> str {
     let tool_list = if tools.is_empty() { "" } else { ",\"tools\":[${std.text.join(tools, ",")}]" }
     let effort = if r.effort is .Some(e) { ",\"reasoning_effort\":\"${e.name()}\"" } else { "" }
     let format = if r.answer is .Some(schema) { ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"answer\",\"strict\":true,\"schema\":$schema}}" } else { "" }
-    "{\"model\":${quoted(r.model)},\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":${r.max_output_tokens},\"messages\":[${std.text.join(messages, ",")}]$tool_list${choice_field(r, { t => "{\"type\":\"function\",\"function\":{\"name\":${quoted(t)}}}" })}${temperature_field(r)}$effort$format}"
+    "{\"model\":${quoted(r.model)},\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":${r.max_output_tokens},\"messages\":[${std.text.join(messages, ",")}]$tool_list${choice_field(r, { t => "{\"type\":\"function\",\"function\":{\"name\":${quoted(t)}}}" })}${sampling_fields(r)}$effort$format}"
 }
 
 struct PartialCall { index: u64, id: str, name: str, args: str, extra: Option<str> }

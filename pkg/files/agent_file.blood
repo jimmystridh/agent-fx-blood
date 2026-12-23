@@ -1,0 +1,165 @@
+namespace agent.files
+
+/// An MCP server that an agent's file asks for. `only` are the tools it may use, or all if empty.
+@derive(std.Eq, std.Show)
+pub struct McpServer { name: str, url: str, only: Vec<str> = [] }
+
+/// An agent as its file describes it. The program decides which model layer `provider` and `api`
+/// stand for, and which MCP servers may be reached. It gives the agent the `tools`, which are names
+/// of tools in the program's own toolbox.
+pub struct AgentFile {
+    name: str
+    about: str = ""
+    config: agent.Config
+    provider: str = ""
+    api: str = ""
+    tools: Vec<str> = []
+    servers: Vec<McpServer> = []
+}
+
+/// Reads an agent in the format of Agent Framework's declarative agents (`kind: Prompt`).
+///
+/// ```yaml
+/// kind: Prompt
+/// name: Proofreader
+/// instructions: Correct the text you are given.
+/// model: {id: gemini-3.8-flash, provider: Google, options: {temperature: 0.2}}
+/// tools: [{kind: function, name: search_documents}, {kind: web_search}]
+/// ```
+pub fn parse_agent(text: str, path: str) -> AgentFile needs { std.sys.Env } fails { BadFile } {
+    let r = read_yaml(text, path)?
+    let top = r.top()?
+    if r.text(top, "kind")? != .Some("Prompt") { fail r.bad("kind has to be Prompt") }
+    r.only(top, "", ["kind", "name", "displayName", "description", "metadata", "instructions", "additionalInstructions", "model", "tools", "outputSchema"])?
+    let .Some(name) = r.text(top, "name")? else { fail r.bad("it has no name") }
+    let config = agent.Config { model: "", system: r.text(top, "instructions")? ?? "" }
+    if r.text(top, "additionalInstructions")? is .Some(more) { config.system.push("\n\n$more") }
+    if r.doc.get(top, "outputSchema") is .Some(schema) { config.answer_schema = r.object_schema(schema)? }
+    let file = AgentFile { name, about: r.text(top, "description")? ?? "", config }
+    if r.doc.get(top, "model") is .Some(model) { r.read_model(model, mut file)? }
+    for tool in r.list(top, "tools")? { r.read_tool(tool, mut file)? }
+    file
+}
+
+fn Reader.read_model(r: Reader, id: yaml.NodeId, mut file: AgentFile) needs { std.sys.Env } fails { BadFile } {
+    r.only(id, " of the model", ["id", "provider", "apiType", "options"])?
+    file.config.model = r.text(id, "id")? ?? ""
+    file.provider = r.text(id, "provider")? ?? ""
+    file.api = r.text(id, "apiType")? ?? ""
+    let .Some(options) = r.doc.get(id, "options") else { return }
+    r.only(options, " in the model's options", ["temperature", "topP", "maxOutputTokens", "allowMultipleToolCalls", "chatToolMode", "additionalProperties"])?
+    file.config.temperature = r.number(options, "temperature")?
+    file.config.top_p = r.number(options, "topP")?
+    if r.number(options, "maxOutputTokens")? is .Some(most) {
+        if most < 1.0 { fail r.bad("maxOutputTokens has to be above zero") }
+        file.config.max_output_tokens = most.to_u64()
+    }
+    if !r.yes(options, "allowMultipleToolCalls", true)? { fail r.bad("allowMultipleToolCalls can't be turned off") }
+    let mode = r.text(options, "chatToolMode")?
+    if r.doc.get(options, "additionalProperties") is .Some(more) {
+        r.only(more, " in the model's additionalProperties", ["chatToolMode"])?
+        if mode is .None { mode = r.text(more, "chatToolMode")? }
+    }
+    file.config.tool_choice = match mode ?? "auto" {
+        "auto" => agent.ToolChoice.Auto
+        "none" => agent.ToolChoice.Never
+        "required" => agent.ToolChoice.Always
+        other => fail r.bad("chatToolMode can't be $other")
+    }
+}
+
+fn Reader.read_tool(r: Reader, id: yaml.NodeId, mut file: AgentFile) needs { std.sys.Env } fails { BadFile } {
+    match r.text(id, "kind")? ?? "" {
+        "function" => {
+            r.only(id, " of a function", ["kind", "name", "description", "bindings", "parameters", "strict"])?
+            let .Some(name) = r.text(id, "name")? else { fail r.bad("a function has no name") }
+            let bound: Vec<str> = match r.doc.get(id, "bindings") { .Some(b) => r.keys(b), .None => [] }
+            file.tools.push(if bound.is_empty() { name } else { bound[0].clone() })
+        }
+        "web_search" => { r.only(id, " of web_search", ["kind", "name", "description"])?; file.config.web_search = true }
+        "code_interpreter" => { r.only(id, " of code_interpreter", ["kind", "name", "description"])?; file.config.run_code = true }
+        "mcp" => {
+            r.only(id, " of an MCP server", ["kind", "name", "description", "serverName", "serverDescription", "url", "allowedTools", "approvalMode"])?
+            if r.doc.get(id, "approvalMode") is .Some(mode) {
+                let how = if r.doc.kind(mode) is .Map { r.text(mode, "kind")? } else { r.text(id, "approvalMode")? }
+                if how != .Some("never") { fail r.bad("approvalMode has to be never, since nobody is asked before a tool runs") }
+            }
+            let .Some(url) = r.text(id, "url")? else { fail r.bad("an MCP server has no url") }
+            file.servers.push(McpServer { name: r.text(id, "name")? ?? r.text(id, "serverName")? ?? "tools", url, only: r.texts(id, "allowedTools")? })
+        }
+        other => fail r.bad("tools of the kind \"$other\" aren't supported")
+    }
+}
+
+/// The JSON Schema of an object whose properties are given as a map, or as a list with names.
+fn Reader.object_schema(r: Reader, id: yaml.NodeId) -> str needs { std.sys.Env } fails { BadFile } {
+    let .Some(properties) = r.doc.get(id, "properties") else { fail r.bad("an object has no properties") }
+    let names: Vec<str> = []
+    let fields: Vec<str> = []
+    let is_list = r.doc.kind(properties) is .Seq
+    let count = if is_list { r.doc.child_count(properties) } else { r.doc.pair_count(properties) }
+    for i in 0..count {
+        let place = if is_list { i } else { i * 2 + 1 }
+        let .Some(property) = r.doc.at(properties, place) else { continue }
+        let name = if is_list { r.text(property, "name")? ?? "" } else { r.keys(properties)[i].clone() }
+        if name.is_empty() { fail r.bad("a property has no name") }
+        let schema = r.property_schema(property)?
+        // OpenAI wants every property to be required, so one that may be missing may be null instead.
+        if !r.yes(property, "required", false)? { schema = "{\"anyOf\":[$schema,{\"type\":\"null\"}]}" }
+        fields.push("${std.json.encode(name)}:$schema")
+        names.push(name)
+    }
+    "{\"type\":\"object\",\"properties\":{${std.text.join(fields, ",")}},\"required\":${std.json.encode(names)},\"additionalProperties\":false}"
+}
+
+fn Reader.property_schema(r: Reader, id: yaml.NodeId) -> str needs { std.sys.Env } fails { BadFile } {
+    let kind = r.text(id, "kind")? ?? r.text(id, "type")? ?? ""
+    let about = match r.text(id, "description")? { .Some(d) => ",\"description\":${std.json.encode(d)}", .None => "" }
+    match kind {
+        "object" => { let whole = r.object_schema(id)?; "${whole[0..whole.len() - 1]}$about}" }
+        "array" => {
+            let .Some(items) = r.doc.get(id, "items") else { fail r.bad("an array has no items") }
+            "{\"type\":\"array\",\"items\":${r.property_schema(items)?}$about}"
+        }
+        "string" | "number" | "integer" | "boolean" => {
+            let choices = r.texts(id, "enum")?
+            "{\"type\":\"$kind\"${if choices.is_empty() { "" } else { ",\"enum\":${std.json.encode(choices)}" }}$about}"
+        }
+        other => fail r.bad("a property can't be of the kind \"$other\"")
+    }
+}
+
+/// Every agent in a folder's `.yaml` files, by file name.
+pub fn agents_in(folder: str) -> Vec<AgentFile> needs { std.sys.Env, std.sys.Fs } fails { BadFile } {
+    let all: Vec<AgentFile> = []
+    for name in names_in(folder)? {
+        if !name.ends_with(".yaml") && !name.ends_with(".yml") { continue }
+        let path = std.path.join(folder, name)
+        let file = parse_agent(read_text(path)?, path)?
+        if all.any({ a => a.name == file.name }) { fail BadFile { path, why: "there is another agent called ${file.name}" } }
+        all.push(file)
+    }
+    all
+}
+
+/// Makes sure that the toolbox has every tool that the file names, since a missing one would only
+/// show in worse answers.
+pub fn AgentFile.check_tools(file: AgentFile) needs { agent.Toolbox } fails { BadFile } {
+    let specs = agent.Toolbox.specs()
+    for name in file.tools { if !specs.any({ s => s.name == name }) { fail BadFile { path: file.name.clone(), why: "there is no tool called $name" } } }
+}
+
+fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { BadFile } {
+    let found = std.sys.Fs.list(folder) catch { _ => fail BadFile { path: folder.clone(), why: "the folder can't be read" } }
+    let names: Vec<str> = []
+    for f in found { if !f.name.starts_with(".") && !(f.kind is .Symlink) { names.push(f.name.clone()) } }
+    names.sort()
+    names
+}
+
+const LONGEST_FILE: u64 = 200000
+
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { BadFile } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, LONGEST_FILE) catch { _ => fail BadFile { path: path.clone(), why: "it can't be read, or is longer than $LONGEST_FILE bytes" } }
+    bytes.to_str() catch { _ => fail BadFile { path: path.clone(), why: "it isn't text" } }
+}
