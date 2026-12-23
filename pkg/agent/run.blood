@@ -43,6 +43,8 @@ pub enum RunError {
     CutOff
     DuplicateTool { name: str }
     UnknownAgent { name: str }
+    /// For a layer around the agents that doesn't let a run start or end. The user sees `why`.
+    NotAllowed { why: str }
     /// A workflow's graph can't be run. See [[Graph.problem]].
     BadGraph { why: str }
     /// Two steps of a workflow have the same name, or one has none.

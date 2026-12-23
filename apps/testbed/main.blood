@@ -169,12 +169,24 @@ layer TestAgents(providers_url: str, tried: str): agent.server.Agents
     }
 }
 
+/// Middleware around whole runs: it sees every question to every agent, and how each run went.
+layer Guarded: agent.server.Agents needs { agent.server.Agents, agent.Events } {
+    fn list() -> Vec<agent.server.AgentInfo> { agent.server.Agents.list() }
+    fn run(name: str, caller: agent.server.Caller, history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome fails { agent.RunError } {
+        let asked = progress.added.any({ m => m.role is .user && m.text() == "say forbidden" })
+        if asked { fail .NotAllowed { why: "We don't talk about that." } }
+        let out = agent.server.Agents.run(name, caller, history, progress)?
+        if out.text.contains("unmentionable") { fail .NotAllowed { why: "The answer isn't fit to be kept." } }
+        out
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let url = std.sys.Env.var("MODEL_URL") ?? ""
         let providers_url = std.sys.Env.var("PROVIDERS_URL") ?? ""
         let tried = std.sys.Env.var("MCP_SERVER") ?? ""
-        provide { http.DnsLookup, agent.Events.ToServer, agent.models.Credentials.Fixed("test"), agent.Model.OpenAiChat(url), agent.Model.Retry(agent.RetryPolicy {}), TestAgents(providers_url, tried) } {
+        provide { http.DnsLookup, agent.Events.ToServer, agent.models.Credentials.Fixed("test"), agent.Model.OpenAiChat(url), agent.Model.Retry(agent.RetryPolicy {}), TestAgents(providers_url, tried), Guarded } {
             agent.server.run_app()
         }
     }

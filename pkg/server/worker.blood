@@ -141,6 +141,7 @@ fn explain(e: agent.RunError) -> str {
         .DuplicateTool { name } => "Two tools are called $name."
         .UnknownAgent { name } => "There is no agent called $name any more."
         .RepeatedStep { step } => "Two steps of the workflow are called \"$step\"."
+        .NotAllowed { why } => why.clone()
         .BadGraph { why } => "The agent's workflow is wrong: $why."
         .Unusable { step, why } => "The answer in step \"$step\" can't be used: $why."
     }

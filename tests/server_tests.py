@@ -218,6 +218,11 @@ def a_workflow_keeps_its_steps_apart(s):
     assert [e["id"] for e in past[0]["events"]] == [e["id"] for e in everything if e["type"] != "text.delta" and not repeats_results(e)]
     assert "Opaque" not in json.dumps(past)
 
+def a_layer_around_the_agents_can_refuse(s):
+    before = len(mock_model.requests); es = s.ask("say forbidden")
+    assert outcome(es) == {"status": "failed", "error": "We don't talk about that."} and not any("say forbidden" in json.dumps(r) for r in mock_model.requests[before:]), es
+    assert outcome(s.ask("say unmentionable")) == {"status": "failed", "error": "The answer isn't fit to be kept."}
+
 def a_failed_run_can_be_continued(s):
     session = s.session(); note = FOLDER / f"{uuid.uuid4()}"
     run, stream = s.start(session, "tools " + json.dumps([["note", {"path": str(note), "line": "once", "wait_ms": 0}]] + [["crash", {}]] * 4)); first = list(stream)
@@ -862,7 +867,7 @@ def search_suggestions_get_a_page_of_their_own(s, database):
     assert reply.status == 200 and ".chip" in page and "sandbox" in reply.headers["Content-Security-Policy"] and "script-src" not in reply.headers["Content-Security-Policy"]
     assert "chip" not in json.dumps([e["data"] for e in s.follow(run)])
 
-SHARED = [an_answer_can_start_over_from_a_step, a_graph_goes_in_circles_and_starts_over, thoughts_code_and_pictures_are_shown_and_saved, recordings_reach_the_model, files_go_along_with_the_steps_of_a_workflow, files_without_an_answer_take_no_room, large_files_go_along_with_steps_and_during_a_run, oversized_requests_are_refused, a_program_hears_that_its_conversation_was_deleted, files_reach_the_model_and_nobody_else, unusable_files_are_refused, a_file_that_got_no_answer_is_left_out_later, words_during_a_run_are_answered_in_it, words_nobody_read_are_dropped_with_the_run, no_words_are_lost_at_the_end_of_a_run, facts_are_remembered_until_forgotten,
+SHARED = [a_layer_around_the_agents_can_refuse, an_answer_can_start_over_from_a_step, a_graph_goes_in_circles_and_starts_over, thoughts_code_and_pictures_are_shown_and_saved, recordings_reach_the_model, files_go_along_with_the_steps_of_a_workflow, files_without_an_answer_take_no_room, large_files_go_along_with_steps_and_during_a_run, oversized_requests_are_refused, a_program_hears_that_its_conversation_was_deleted, files_reach_the_model_and_nobody_else, unusable_files_are_refused, a_file_that_got_no_answer_is_left_out_later, words_during_a_run_are_answered_in_it, words_nobody_read_are_dropped_with_the_run, no_words_are_lost_at_the_end_of_a_run, facts_are_remembered_until_forgotten,
           documents_can_be_searched, long_conversations_are_shortened_once, search_suggestions_get_a_page_of_their_own,
           streams_text_as_it_is_written, replays_a_finished_run, reconnects_without_losing_or_repeating_text, remembers_the_conversation, uses_tools_as_the_signed_in_user, only_harmless_tools_run_side_by_side,
           a_crashing_tool_is_reported_to_the_model, a_tool_that_always_crashes_ends_the_run, a_workflow_keeps_its_steps_apart, a_failed_run_can_be_continued, an_impossible_position_is_harmless, long_answers_arrive_whole_even_when_read_slowly, a_long_conversation_comes_in_parts,
