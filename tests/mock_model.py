@@ -73,7 +73,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if order == "tools" and last_user == len(messages) - 1:
                 asked = json.loads(rest)
-                if isinstance(asked, dict): self.chunk({"content": asked["say"]}); asked = asked["calls"]
+                if isinstance(asked, dict): self.chunk({"content": asked["say"]}); time.sleep(asked.get("pause", 0)); asked = asked["calls"]
                 for i, (name, args) in enumerate(asked):
                     self.chunk({"tool_calls": [{"index": i, "id": f"call_{len(requests)}_{i}", "function": {"name": name, "arguments": args if isinstance(args, str) else json.dumps(args)}, "extra_content": {"google": {"thought_signature": f"sig{i}"}}}]})
                 self.chunk({}, "tool_calls", usage)

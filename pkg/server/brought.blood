@@ -11,6 +11,8 @@ pub struct Brought {
     state: str = ""
     /// The JSON Schema of an object that the answer has to be, or empty. See [[Caller.fit]].
     answer_schema: str = ""
+    /// The program has no way to ask its user for approval, so what needs that is never done.
+    nobody_to_ask: bool = false
 }
 
 const MOST_BROUGHT_TOOLS: u64 = 64

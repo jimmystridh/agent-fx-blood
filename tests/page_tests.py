@@ -10,7 +10,7 @@ Needs the same Postgres settings as server_tests.py. BROWSER=chromium uses Playw
 import json, os, struct, sys, time, uuid, zlib
 from playwright.sync_api import expect, sync_playwright
 os.environ.setdefault("FIRST_PORT", "19800")
-from server_tests import MODEL_PORT, Server, mock_model, psql
+from server_tests import FOLDER, MODEL_PORT, Server, mock_model, psql
 
 HOSTILE = """# Title <b>not bold</b>
 
@@ -126,6 +126,77 @@ def an_answer_can_start_over_from_a_step(page):
     same_after_reload(page)
     ask(page, "say more", "trouble"); finished(page)
     expect(page.locator(".restart:visible")).to_have_count(0)
+
+def noted(line="x"):
+    note = FOLDER / f"{uuid.uuid4()}"
+    return note, ["send", {"path": str(note), "line": line}]
+def card(page, n=0): return page.locator(".approval").nth(n)
+
+def the_user_approves_or_declines_what_an_agent_wants_to_do(page):
+    (one, first), (two, second) = noted("<b>Hello</b>\nthere"), noted()
+    ask(page, "tools " + json.dumps([first, second]))
+    expect(page.locator(".approval")).to_have_count(2)
+    assert card(page).locator("h3").inner_text() == "May I use send?" and card(page).locator("dt").all_inner_texts() == ["path", "line"], card(page).inner_text()
+    assert card(page).locator("dd").nth(1).inner_text() == "<b>Hello</b>\nthere" and not one.exists()
+    expect(page.locator(".working")).to_have_count(0); expect(page.locator("#input")).to_have_attribute("placeholder", "Approve or decline above, or write something else")
+    expect(page.locator("#list .open .needed")).to_have_count(1)
+    card(page, 1).get_by_label("Note for the agent").fill("Not today")
+    card(page, 1).get_by_role("button", name="Decline").click()
+    expect(page.locator(".approval")).to_have_count(1)
+    page.reload(); expect(page.locator(".approval")).to_have_count(1); expect(page.locator(".working")).to_have_count(0)
+    expect(page.locator("#stop")).to_be_visible(); expect(page.locator("#send")).to_be_hidden()
+    card(page).get_by_role("button", name="Approve", exact=True).click(); finished(page)
+    expect(page.locator(".approval")).to_have_count(0); expect(page.locator("#list .needed")).to_have_count(0)
+    assert page.locator(".tool .state").all_inner_texts() == ["approved", "declined"] and one.read_text() == "<b>Hello</b>\nthere\n" and not two.exists()
+    assert "Not today" in page.locator(".tool pre").last.text_content()
+    same_after_reload(page)
+
+def an_approval_shows_exactly_what_will_be_used(page):
+    note = FOLDER / f"{uuid.uuid4()}"; long = "word " * 400; path = json.dumps(str(note))
+    raw = [f'{{"path": {path}, "line": 9007199254740993}}', f'{{"path": {path}, "line": "a", "line": "b"}}', json.dumps({"path": str(note), "line": "to \u202eab"}), json.dumps({"line": long, "path": str(note)})]
+    ask(page, "tools " + json.dumps([["send", r] for r in raw])); expect(page.locator(".approval")).to_have_count(4)
+    values = lambda n: card(page, n).locator("dd").all_inner_texts()
+    assert values(0)[1] == "9007199254740993" and values(1) == [raw[1]] and values(2)[1] == "to [U+202E]ab", (values(0), values(1), values(2))
+    assert card(page, 3).locator("dt").all_inner_texts() == ["line\n2,000 characters", "path"] and card(page, 3).locator("dd").nth(1).is_visible()
+    page.click("#stop"); finished(page)
+
+def a_double_click_decides_only_once(page):
+    (one, first), (two, second) = noted(), noted("a longer line")
+    ask(page, "tools " + json.dumps([first, second])); expect(page.locator(".approval")).to_have_count(2); expect(page.locator(".working")).to_have_count(0)
+    page.evaluate("scrollTo(0, 0)"); button = lambda n: card(page, n).get_by_role("button", name="Approve", exact=True)
+    at = button(0).bounding_box(); x, y = at["x"] + at["width"] / 2, at["y"] + at["height"] / 2
+    page.mouse.move(x, y); page.mouse.down(click_count=1); page.mouse.up(click_count=1); expect(page.locator(".approval")).to_have_count(1)
+    now = button(0).bounding_box(); page.mouse.move(now["x"] + 5, now["y"] + 5); page.mouse.down(click_count=2); page.mouse.up(click_count=2); page.wait_for_timeout(300)
+    assert page.locator(".approval").count() == 1 and button(0).is_enabled()
+    button(0).focus(); page.keyboard.press("Enter"); finished(page); assert one.exists() and two.exists() and page.evaluate("document.activeElement.id") == "input"
+
+def a_tool_is_approved_for_the_whole_conversation(page):
+    notes, calls = zip(*[noted() for _ in range(3)])
+    ask(page, "tools " + json.dumps(calls[:2])); expect(page.locator(".approval")).to_have_count(2)
+    card(page).get_by_role("button", name="Approve in this whole conversation").click(); finished(page)
+    ask(page, "tools " + json.dumps(calls[2:])); finished(page)
+    assert all(n.exists() for n in notes) and page.locator(".approval").count() == 0
+
+def the_user_writes_something_else_or_stops_what_waits(page):
+    note, call = noted(); ask(page, "tools " + json.dumps([call])); expect(page.locator(".approval")).to_have_count(1); expect(page.locator(".working")).to_have_count(0)
+    page.fill("#input", "say never mind"); page.keyboard.press("Enter"); finished(page)
+    expect(page.locator(".run > .text")).to_have_text(["never mind"]); assert page.locator(".tool .state").all_inner_texts() == ["not approved"]
+    same_after_reload(page)
+    ask(page, "tools " + json.dumps([call])); expect(page.locator(".approval")).to_have_count(1); expect(page.locator(".working")).to_have_count(0)
+    page.click("#stop"); finished(page); expect(page.locator(".approval")).to_have_count(0); expect(page.locator(".run").last.locator(".problem")).to_have_text("Stopped.")
+    page.get_by_role("button", name="Continue").click(); expect(page.locator(".approval")).to_have_count(1)
+    card(page).get_by_role("button", name="Approve", exact=True).click(); finished(page)
+    assert note.read_text() == "x\n"
+
+def a_workflow_waits_for_the_user(page):
+    ask(page, "flow it", "sign"); expect(card(page).locator("h3")).to_have_text("May I go on?"); expect(card(page).locator("p")).to_have_text('Sign "flow it"?')
+    assert card(page).get_by_role("button").all_inner_texts() == ["Approve", "Decline"]
+    expect(page.locator(".working")).to_have_count(0)
+    other = page.context.new_page(); other.goto(page.url); expect(other.locator(".approval")).to_have_count(1)
+    card(other).get_by_label("Note for the agent").fill("go"); card(other).get_by_role("button", name="Approve").click(); finished(other); other.close()
+    card(page).get_by_role("button", name="Decline").click(); finished(page)
+    expect(page.locator(".run > .text")).to_have_text(["notes: signed go"])
+    same_after_reload(page)
 
 def a_stopped_answer_can_be_continued(page):
     ask(page, "say " + " ".join(f"w{i}" for i in range(40)))
@@ -340,7 +411,7 @@ def everything_fits_on_a_phone(page):
     page.click("#menu"); expect(page.locator("#side")).to_be_visible()
     page.keyboard.press("Escape"); expect(page.locator("#side")).to_be_hidden()
 
-TESTS = [an_answer_can_start_over_from_a_step, thoughts_code_and_pictures_are_shown, a_recording_can_be_played, files_are_sent_and_shown, a_large_picture_is_made_smaller, files_can_be_dropped_and_pasted, unusable_files_come_back_with_the_reason, something_can_be_added_while_it_answers, a_slow_message_is_not_mistaken_for_a_quick_one, what_was_not_read_can_be_sent_again,
+TESTS = [the_user_approves_or_declines_what_an_agent_wants_to_do, an_approval_shows_exactly_what_will_be_used, a_double_click_decides_only_once, a_tool_is_approved_for_the_whole_conversation, the_user_writes_something_else_or_stops_what_waits, a_workflow_waits_for_the_user, an_answer_can_start_over_from_a_step, thoughts_code_and_pictures_are_shown, a_recording_can_be_played, files_are_sent_and_shown, a_large_picture_is_made_smaller, files_can_be_dropped_and_pasted, unusable_files_come_back_with_the_reason, something_can_be_added_while_it_answers, a_slow_message_is_not_mistaken_for_a_quick_one, what_was_not_read_can_be_sent_again,
          sources_are_linked_where_they_belong, a_shortened_conversation_says_so, documents_and_facts_can_be_managed, model_text_never_becomes_markup, common_markdown_is_understood, a_tool_call_can_be_opened_and_looks_the_same_after_a_reload, steps_of_a_workflow_are_shown_with_their_results, a_stopped_answer_can_be_continued,
          a_failure_is_explained, a_lost_connection_loses_and_repeats_nothing, problems_are_said_in_plain_words, another_conversation_can_be_opened_while_one_answers, a_long_answer_is_followed_to_its_end, a_long_conversation_can_be_read_from_the_start, deleting_a_conversation_takes_two_clicks,
          shift_enter_makes_a_new_line, everything_fits_on_a_phone]

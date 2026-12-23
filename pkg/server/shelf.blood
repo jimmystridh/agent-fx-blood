@@ -17,6 +17,11 @@ fn keep_fact(owner: str, fact: str) -> bool needs { sql.Db } fails { sql.Error }
     sql.scalar<i64>("SELECT count(*) FROM facts WHERE owner = ? AND body = ?", [sql.text(owner), sql.text(fact)])? == 1
 }
 
+/// Forgets the user's fact number `id` if those are its words: that is what they approved.
+fn forget_said_fact(owner: str, id: i64, words: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM facts WHERE owner = ? AND id = ? AND lower(btrim(body)) = lower(btrim(?))", [sql.text(owner), sql.int(id), sql.text(words)])? == 1
+}
+
 fn forget_fact(owner: str, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
     sql.exec("DELETE FROM facts WHERE owner = ? AND id = ?", [sql.text(owner), sql.int(id)])? == 1
 }
@@ -209,13 +214,13 @@ fn listed(found: Vec<Passage>, otherwise: str) -> Told {
 /// Does what a worker asked for, in the name of the run's user.
 fn serve_ask(ask: Ask, owner: str) -> Told needs { sql.Db, agent.models.Embeddings, Log } fails { sql.Error } {
     match ask {
-        .Heard | .ChangeState { .. } => Told {}
+        .Heard | .ChangeState { .. } | .Decide { .. } => Told {}
         .Remember { fact } => {
             let short = fact.trim().replace("\0", "")
             if short.is_empty() || short.len() > LONGEST_FACT { return Told { problem: "A fact has to be between 1 and $LONGEST_FACT bytes long." } }
             if keep_fact(owner, short)? { Told { text: "Remembered." } } else { Told { problem: "There is no room for more. Something has to be forgotten first." } }
         }
-        .Forget { id } => if forget_fact(owner, id)? { Told { text: "Forgotten." } } else { Told { problem: "There is no fact with that number." } }
+        .Forget { id, words } => if forget_said_fact(owner, id, words)? { Told { text: "Forgotten." } } else { Told { problem: "There is no fact with that number and those words. Repeat it word for word." } }
         .Search { question, words } => listed(search_passages(owner, words, meaning_of(question))?, "Nothing in the documents matches. Try other words, or words in the documents' language.")
         .Read { document, from } => listed(read_passages(owner, document, from)?, "There is no such document, or nothing from that passage on.")
     }
@@ -230,9 +235,10 @@ pub shareable service Memory {
     @agent.tool(safe_to_retry: true)
     fn remember(fact: str) -> str fails { agent.ToolError }
 
-    /// Forgets a remembered fact, by the number it has in your instructions.
-    @agent.tool(safe_to_retry: true)
-    fn forget(number: i64) -> str fails { agent.ToolError }
+    /// Forgets a remembered fact. Give the number that it has in your instructions, and the fact itself,
+    /// word for word, for the user to see.
+    @agent.tool(safe_to_retry: true, needs_approval: true)
+    fn forget(number: i64, fact: str) -> str fails { agent.ToolError }
 }
 
 /// The documents that the user has added.
@@ -260,7 +266,7 @@ fn asked(ask: Ask) -> str needs { Server } fails { agent.ToolError } {
 
 pub layer Memory.OnServer: Memory needs { Server } {
     fn remember(fact: str) -> str fails { agent.ToolError } { asked(.Remember { fact: fact.clone() })? }
-    fn forget(number: i64) -> str fails { agent.ToolError } { asked(.Forget { id: number })? }
+    fn forget(number: i64, fact: str) -> str fails { agent.ToolError } { asked(.Forget { id: number, words: fact.clone() })? }
 }
 
 pub layer Documents.OnServer: Documents needs { Server } {

@@ -21,6 +21,10 @@ shareable service Trouble {
 
     /// Says who is asking.
     fn whoami() -> str
+
+    /// Writes a line to the file, if the user agrees.
+    @agent.tool(needs_approval: true)
+    fn send(path: str, line: str) -> str
 }
 
 fn write_note(path: str, line: str, wait_ms: i64) -> str needs { std.sys.Clock, std.sys.Fs } {
@@ -46,6 +50,7 @@ layer Trouble.Live(caller: agent.server.Caller): Trouble needs { std.sys.Clock, 
         "ok"
     }
     fn whoami() -> str { "${caller.id} ${caller.email}" }
+    fn send(path: str, line: str) -> str { write_note(path, line, 0) }
 }
 
 @derive(std.Json, agent.Schema)
@@ -63,6 +68,18 @@ fn flow(history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome 
             all
         })?
         agent.resume(agent.Config { model: "mock", system: std.text.join(notes, " | ") }, history, progress)?
+    }
+}
+
+/// Goes on once a person has said yes or no.
+fn sign(history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome needs { agent.Model, agent.Toolbox, agent.Events, std.tasks.Tasks } fails { agent.RunError } {
+    provide { agent.Steps.Of(progress) } {
+        let paper = progress.question()
+        // A text that depends on how far the run got, as no text should.
+        let what = if paper.starts_with("flow changing") { "Sign page ${progress.steps.len()}?" } else { "Sign \"$paper\"?" }
+        let decision = agent.approve("sign", what)?
+        let seal = if paper.starts_with("flow twice") { if agent.approve("seal", "Seal it?")?.is_approved() { "sealed" } else { "not sealed" } } else { "" }
+        agent.resume(agent.Config { model: "mock", system: "${if decision.is_approved() { "signed" } else { "not signed" }} ${decision.note}$seal" }, history, progress)?
     }
 }
 
@@ -140,17 +157,17 @@ fn on_provider(name: str, url: str, history: Vec<agent.Message>, progress: agent
 
 /// An MCP server to try, as JSON: `tests/mcp_tests.py` passes it in `MCP_SERVER`.
 @derive(std.Json)
-struct Tried { url: str = "", command: Vec<str> = [], only: Vec<str> = [], cache_folder: str, start_ms: u64 = 15000, call_ms: u64 = 60000, with_prompts: bool = false, with_resources: bool = false }
+struct Tried { url: str = "", command: Vec<str> = [], only: Vec<str> = [], cache_folder: str, start_ms: u64 = 15000, call_ms: u64 = 60000, with_prompts: bool = false, with_resources: bool = false, asks_first: bool = false }
 
 fn Tried.server(t: Tried) -> agent.mcp.Server {
     let reach = if t.command.is_empty() { agent.mcp.Reach.Address { url: t.url.clone() } } else { agent.mcp.Reach.Program { command: t.command[0].clone(), args: t.command.slice(1, t.command.len()), env: [("GIVEN", "yes")] } }
-    agent.mcp.Server { name: "tried", reach, only: t.only.clone(), cache_folder: t.cache_folder.clone(), start_ms: t.start_ms, call_ms: t.call_ms, with_prompts: t.with_prompts, with_resources: t.with_resources }
+    agent.mcp.Server { name: "tried", reach, only: t.only.clone(), cache_folder: t.cache_folder.clone(), start_ms: t.start_ms, call_ms: t.call_ms, with_prompts: t.with_prompts, with_resources: t.with_resources, approval: if t.asks_first { .UnlessReadOnly } else { .Never } }
 }
 
 layer TestAgents(providers_url: str, tried: str): agent.server.Agents
     needs { agent.Model, agent.Events, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, http.HostLookup }
 {
-    fn list() -> Vec<agent.server.AgentInfo> { [agent.server.AgentInfo { name: "trouble", about: "Uses tools that go wrong" }, agent.server.AgentInfo { name: "artist", about: "Thinks aloud and draws" }, agent.server.AgentInfo { name: "flow", about: "Plans, looks things up and sums up" }, agent.server.AgentInfo { name: "graph", about: "Goes in a circle once" }, agent.server.AgentInfo { name: "brief", about: "Shortens what was said before" }] }
+    fn list() -> Vec<agent.server.AgentInfo> { [agent.server.AgentInfo { name: "trouble", about: "Uses tools that go wrong" }, agent.server.AgentInfo { name: "artist", about: "Thinks aloud and draws" }, agent.server.AgentInfo { name: "flow", about: "Plans, looks things up and sums up" }, agent.server.AgentInfo { name: "graph", about: "Goes in a circle once" }, agent.server.AgentInfo { name: "brief", about: "Shortens what was said before" }, agent.server.AgentInfo { name: "sign", about: "Waits for a signature" }] }
     fn run(name: str, caller: agent.server.Caller, history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome fails { agent.RunError } {
         if name == "mcp" {
             let server = std.json.decode<Tried>(tried) catch { std.json.Bad { .. } => fail .UnknownAgent { name: "mcp without MCP_SERVER" } }
@@ -161,6 +178,7 @@ layer TestAgents(providers_url: str, tried: str): agent.server.Agents
         provide { Trouble.Live(caller), agent.server.Memory.OnServer, agent.server.Documents.OnServer, agent.Toolbox.Empty, Trouble.Tools, agent.server.Memory.Tools, agent.server.Documents.Tools, agent.Toolbox.Brought(caller) } {
             if PROVIDERS.contains(name) { return on_provider(name, providers_url, history, progress)? }
             if name == "flow" { return flow(history, progress)? }
+            if name == "sign" { return sign(history, progress)? }
             if name == "graph" { return graph(history, progress)? }
             if name == "brief" { return agent.resume(agent.Config { model: "mock", shorten_above: 60 }, history, progress)? }
             if name != "trouble" { fail .UnknownAgent { name: name.clone() } }

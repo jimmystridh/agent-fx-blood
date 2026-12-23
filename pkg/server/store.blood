@@ -10,7 +10,12 @@ ALTER TABLE sessions ADD COLUMN IF NOT EXISTS outside TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS session_by_outside_name ON sessions(owner, outside);
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS unread BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS brought TEXT NOT NULL DEFAULT '{}';
-CREATE UNIQUE INDEX IF NOT EXISTS one_active_run ON runs(session) WHERE status IN ('queued', 'running');
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS answers BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS wake_at BIGINT NOT NULL DEFAULT 0;
+DROP INDEX IF EXISTS one_active_run;
+CREATE UNIQUE INDEX IF NOT EXISTS one_unfinished_run ON runs(session) WHERE status IN ('queued', 'running', 'waiting');
+CREATE TABLE IF NOT EXISTS decisions(run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, about BIGINT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run, about));
+CREATE TABLE IF NOT EXISTS allowed(session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, agent TEXT NOT NULL, tool TEXT NOT NULL, PRIMARY KEY(session, agent, tool));
 CREATE INDEX IF NOT EXISTS runs_of_session ON runs(session, created_at);
 CREATE INDEX IF NOT EXISTS waiting_runs ON runs(lease_until) WHERE status IN ('queued', 'running');
 CREATE TABLE IF NOT EXISTS events(run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, seq BIGINT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run, seq));
@@ -129,10 +134,11 @@ struct Said { n: i64, body: str }
 
 const MOST_UNREAD: i64 = 20
 
-/// Adds the user's message to a run, if it's theirs and still going.
+/// Adds the user's message to a run, if it's theirs and still going. One that waits for approval goes on
+/// with that instead.
 fn say_in_run(run: str, owner: str, message: str) -> bool needs { sql.Db } fails { sql.Error } {
     sql.exec(
-        "WITH r AS (UPDATE runs SET unread = unread + 1 FROM sessions s WHERE runs.id = ? AND s.id = runs.session AND s.owner = ? AND status IN ('queued', 'running') AND unread < ? RETURNING runs.id) INSERT INTO said(run, body) SELECT id, ? FROM r",
+        "WITH r AS (UPDATE runs SET unread = unread + 1, status = CASE WHEN status = 'waiting' THEN 'queued' ELSE status END FROM sessions s WHERE runs.id = ? AND s.id = runs.session AND s.owner = ? AND status IN ('queued', 'running', 'waiting') AND unread < ? RETURNING runs.id, runs.status), $WOKEN INSERT INTO said(run, body) SELECT id, ? FROM r",
         [sql.text(run), sql.text(owner), sql.int(MOST_UNREAD), sql.text(message)],
     )? == 1
 }
@@ -172,11 +178,20 @@ fn give_back(run: str, epoch: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("UPDATE runs SET status = 'queued' WHERE id = ? AND epoch = ? AND status = 'running'", [sql.text(run), sql.int(epoch)])?
 }
 
-/// Ends a run that waits for its turn. Its supervisor ends one that is going on. A document is always
+/// Ends a run that waits for its turn or for approval. Its supervisor ends one that is going on. A document is always
 /// ended by a supervisor, which marks it as failed.
 fn request_cancel(run: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
+    // Between the two attempts, a run can begin or be put aside.
+    for _ in 0..3 {
+        if try_cancel(run, owner)? { return true }
+        if !is_going(status_of(run, owner)? ?? "") { return false }
+    }
+    false
+}
+
+fn try_cancel(run: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
     let ended = sql.exec(
-        "WITH done AS (UPDATE runs SET status = 'cancelled', unread = 0 FROM sessions s WHERE runs.id = ? AND s.id = runs.session AND s.owner = ? AND status = 'queued' AND agent <> ? RETURNING runs.id), $DROPPED INSERT INTO events(run, seq, kind, body) SELECT id, (SELECT coalesce(max(seq), 0) + 1 FROM events WHERE run = done.id), 'run.finished', ? FROM done",
+        "WITH done AS (UPDATE runs SET status = 'cancelled', unread = 0 FROM sessions s WHERE runs.id = ? AND s.id = runs.session AND s.owner = ? AND status IN ('queued', 'waiting') AND agent <> ? RETURNING runs.id), $DROPPED, woken AS (UPDATE events SET kind = 'run.continued' WHERE run IN (SELECT id FROM done) AND kind = 'run.waiting') INSERT INTO events(run, seq, kind, body) SELECT id, (SELECT coalesce(max(seq), 0) + 1 FROM events WHERE run = done.id), 'run.finished', ? FROM done",
         [sql.text(run), sql.text(owner), sql.text(READER), sql.text(std.json.encode(FinishedBody { status: "cancelled", error: "" }))],
     )? == 1
     if ended { return true }
@@ -186,6 +201,9 @@ fn request_cancel(run: str, owner: str) -> bool needs { sql.Db } fails { sql.Err
 fn events_after(run: str, seq: i64) -> Vec<Saved> needs { sql.Db } fails { sql.Error } {
     sql.query_as<Saved>("SELECT seq, coalesce(lag(seq) OVER (ORDER BY seq), ?) AS before, kind, body FROM events WHERE run = ? AND seq > ? ORDER BY seq", [sql.int(seq), sql.text(run), sql.int(seq)])?
 }
+
+/// Whether a run with this status isn't over yet.
+fn is_going(status: str) -> bool { status == "queued" || status == "running" || status == "waiting" }
 
 /// The run's status, if it belongs to `owner`.
 fn status_of(run: str, owner: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
@@ -274,7 +292,7 @@ fn session_exists(session: str, owner: str) -> bool needs { sql.Db } fails { sql
 }
 
 fn active_run(session: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    sql.scalar_opt<str>("SELECT id FROM runs WHERE session = ? AND status IN ('queued', 'running')", [sql.text(session)])?
+    sql.scalar_opt<str>("SELECT id FROM runs WHERE session = ? AND status IN ('queued', 'running', 'waiting')", [sql.text(session)])?
 }
 
 @derive(sql.Row)
@@ -379,8 +397,8 @@ fn progress(events: Vec<Saved>) -> agent.Progress fails { sql.Error } {
     let steps: Vec<agent.StepProgress> = []
     for e in events {
         if e.kind == "run.stopped" {
-            own.turns_forgiven = agent.turns_in(own.added)
-            for s in mut steps { s.turns_forgiven = agent.turns_in(s.added) }
+            forgive(mut own)
+            for s in mut steps { forgive(mut s) }
             continue
         }
         if !e.kind.starts_with("step.") { take_in(mut own, e.kind, e.body)?; continue }
@@ -394,7 +412,13 @@ fn progress(events: Vec<Saved>) -> agent.Progress fails { sql.Error } {
             steps[at] = s
         }
     }
-    agent.Progress { added: own.added.clone(), started: own.started.clone(), results: own.results.clone(), turns_forgiven: own.turns_forgiven, steps }
+    agent.Progress { added: own.added.clone(), started: own.started.clone(), results: own.results.clone(), asked: own.asked.clone(), decisions: own.decisions.clone(), turns_forgiven: own.turns_forgiven, steps }
+}
+
+/// The user stopped the run and lets it go on later. What they had approved by then has to be approved again.
+fn forgive(mut p: agent.StepProgress) {
+    p.turns_forgiven = agent.turns_in(p.added)
+    p.decisions.retain({ d => !d.is_approved() })
 }
 
 fn take_in(mut p: agent.StepProgress, kind: str, body: str) fails { sql.Error } {
@@ -403,7 +427,11 @@ fn take_in(mut p: agent.StepProgress, kind: str, body: str) fails { sql.Error } 
             p.added.push(body_as<agent.Message>(body)?)
             p.started.clear()
             p.results.clear()
+            p.asked.clear()
+            p.decisions.clear()
         }
+        "approval.asked" => p.asked.push(body_as<AskedBody>(body)?.id.clone()),
+        "approval.given" => p.decisions.push(body_as<agent.Decision>(body)?),
         "tool.started" => p.started.push(body_as<StartedBody>(body)?.id.clone()),
         "tool.finished" => {
             let t = body_as<ResultBody>(body)?
@@ -436,13 +464,13 @@ fn restart_run(run: str, owner: str, step: str) -> Option<i64> needs { sql.Db } 
 }
 
 @derive(sql.Row)
-struct Listed { id: str, updated_ms: i64, question: str }
+struct Listed { id: str, updated_ms: i64, question: str, waiting: bool }
 
 /// The owner's latest conversations, newest first, each with the message it began with. Those from
 /// AG-UI are left out: its clients have a page of their own, and some begin a new thread each time.
 fn conversations(owner: str) -> Vec<Listed> needs { sql.Db } fails { sql.Error } {
     sql.query_as<Listed>(
-        "SELECT s.id, (extract(epoch FROM r.latest) * 1000)::bigint AS updated_ms, e.body AS question FROM sessions s JOIN LATERAL (SELECT max(created_at) AS latest, (array_agg(id ORDER BY created_at))[1] AS first FROM runs WHERE session = s.id) r ON r.first IS NOT NULL JOIN events e ON e.run = r.first AND e.seq = 1 WHERE s.owner = ? AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = s.id) AND coalesce(s.outside, '') NOT LIKE 'ag-ui:%' AND coalesce(s.outside, '') NOT LIKE 'openai:%' ORDER BY r.latest DESC LIMIT 100",
+        "SELECT s.id, (extract(epoch FROM r.latest) * 1000)::bigint AS updated_ms, e.body AS question, EXISTS (SELECT 1 FROM runs WHERE session = s.id AND status = 'waiting') AS waiting FROM sessions s JOIN LATERAL (SELECT max(created_at) AS latest, (array_agg(id ORDER BY created_at))[1] AS first FROM runs WHERE session = s.id) r ON r.first IS NOT NULL JOIN events e ON e.run = r.first AND e.seq = 1 WHERE s.owner = ? AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = s.id) AND coalesce(s.outside, '') NOT LIKE 'ag-ui:%' AND coalesce(s.outside, '') NOT LIKE 'openai:%' ORDER BY r.latest DESC LIMIT 100",
         [sql.text(owner)],
     )?
 }
@@ -467,7 +495,7 @@ fn forget_older_than(days: u64, known_as: str = "") -> u64 needs { sql.Db } fail
 @derive(sql.Row)
 struct PastRun { id: str, agent: str, status: str, has_earlier: bool }
 
-fn PastRun.has_ended(r: PastRun) -> bool { r.status != "queued" && r.status != "running" }
+fn PastRun.is_quiet(r: PastRun) -> bool { !is_going(r.status) || r.status == "waiting" }
 
 @derive(sql.Row)
 struct PastEvent { run: str, seq: i64, kind: str, body: str }
@@ -488,7 +516,7 @@ fn runs_of(session: str, before: str) -> Vec<PastRun> needs { sql.Db } fails { s
 fn past_events(runs: Vec<PastRun>) -> Vec<PastEvent> needs { sql.Db } fails { sql.Error } {
     let all: Vec<PastEvent> = []
     for r in runs {
-        if !r.has_ended() { continue }
+        if !r.is_quiet() { continue }
         let events = sql.query_as<PastEvent>("SELECT run, seq, kind, body FROM events WHERE run = ? AND NOT (kind = 'text.delta' AND ? = 'completed') AND NOT (kind = 'message' AND body LIKE '{\"role\":\"tool\"%') AND NOT (kind = 'step.message' AND body LIKE '{\"step\":%,\"data\":{\"role\":\"tool\"%') ORDER BY seq", [sql.text(r.id), sql.text(r.status)])?
         for e in events { all.push(e.clone()) }
     }

@@ -34,6 +34,7 @@ const CHAT_COMPLETIONS: u32 = 31
 const RESPONSES: u32 = 32
 const RESPONSE: u32 = 33
 const CANCEL_RESPONSE: u32 = 34
+const DECIDE: u32 = 35
 
 const LARGEST_INPUT_BYTES: u64 = 262144
 /// Files are sent as base64, which is a third larger than they are.
@@ -67,6 +68,7 @@ layer Front: http.Exchange needs { Hub } {
         let uploads = http.BodyPlan.Worker { max_bytes: .Some(LARGEST_UPLOAD_BYTES) }
         b.add_with_plan(.Post, "/v1/sessions/{id}/runs", NEW_RUN, uploads)?
         b.add_with_plan(.Post, "/v1/runs/{id}/messages", SAY, uploads)?
+        b.add_with_plan(.Post, "/v1/runs/{id}/decisions", DECIDE, waits)?
         b.add_with_plan(.Get, "/v1/runs/{id}/suggestions", SUGGESTIONS, waits)?
         b.add_with_plan(.Get, "/v1/files/{id}", FILE, waits)?
         b.add_with_plan(.Post, "/ag-ui/{agent}", AG_UI, uploads)?
@@ -127,6 +129,12 @@ struct NewRun { agent: str, input: str, files: Vec<NewFile> = [] }
 struct NewMessage { input: str, files: Vec<NewFile> = [] }
 
 @derive(std.Json)
+struct Decisions { decisions: Vec<Answer> }
+
+@derive(std.Json)
+struct RunStatus { status: str }
+
+@derive(std.Json)
 struct Facts { facts: Vec<Fact> }
 
 @derive(std.Json)
@@ -142,7 +150,7 @@ struct SessionBody { id: str, messages: Vec<agent.Message>, active_run: Option<s
 struct MeBody { email: str, agents: Vec<AgentInfo> }
 
 @derive(std.Json)
-struct Conversation { id: str, title: str, updated_ms: i64 }
+struct Conversation { id: str, title: str, updated_ms: i64, waiting: bool }
 
 @derive(std.Json)
 struct Conversations { sessions: Vec<Conversation> }
@@ -164,7 +172,7 @@ fn past_runs(runs: Vec<PastRun>, events: Vec<PastEvent>) -> str {
         out.push_str("${if i == 0 { "" } else { "," }}{\"id\":\"${r.id}\",\"agent\":${std.json.encode(r.agent)},\"status\":\"${r.status}\",\"events\":[")
         let between = ""
         // A run may have ended since `runs` was read. The page follows it from the start instead.
-        if r.has_ended() {
+        if r.is_quiet() {
             for e in events {
                 if e.run != r.id { continue }
                 out.push_str("$between{\"id\":${e.seq},\"type\":\"${e.kind}\",\"data\":${public_body(Saved { seq: e.seq, before: 0, kind: e.kind.clone(), body: e.body.clone() })}}")
@@ -313,7 +321,7 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
         }
         CONVERSATIONS => {
             let listed: Vec<Conversation> = []
-            for c in conversations(caller.id)? { listed.push(Conversation { id: c.id.clone(), title: title_of(body_as<agent.Message>(c.question)?), updated_ms: c.updated_ms }) }
+            for c in conversations(caller.id)? { listed.push(Conversation { id: c.id.clone(), title: title_of(body_as<agent.Message>(c.question)?), updated_ms: c.updated_ms, waiting: c.waiting }) }
             .Reply(http.Response.json(200, Conversations { sessions: listed }))
         }
         FORGET => if delete_session(id, caller.id)? { .Reply(http.Response.status(204)) } else { problem(404, "no_session", "There is no such conversation.") }
@@ -354,9 +362,21 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
             let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
             let wanted = std.json.decode<NewMessage>(text) catch { std.json.Bad { .. } => return problem(400, "bad_request", "Send an input.") }
             let message = message_of(session, wanted.input, wanted.files) catch { Unacceptable { why } => return problem(400, "no_input", why), _ => ? }
-            if say_in_run(id, caller.id, std.json.encode(message))? { return .Reply(http.Response.status(202)) }
+            if say_in_run(id, caller.id, std.json.encode(message))? {
+                let _ = jobs.try_send(id)
+                return .Reply(http.Response.status(202))
+            }
             forget_files(message)?
             problem(409, "over", "That answer is already finished.")
+        }
+        DECIDE => {
+            if !is_json(req) { return problem(415, "json_only", "Send application/json.") }
+            if status_of(id, caller.id)?.is_none() { return problem(404, "no_run", "There is no such run.") }
+            let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let given = std.json.decode<Decisions>(text) catch { std.json.Bad { .. } => return problem(400, "bad_request", "Send decisions, each with an approval and whether it's approved.") }
+            if answer_approvals(id, caller.id, given.decisions)? is .NotOpen { return problem(409, "not_open", "That isn't waiting for an answer any more.") }
+            let _ = jobs.try_send(id.clone())
+            .Reply(http.Response.json(200, RunStatus { status: status_of(id, caller.id)? ?? "" }))
         }
         SUGGESTIONS => {
             if status_of(id, caller.id)?.is_none() { return problem(404, "no_run", "There is no such run.") }
@@ -405,7 +425,7 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
         RESPONSES => responses(meta, req, caller, jobs, agents, seconds()) catch { Refused { status, code, why, .. } => openai_problem(Refused { status, code, why }), _ => ? }
         RESPONSE => response_now(id, caller) catch { Refused { status, code, why, .. } => openai_problem(Refused { status, code, why }), _ => ? }
         CANCEL_RESPONSE => {
-            let run = if id.starts_with("resp_") { id[5..id.len()].clone() } else { id }
+            let (run, _) = run_and_part(id)
             if request_cancel(run, caller.id)? { Hub.hurry(run) }
             response_now(id, caller) catch { Refused { status, code, why, .. } => openai_problem(Refused { status, code, why }), _ => ? }
         }

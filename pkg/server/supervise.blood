@@ -26,9 +26,9 @@ struct OpenCall { step: str, id: str, name: str, since: u64 }
 ///
 /// `waiting` are the numbers of the user's messages that the worker was given but hasn't added yet.
 /// `held` is what the run has taken of the desk's `memory`.
-struct RunLog { run: str, owner: str, epoch: i64, held: u64, seq: i64, waiting: Vec<i64> = [], began: u64, lease_until: u64, trace: RunTrace, state: str = "", open: Vec<OpenCall> = [], text: str = "", text_since: u64 = 0 }
+struct RunLog { run: str, owner: str, epoch: i64, held: u64, seq: i64, waiting: Vec<i64> = [], began: u64, lease_until: u64, trace: RunTrace, state: str = "", open: Vec<OpenCall> = [], approvals: Waiting = Waiting {}, text: str = "", text_since: u64 = 0 }
 
-enum Ending { Completed, Failed { why: str, kind: str = "" }, Crashed { why: str }, Stuck { why: str }, Cancelled, LostToAnother, GivenBack }
+enum Ending { Completed, Failed { why: str, kind: str = "" }, Crashed { why: str }, Stuck { why: str }, Cancelled, LostToAnother, GivenBack, Waiting }
 
 @derive(std.Json)
 struct StartedBody { id: str, name: str, args: str }
@@ -100,6 +100,7 @@ fn RunLog.has_room_for(mut log: RunLog, heard: [agent.Message], desk: Desk) -> b
 /// Answers the worker, unless there is no room for the answer. Then the run has to wait, and hears it later.
 fn RunLog.tell(mut log: RunLog, ask: Ask, desk: Desk) -> Option<Told> needs { sql.Db, Hub, std.sys.Clock, Log, agent.models.Embeddings } fails { sql.Error } {
     if ask is .ChangeState { changes } { return .Some(log.change_state(changes)?) }
+    if ask is .Decide { step, proposals } { return .Some(log.decide(step, proposals)?) }
     if !(ask is .Heard) { return .Some(insist(log.lease_until, { => try serve_ask(ask, log.owner) })?) }
     let heard = insist(log.lease_until, { => try said_in(log.run) })?
     let messages: Vec<agent.Message> = []
@@ -154,6 +155,7 @@ fn RunLog.save_pictures(log: RunLog, m: agent.Message) -> agent.Message needs { 
 }
 
 fn RunLog.record(mut log: RunLog, step: str, event: agent.Event, at: u64) -> bool needs { sql.Db, Hub, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if event is .ToolFinished { id, content, .. } && log.approvals.has_refused(step, id) { log.trace.end_tool(step, id, "", content, at) }
     log.trace.saw(step, event, at)
     match event {
         .TextDelta { text } => {
@@ -170,11 +172,13 @@ fn RunLog.record(mut log: RunLog, step: str, event: agent.Event, at: u64) -> boo
             Hub.live(log.run, kind, body)
             return true
         }
-        .ModelAsked { .. } => return true
+        // What a tool's own agent does is over once the tool call is.
+        .ModelAsked { .. } => { if !step.is_empty() || log.open.is_empty() { log.approvals.saw(step, event, true, now_ms()) }; return true }
         .ToolStarted { id, name, .. } => log.open.push(OpenCall { step: step.clone(), id: id.clone(), name: name.clone(), since: now_ms() })
         .ToolFinished { id, .. } => log.open.retain({ c => !(c.id == id && c.step == step) })
         _ => {}
     }
+    log.approvals.saw(step, event, log.open.any({ c => c.step == step }), now_ms())
     if !log.flush()? { return false }
     let (kind, body) = match event {
         .MessageAdded { message } => ("message", std.json.encode(log.save_pictures(message)?))
@@ -255,6 +259,8 @@ fn follow(mut child: std.sys.PipeChild, mut log: RunLog, desk: Desk) -> Ending
             renewed = now
             log.lease_until = now + LEASE_MS
         }
+        if log.open.is_empty() && log.approvals.is_idle(now) && log.wait_for_answers()? { return .Waiting }
+        if now - log.began > desk.limits.run_ms && log.approvals.has_open() && log.wait_for_answers()? { return .Waiting }
         if now - log.began > desk.limits.run_ms { return .Failed { why: "The run took too long." } }
         for c in log.open { if now - c.since > desk.limits.tool_ms { return .Stuck { why: c.id.clone() } } }
         if desk.handle.is_stopping() {
@@ -278,6 +284,9 @@ fn supervise(move job: str, mut log: RunLog, desk: Desk) -> Ending needs { sql.D
     let command = std.sys.command(desk.program)
     std.sys.arg(mut command, "worker")
     command.stderr = .Inherit
+    log.approvals.thinking.clear()
+    log.approvals.begun.clear()
+    log.approvals.quiet_since = now_ms()
     let child = std.sys.spawn_stdin(command) catch { std.sys.IoError { kind, .. } => return .Failed { why: "The worker could not be started: $kind" } }
     let handed_over = hand_over(mut child, move job)
     let followed: Result<Ending, sql.Error> = if handed_over { try follow(mut child, mut log, desk) } else { .Ok(.Crashed { why: "" }) }
@@ -285,6 +294,8 @@ fn supervise(move job: str, mut log: RunLog, desk: Desk) -> Ending needs { sql.D
         let exit = try std.sys.PipeChild.close_exit(move child)
         return .Crashed { why: if exit is .Ok(.Code(code)) { "The worker crashed (exit code $code)." } else { "The worker crashed." } }
     }
+    // Before its input is closed, since a worker that notices that complains about it.
+    let _ = try std.sys.Process.kill(child.pid().to_u64(), 9)
     std.sys.PipeChild.abort(move child)
     match followed { .Ok(e) => e.clone(), .Err(e) => fail e }
 }
@@ -293,9 +304,10 @@ fn supervise(move job: str, mut log: RunLog, desk: Desk) -> Ending needs { sql.D
 fn run_one(run: str, desk: Desk, mut held: u64) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random, Log, agent.models.Embeddings } fails { sql.Error } {
     let lease_until = now_ms() + LEASE_MS
     let .Some(claimed) = (claim(run) catch { sql.Error.Busy => claim(run)?, _ => ? }) else { return }
+    insist(lease_until, { => try woke_up(run, claimed.epoch) })?
     let events = insist(lease_until, { => try events_after(run, 0) })?
     let ids = otel.IdGenerator.from_random() catch { std.os.Errno { .. } => otel.IdGenerator.seeded(wall_ns()) }
-    let log = RunLog { run: run.clone(), owner: claimed.owner.clone(), epoch: claimed.epoch, held, seq: if events.is_empty() { 0 } else { events[events.len() - 1].seq }, began: now_ms(), lease_until, trace: RunTrace.begin(run, claimed, if desk.traces_content { questions_in(events) } else { .None }, move ids, wall_ns()), state: state_in(events, brought_by(claimed).state) }
+    let log = RunLog { run: run.clone(), owner: claimed.owner.clone(), epoch: claimed.epoch, held, seq: if events.is_empty() { 0 } else { events[events.len() - 1].seq }, began: now_ms(), lease_until, trace: RunTrace.begin(run, claimed, if desk.traces_content { questions_in(events) } else { .None }, move ids, wall_ns()), state: state_in(events, brought_by(claimed).state), approvals: Waiting { asked: approvals_in(events), allowed: insist(lease_until, { => try allowed_in(claimed.session, claimed.agent) })?, nobody_to_ask: brought_by(claimed).nobody_to_ask } }
     let done = try run_claimed(run, claimed, mut log, desk)
     held = log.held
     done?
@@ -309,6 +321,8 @@ fn run_claimed(run: str, claimed: Claim, mut log: RunLog, desk: Desk) needs { sq
     }
     if !log.save(if claimed.epoch == 1 { "run.started" } else { "turn.restarted" }, "{}")? { return }
     desk.handle.wake()
+    // The worker has to know them even if it wouldn't ask again.
+    if log.approvals.has_open() && !log.take_answers()? { return }
     let ending = supervise(job_for(run, claimed, log.lease_until)?, mut log, desk)?
     let repairs: u64 = 0
     loop {
@@ -323,14 +337,15 @@ fn run_claimed(run: str, claimed: Claim, mut log: RunLog, desk: Desk) needs { sq
             break
         } else if !(ending is .Completed) || log.finish("completed", "")? { break }
         desk.handle.wake()
+        if log.approvals.has_open() && !log.take_answers()? { ending = .LostToAnother; break }
         ending = supervise(job_for(run, claimed, log.lease_until)?, mut log, desk)?
     }
-    let problem = match ending { .Completed => "", .Failed { .. } => "failed", .Crashed { .. } => "crashed", .Stuck { .. } => "timeout", .Cancelled => "cancelled", .LostToAnother => "taken_over", .GivenBack => "handed_over" }
-    Traces.keep(log.trace.end(problem, wall_ns()))
+    let problem = match ending { .Completed => "", .Failed { .. } => "failed", .Crashed { .. } => "crashed", .Stuck { .. } => "timeout", .Cancelled => "cancelled", .LostToAnother => "taken_over", .GivenBack => "handed_over", .Waiting => "" }
+    Traces.keep(log.trace.end(problem, wall_ns(), ending is .Waiting))
     log.report(claimed.agent, problem, ending)
     if claimed.agent == READER && (ending is .Failed { .. } | .Crashed { .. } | .Stuck { .. } | .Cancelled) { shelve(claimed.session, claimed.owner, "", "failed")?; return }
     match ending {
-        .Completed => {}
+        .Completed | .Waiting => {}
         .Failed { why, .. } | .Crashed { why } => { let _ = log.finish("failed", why)? }
         .Stuck { .. } => { let _ = log.finish("failed", "Its tools kept taking too long.")? }
         .Cancelled => { let _ = log.finish("cancelled", "")? }
@@ -349,6 +364,7 @@ fn RunLog.report(log: RunLog, who: str, problem: str, ending: Ending) needs { Lo
         .Cancelled => (.Info, "run cancelled")
         .LostToAnother => (.Warning, "run taken over by another instance")
         .GivenBack => (.Info, "run handed over to another instance")
+        .Waiting => (.Info, "run waits for approval")
     }
     let about: Vec<(str, str)> = [("agent", who.clone())]
     if !problem.is_empty() { about.push(("problem", problem.clone())) }

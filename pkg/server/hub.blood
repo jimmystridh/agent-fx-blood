@@ -76,7 +76,7 @@ pub layer Hub.Memory: Hub {
                     vs[i].out.push_str(frame)
                     vs[i].cursor = event.seq
                     if from_owner { vs[i].live = true }
-                    if event.kind == "run.finished" || vs[i].out.len() > MOST_UNREAD_BYTES { vs[i].done = true }
+                    if event.kind == "run.finished" || event.kind == "run.waiting" || vs[i].out.len() > MOST_UNREAD_BYTES { vs[i].done = true }
                 }
             }
         })

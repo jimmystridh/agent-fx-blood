@@ -34,15 +34,17 @@ enum Ask {
     /// What the user has said since the run began.
     Heard
     Remember { fact: str }
-    Forget { id: i64 }
+    Forget { id: i64, words: str }
     Search { question: str, words: str }
     Read { document: str, from: i64 }
     /// Both are JSON. See [[Brought]].
     ChangeState { changes: str }
+    /// Whether each of these may be done. Asked again until everything is decided.
+    Decide { step: str, proposals: Vec<agent.Proposal> }
 }
 
 @derive(std.Json)
-struct Told { text: str = "", problem: str = "", messages: Vec<agent.Message> = [] }
+struct Told { text: str = "", problem: str = "", messages: Vec<agent.Message> = [], decisions: Vec<agent.Decision> = [] }
 
 /// The server, as a worker reaches it.
 pub shareable service Server { fn ask(ask: Ask) -> Told }
@@ -92,6 +94,15 @@ pub layer agent.Events.ToServer: agent.Events, Server needs { std.sys.Clock, std
         } })
     }
     fn heard() -> Vec<agent.Message> { question(said, .Heard).messages.clone() }
+    /// The server ends this process if the answers take long, and starts another once they have come.
+    fn decide(step: str, proposals: Vec<agent.Proposal>) -> Vec<agent.Decision> {
+        loop {
+            let told = question(said, .Decide { step: step.clone(), proposals: proposals.clone() })
+            if !told.problem.is_empty() { stop_without_server(false) }
+            if told.decisions.len() >= proposals.len() { return told.decisions.clone() }
+            std.sys.Clock.sleep(std.time.millis(ASK_AGAIN_MS))
+        }
+    }
     fn ask(ask: Ask) -> Told { question(said, ask) }
 }
 

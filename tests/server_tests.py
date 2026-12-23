@@ -579,12 +579,196 @@ def iap_tokens_are_checked(database):
     me = lambda token: s.call("GET", "/v1/me", headers={"x-goog-iap-jwt-assertion": token})
     try:
         with concurrent.futures.ThreadPoolExecutor(8) as pool: answers = list(pool.map(me, tokens["good"][1:]))
-        assert me(tokens["good"][0]) == (200, {"email": "ada@example.com", "agents": [{"name": "trouble", "about": "Uses tools that go wrong"}, {"name": "artist", "about": "Thinks aloud and draws"}, {"name": "flow", "about": "Plans, looks things up and sums up"}, {"name": "graph", "about": "Goes in a circle once"}, {"name": "brief", "about": "Shortens what was said before"}]})
+        assert me(tokens["good"][0]) == (200, {"email": "ada@example.com", "agents": [{"name": "trouble", "about": "Uses tools that go wrong"}, {"name": "artist", "about": "Thinks aloud and draws"}, {"name": "flow", "about": "Plans, looks things up and sums up"}, {"name": "graph", "about": "Goes in a circle once"}, {"name": "brief", "about": "Shortens what was said before"}, {"name": "sign", "about": "Waits for a signature"}]})
         assert all(status == 200 for status, _ in answers), answers
         wrongly = [name for name, token in tokens["bad"].items() if me(token)[0] != 401]
         assert not wrongly, wrongly
         assert len(mock_model.key_fetches) == 1, mock_model.key_fetches
     finally: s.kill()
+
+def send(line="x"):
+    note = FOLDER / f"{uuid.uuid4()}"
+    return note, ["send", {"path": str(note), "line": line}]
+def waits_for(es): return es[-1]["data"]["approvals"] if es and es[-1]["type"] == "run.waiting" else None
+def decide(s, run, *decisions): return s.call("POST", f"/v1/runs/{run}/decisions", {"decisions": [{"approval": a["approval"], "approved": yes} | more for a, yes, more in decisions]})
+def approved(s, order):
+    run, stream = s.start(s.session(), order); es = list(stream)
+    assert decide(s, run, *[(a, True, {}) for a in waits_for(es)])[0] == 200
+    rest = goes_on(s, run, es); assert outcome(rest), (kinds(es), rest, s.output()[-600:])
+    return rest
+def goes_on(s, run, es): return list(s.follow(run, after=saved_ids(es)[-1]))
+
+def a_tool_waits_for_approval(s):
+    session = s.session(); note, call = send()
+    run, stream = s.start(session, "tools " + json.dumps([["whoami", {}], call])); es = list(stream)
+    [asked_for] = waits_for(es)
+    assert (asked_for["name"], json.loads(asked_for["args"]), asked_for["step"]) == ("send", call[1], "") and "tool.started" not in kinds(es), es
+    assert s.call("GET", f"/v1/sessions/{session}/runs")[1]["runs"][0]["status"] == "waiting" and s.call("GET", f"/v1/sessions/{session}")[1]["active_run"] == run
+    assert [c["waiting"] for c in s.call("GET", "/v1/sessions")[1]["sessions"] if c["id"] == session] == [True] and not note.exists()
+    assert s.call("POST", f"/v1/sessions/{session}/runs", {"agent": "trouble", "input": "say x"})[0] == 409
+    assert waits_for(list(s.follow(run))) == [asked_for], "who comes later hears of it too"
+    assert decide(s, run, (asked_for, True, {})) == (200, {"status": "queued"})
+    rest = goes_on(s, run, es)
+    assert outcome(rest)["status"] == "completed" and [r["content"] for r in results(rest)][1] == "noted" and note.read_text() == "x\n", rest
+    whole = list(s.follow(run))
+    assert saved_ids(whole) == list(range(1, len(whole) + 1)) and "run.waiting" not in kinds(whole) and kinds(whole).count("run.continued") == 1, kinds(whole)
+    assert decide(s, run, (asked_for, True, {}))[0] == 409
+
+def what_is_declined_never_happens(s):
+    note, call = send(); run, stream = s.start(s.session(), "tools " + json.dumps([call])); es = list(stream); [a] = waits_for(es)
+    assert decide(s, run, (a, False, {"note": "Ask Bo first å"}))[0] == 200
+    rest = goes_on(s, run, es); [result] = results(rest)
+    assert outcome(rest)["status"] == "completed" and result["is_error"] and "declined" in result["content"] and "Ask Bo first å" in result["content"] and not note.exists(), rest
+
+def an_answer_waits_for_all_its_approvals(s):
+    (one, first), (two, second) = send(), send()
+    run, stream = s.start(s.session(), "tools " + json.dumps([first, second])); es = list(stream); a, b = waits_for(es)
+    assert decide(s, run, (b, True, {})) == (200, {"status": "waiting"}) and waits_for(list(s.follow(run)))
+    assert decide(s, run, (a, False, {}), (b, True, {}))[0] == 409, "one of them is decided"
+    assert decide(s, run, (a, False, {})) == (200, {"status": "queued"})
+    rest = goes_on(s, run, es)
+    assert outcome(rest)["status"] == "completed" and [r["is_error"] for r in results(rest)] == [True, False] and two.exists() and not one.exists(), rest
+
+def a_decision_counts_once_and_only_from_its_user(s, database):
+    note, call = send(); run, stream = s.start(s.session(), "tools " + json.dumps([call])); es = list(stream); [a] = waits_for(es)
+    other = Server(database, user="eve@example.com").ready()
+    try: assert decide(other, run, (a, True, {}))[0] == 404
+    finally: other.kill()
+    path = f"/v1/runs/{run}/decisions"
+    assert decide(s, run, (a | {"approval": a["approval"] + 1}, True, {}))[0] == 409 and decide(s, run)[0] == 409 and decide(s, run, (a, True, {}), (a, True, {}))[0] == 409
+    assert s.call("POST", path, {"decisions": [{"approval": "x"}]})[0] == 400 and s.call("POST", path, {})[0] == 400 and s.call("POST", path, {"decisions": []}, {"Content-Type": "text/plain"})[0] == 415
+    assert decide(s, "nothing", (a, True, {}))[0] == 404 and not note.exists()
+    with concurrent.futures.ThreadPoolExecutor(8) as pool: statuses = sorted(pool.map(lambda i: decide(s, run, (a, True, {}))[0], range(8)))
+    assert statuses == [200] + [409] * 7, statuses
+    assert outcome(goes_on(s, run, es))["status"] == "completed" and note.read_text() == "x\n"
+
+def a_quick_approval_is_not_put_aside(s):
+    note, call = send(); run, stream = s.start(s.session(), "tools " + json.dumps([call])); seen = []
+    for e in stream:
+        seen.append(e)
+        if e["type"] == "approval.asked": assert decide(s, run, ({"approval": e["id"]}, True, {}))[0] == 200
+    assert outcome(seen)["status"] == "completed" and "run.waiting" not in kinds(seen) and note.exists(), kinds(seen)
+
+def a_tool_can_be_approved_for_the_whole_conversation(s):
+    session = s.session(); (one, first), (two, second), (three, third) = send(), send(), send()
+    run, stream = s.start(session, "tools " + json.dumps([first, second])); es = list(stream); a, b = waits_for(es)
+    assert decide(s, run, (a, True, {"always": True})) == (200, {"status": "queued"}), "that settles the other call too"
+    assert outcome(goes_on(s, run, es))["status"] == "completed" and one.exists() and two.exists()
+    es = s.ask("tools " + json.dumps([third]), session)
+    assert outcome(es)["status"] == "completed" and three.exists() and "approval.asked" not in kinds(es), kinds(es)
+    assert waits_for(s.ask("tools " + json.dumps([send()[1]]))), "but not in another one"
+
+def writing_something_else_declines(s):
+    note, call = send(); run, stream = s.start(s.session(), "tools " + json.dumps([call])); es = list(stream)
+    assert waits_for(es) and s.add(run, "say never mind") == 202
+    rest = goes_on(s, run, es)
+    assert outcome(rest)["status"] == "completed" and "wrote something else" in results(rest)[0]["content"] and text(rest).split() == ["never", "mind"] and not note.exists(), rest
+
+def a_waiting_answer_can_be_stopped_and_asks_again(s):
+    note, call = send(); other, second = send(); run, stream = s.start(s.session(), "tools " + json.dumps([call, second])); es = list(stream); a, b = waits_for(es)
+    assert decide(s, run, (a, True, {}))[0] == 200 and s.call("DELETE", f"/v1/runs/{run}")[0] == 202
+    stopped = goes_on(s, run, es)
+    assert outcome(stopped)["status"] == "cancelled" and decide(s, run, (b, True, {}))[0] == 409 and not note.exists(), stopped
+    again = list(events(s.open("POST", f"/v1/runs/{run}/resume", {})))
+    assert [x["name"] for x in waits_for(again)] == ["send", "send"], "what was approved before the stop doesn't count any more"
+    assert decide(s, run, *[(x, True, {}) for x in waits_for(again)])[0] == 200
+    assert outcome(goes_on(s, run, again))["status"] == "completed" and note.exists() and other.exists()
+
+def steps_wait_while_others_go_on(s):
+    (one, first), (two, second) = send(), send()
+    questions = ["tools " + json.dumps([first]), "say " + "w " * 60, "tools " + json.dumps([second])]
+    run, stream = s.start(s.session(), "flow " + json.dumps({"questions": questions})); es = list(stream)
+    asked_for = waits_for(es)
+    assert sorted(a["step"] for a in asked_for) == ["look/1", "look/3"] and [e["data"]["step"] for e in es if e["type"] == "step.finished"] == ["plan", "look/2"], es
+    assert decide(s, run, (asked_for[0], True, {}), (asked_for[1], False, {}))[0] == 200
+    rest = goes_on(s, run, es); said = [r["step"] for r in (e["data"] for e in rest) if "step" in r]
+    assert outcome(rest)["status"] == "completed" and "look/2" not in said and [n.exists() for n in (one, two)] == [asked_for[0]["step"] == "look/1", asked_for[0]["step"] == "look/3"], rest
+
+def a_workflow_waits_for_a_person(s):
+    for yes, words in (True, "signed but hurry"), (False, "not signed but hurry"):
+        run, stream = s.start(s.session(), "flow away", agent="sign"); es = list(stream); [a] = waits_for(es)
+        assert (a["step"], a["name"], a["what"]) == ("sign", "", 'Sign "flow away"?'), a
+        assert decide(s, run, (a, yes, {"note": "but hurry", "always": True}))[0] == 200
+        rest = goes_on(s, run, es)
+        assert outcome(rest)["status"] == "completed" and text(rest) == f"notes: {words}", rest
+
+def only_what_is_written_after_the_question_declines(s):
+    note, call = send(); run, stream = s.start(s.session(), "tools " + json.dumps({"say": "Hm", "pause": 1.5, "calls": [call]})); es = []
+    for e in stream:
+        if e["type"] == "text.delta": assert s.add(run, "say never mind") == 202
+        es.append(e)
+    [a] = waits_for(es); assert not note.exists()
+    assert decide(s, run, (a, True, {}))[0] == 200
+    rest = goes_on(s, run, es); assert outcome(rest)["status"] == "completed" and note.exists() and text(rest).split()[-2:] == ["never", "mind"], rest
+    run, stream = s.start(s.session(), "flow twice", agent="sign"); es = list(stream); assert waits_for(es) and s.add(run, "flow on") == 202
+    es = goes_on(s, run, es); [a] = waits_for(es); assert a["what"] == "Seal it?", es
+    assert decide(s, run, (a, True, {}))[0] == 200; rest = goes_on(s, run, es)
+    assert outcome(rest)["status"] == "completed" and "not signed sealed" in text(rest), rest
+
+def an_approval_is_only_for_the_text_that_was_shown(s):
+    run, stream = s.start(s.session(), "flow changing", agent="sign"); es = list(stream); seen = []
+    while waits_for(es):
+        [a] = waits_for(es); seen.append(a["what"]); assert decide(s, run, (a, True, {}))[0] == 200 and len(seen) < 5
+        es = goes_on(s, run, es)
+    assert seen == ["Sign page 0?", "Sign page 1?"] and outcome(es)["status"] == "completed" and text(es).startswith("notes: signed"), (seen, es)
+
+def nothing_is_lost_in_the_moment_an_answer_is_put_aside(s, database):
+    def one(i):
+        note, call = send(); run, stream = s.start(s.session(), "tools " + json.dumps([call])); es = []; how = ("approve", "stop", "say")[i % 3]
+        def act(number):
+            time.sleep(1.3 + i * 0.045)
+            if how == "approve": assert decide(s, run, ({"approval": number}, True, {}))[0] == 200
+            if how == "stop": assert s.call("DELETE", f"/v1/runs/{run}")[0] == 202
+            if how == "say": assert s.add(run, "say so") == 202
+        for e in stream:
+            es.append(e)
+            if e["type"] == "approval.asked": acting = pool.submit(act, e["id"])
+        acting.result()
+        until(lambda: psql(f"SELECT status FROM runs WHERE id = '{run}'", database) in ("completed", "cancelled"), 15)
+        whole = list(s.follow(run)); assert "run.waiting" not in kinds(whole) and outcome(whole)["status"] == ("cancelled" if how == "stop" else "completed") and note.exists() == (how == "approve"), (how, kinds(whole))
+        return "run.waiting" in kinds(es)
+    with concurrent.futures.ThreadPoolExecutor(24) as pool, concurrent.futures.ThreadPoolExecutor(12) as asking: aside = list(asking.map(one, range(24)))
+    assert True in aside and False in aside, aside
+
+def an_answer_that_waits_holds_nothing_and_outlives_its_server(database):
+    first = Server(database, ACTIVE_RUNS=1).ready(); second = None; note, call = send()
+    try:
+        run, stream = first.start(first.session(), "tools " + json.dumps([call])); es = list(stream); [a] = waits_for(es)
+        until(lambda: not first.workers(), 3)
+        assert outcome(first.ask("say hi"))["status"] == "completed", "its place is free"
+        until(lambda: "run waits for approval" in first.output()); assert "failed" not in first.output(), first.output()
+        first.kill(); second = Server(database, ACTIVE_RUNS=1).ready()
+        time.sleep(1); assert not second.workers() and not note.exists()
+        began = time.monotonic(); assert decide(second, run, (a, True, {}))[0] == 200
+        rest = goes_on(second, run, es)
+        assert outcome(rest)["status"] == "completed" and note.read_text() == "x\n" and time.monotonic() - began < 5, rest
+    finally:
+        first.kill()
+        if second: second.kill()
+
+def an_approval_can_be_given_to_another_server(database):
+    first, second = Server(database).ready(), Server(database).ready(); note, call = send()
+    try:
+        run, stream = first.start(first.session(), "tools " + json.dumps([call])); seen = []
+        for e in stream:
+            seen.append(e)
+            if e["type"] == "approval.asked": assert decide(second, run, ({"approval": e["id"]}, True, {}))[0] == 200
+        assert outcome(seen)["status"] == "completed" and note.read_text() == "x\n", seen
+        first.kill()
+    finally: first.kill(); second.kill()
+
+def a_killed_server_keeps_what_was_approved(database):
+    first, second = Server(database).ready(), Server(database).ready(); note, call = send(); slow = FOLDER / f"{uuid.uuid4()}"
+    try:
+        run, stream = first.start(first.session(), "tools " + json.dumps([["note_safely", {"path": str(slow), "line": "a", "wait_ms": 6000}], call])); seen = []
+        for e in stream:
+            seen.append(e)
+            if e["type"] == "approval.asked": assert decide(first, run, ({"approval": e["id"]}, True, {}))[0] == 200
+            if e["type"] == "tool.started": break
+        first.kill()
+        rest = goes_on(second, run, seen)
+        assert outcome(rest)["status"] == "completed" and "approval.asked" not in kinds(rest) and note.read_text() == "x\n", kinds(rest)
+    finally: first.kill(); second.kill()
 
 def a_failed_run_does_not_break_the_conversation(s):
     session = s.session()
@@ -766,10 +950,10 @@ def facts_are_remembered_until_forgotten(s, database):
     other = Server(database, user="eve@example.com").ready()
     try:
         assert other.call("GET", "/v1/facts")[1]["facts"] == [] and other.call("DELETE", f"/v1/facts/{facts[0]['id']}")[0] == 404
-        assert results(other.ask('tools [["forget", {"number": %d}]]' % facts[0]["id"]))[0]["is_error"]
+        assert results(approved(other, 'tools [["forget", {"number": %d, "fact": "%s"}]]' % (facts[0]["id"], facts[0]["text"])))[0]["is_error"], "nobody forgets what someone else said"
     finally: other.kill()
-    es = s.ask('tools [["forget", {"number": %d}], ["remember", {"fact": "%s"}]]' % (facts[0]["id"], "x" * 501))
-    assert [r["is_error"] for r in results(es)] == [False, True], results(es)
+    es = approved(s, 'tools [["forget", {"number": %d, "fact": "Likes cats"}], ["forget", {"number": %d, "fact": "likes tea "}], ["remember", {"fact": "%s"}]]' % (facts[0]["id"], facts[0]["id"], "x" * 501))
+    assert [r["is_error"] for r in results(es)] == [True, False, True], results(es)
     assert not any(f["text"] == "Likes tea" for f in s.call("GET", "/v1/facts")[1]["facts"])
 
 def starting_leaves_the_tables_alone(database):
@@ -870,13 +1054,17 @@ def search_suggestions_get_a_page_of_their_own(s, database):
     assert reply.status == 200 and ".chip" in page and "sandbox" in reply.headers["Content-Security-Policy"] and "script-src" not in reply.headers["Content-Security-Policy"]
     assert "chip" not in json.dumps([e["data"] for e in s.follow(run)])
 
-SHARED = [a_layer_around_the_agents_can_refuse, an_answer_can_start_over_from_a_step, a_graph_goes_in_circles_and_starts_over, thoughts_code_and_pictures_are_shown_and_saved, recordings_reach_the_model, files_go_along_with_the_steps_of_a_workflow, files_without_an_answer_take_no_room, large_files_go_along_with_steps_and_during_a_run, oversized_requests_are_refused, a_program_hears_that_its_conversation_was_deleted, files_reach_the_model_and_nobody_else, unusable_files_are_refused, a_file_that_got_no_answer_is_left_out_later, words_during_a_run_are_answered_in_it, words_nobody_read_are_dropped_with_the_run, no_words_are_lost_at_the_end_of_a_run, facts_are_remembered_until_forgotten,
+SHARED = [a_tool_waits_for_approval, what_is_declined_never_happens, an_answer_waits_for_all_its_approvals, a_decision_counts_once_and_only_from_its_user, a_quick_approval_is_not_put_aside, a_tool_can_be_approved_for_the_whole_conversation,
+          writing_something_else_declines, a_waiting_answer_can_be_stopped_and_asks_again, steps_wait_while_others_go_on, a_workflow_waits_for_a_person,
+          only_what_is_written_after_the_question_declines, an_approval_is_only_for_the_text_that_was_shown, nothing_is_lost_in_the_moment_an_answer_is_put_aside,
+          a_layer_around_the_agents_can_refuse, an_answer_can_start_over_from_a_step, a_graph_goes_in_circles_and_starts_over, thoughts_code_and_pictures_are_shown_and_saved, recordings_reach_the_model, files_go_along_with_the_steps_of_a_workflow, files_without_an_answer_take_no_room, large_files_go_along_with_steps_and_during_a_run, oversized_requests_are_refused, a_program_hears_that_its_conversation_was_deleted, files_reach_the_model_and_nobody_else, unusable_files_are_refused, a_file_that_got_no_answer_is_left_out_later, words_during_a_run_are_answered_in_it, words_nobody_read_are_dropped_with_the_run, no_words_are_lost_at_the_end_of_a_run, facts_are_remembered_until_forgotten,
           documents_can_be_searched, long_conversations_are_shortened_once, search_suggestions_get_a_page_of_their_own,
           streams_text_as_it_is_written, replays_a_finished_run, reconnects_without_losing_or_repeating_text, remembers_the_conversation, uses_tools_as_the_signed_in_user, only_harmless_tools_run_side_by_side,
           a_crashing_tool_is_reported_to_the_model, a_tool_that_always_crashes_ends_the_run, a_workflow_keeps_its_steps_apart, a_failed_run_can_be_continued, an_impossible_position_is_harmless, long_answers_arrive_whole_even_when_read_slowly, a_long_conversation_comes_in_parts,
           a_running_answer_is_only_told_once, a_worker_waits_until_its_tool_call_is_saved, conversations_are_listed_and_deleted, a_tool_that_prints_fails_the_run, model_errors_reach_the_user, a_run_can_be_cancelled, one_run_at_a_time, bad_requests_are_refused,
           unusual_text_survives, closed_browsers_are_forgotten, many_runs_at_once, a_failed_run_does_not_break_the_conversation, others_cannot_see_it]
-OWN = [documents_are_found_by_what_they_mean, another_server_can_show_a_run, heavy_runs_take_turns, starting_leaves_the_tables_alone, a_killed_server_loses_nothing, a_lost_database_connection_does_not_stop_a_run, viewers_of_a_deleted_conversation_are_let_go, a_deployment_in_mid_answer_loses_nothing, a_short_answer_finishes_during_shutdown, a_run_that_takes_too_long_is_stopped, a_killed_workflow_repeats_nothing_that_finished,
+OWN = [an_answer_that_waits_holds_nothing_and_outlives_its_server, an_approval_can_be_given_to_another_server, a_killed_server_keeps_what_was_approved,
+       documents_are_found_by_what_they_mean, another_server_can_show_a_run, heavy_runs_take_turns, starting_leaves_the_tables_alone, a_killed_server_loses_nothing, a_lost_database_connection_does_not_stop_a_run, viewers_of_a_deleted_conversation_are_let_go, a_deployment_in_mid_answer_loses_nothing, a_short_answer_finishes_during_shutdown, a_run_that_takes_too_long_is_stopped, a_killed_workflow_repeats_nothing_that_finished,
        a_tool_that_takes_too_long_is_reported_to_the_model, old_conversations_are_deleted,
        runs_wait_for_a_free_place, sign_in_cannot_be_switched_off_on_cloud_run, requests_without_a_token_are_refused, iap_tokens_are_checked]
 

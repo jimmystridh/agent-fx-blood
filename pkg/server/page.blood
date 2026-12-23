@@ -151,6 +151,24 @@ main { position: relative; display: grid; grid-template-rows: minmax(0, 1fr) aut
 .work pre { margin: .3rem 0 .6rem .3rem; max-height: 18rem; overflow: auto; padding: .6rem .75rem; border-radius: .4rem; background: var(--code); font: .78rem/1.5 var(--machine); white-space: pre-wrap; overflow-wrap: anywhere; }
 .work .said { margin: .35rem 0 .7rem .3rem; padding-left: .8rem; border-left: 1px solid var(--line); font-size: .95rem; max-height: 24rem; overflow: auto; }
 
+.approval { margin: 0 0 1rem; padding: .85rem 1rem .9rem; border: 1px solid var(--vein); border-radius: .7rem; background: var(--raised); }
+.approval h3 { margin: 0; font-size: 1rem; font-weight: 600; overflow-wrap: anywhere; }
+.approval h3 code { font: .92em var(--machine); }
+.approval p { margin: .4rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.approval dl { display: grid; grid-template-columns: minmax(4rem, max-content) minmax(0, 1fr); gap: .3rem 1rem; margin: .6rem 0 0; font-size: .92rem; }
+.approval dt { color: var(--quiet); }
+.approval dt .size { display: block; font-size: .8rem; }
+.approval dd { margin: 0; max-height: 24rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.approval dt:has(.size) + dd { padding: .4rem .6rem; border: 1px solid var(--line); border-radius: .4rem; }
+.approval h3:focus { outline: none; }
+.approval h3:focus-visible { outline: 2px solid var(--vein); outline-offset: .3rem; }
+.approval .choices { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .85rem; }
+.approval .choices .small { padding: .3rem .85rem; font-size: .85rem; color: var(--ink); }
+.approval .choices .yes { border-color: var(--ink); background: var(--ink); color: var(--paper); font-weight: 600; }
+.approval .choices :disabled { opacity: .55; cursor: default; }
+.approval input { flex: 1 1 11rem; min-width: 0; padding: .3rem .1rem; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: none; color: inherit; font: .88rem var(--speaking); }
+.needed { display: inline-block; width: .5rem; height: .5rem; margin-right: .45rem; border-radius: 50%; background: var(--vein); vertical-align: .08em; }
+
 .text { font: 1.09rem/1.62 var(--reading); overflow-wrap: anywhere; }
 .text > :first-child { margin-top: 0; }
 .text > :last-child { margin-bottom: .8rem; }
@@ -250,7 +268,7 @@ function make(tag, className, ...children) {
 function button(label, act) {
   const node = make("button", "small", label);
   node.type = "button";
-  node.addEventListener("click", () => act(node));
+  node.addEventListener("click", click => act(node, click));
   return node;
 }
 
@@ -483,7 +501,24 @@ function shownQuestion(text, files) {
 const partsOf = (message, kind) => message.parts.flatMap(p => p[kind] ? [p[kind]] : []);
 const textOf = message => message.parts.map(p => p.Text?.text ?? "").join("");
 const short = n => n < 1000 ? `${n}` : `${(n / 1000).toFixed(n < 10000 ? 1 : 0)}k`;
-const pretty = json => { try { return JSON.stringify(JSON.parse(json), null, 2); } catch { return json; } };
+/** Numbers that JavaScript would change are turned into texts, so that nobody sees another one than is used. */
+const exact = json => json.replace(/("(?:[^"\\]|\\.)*")|-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?/g, (found, text) => text || String(Number(found)) === found ? found : `"${found}"`);
+const pretty = json => { try { return JSON.stringify(JSON.parse(exact(json)), null, 2); } catch { return json; } };
+const namesIn = value => value && typeof value === "object" ? Object.values(value).reduce((n, v) => n + namesIn(v), Array.isArray(value) ? 0 : Object.keys(value).length) : 0;
+const namesWritten = json => [...json.matchAll(/"(?:[^"\\]|\\.)*"(\s*:)?/g)].filter(found => found[1]).length;
+/** Marks that turn the direction of what follows could make a value look like another one. */
+const unturned = text => text.replace(/[\u202a-\u202e\u2066-\u2069]/g, mark => `[U+${mark.codePointAt(0).toString(16).toUpperCase()}]`);
+/** What a tool is given, as names and values to read. */
+function argumentsOf(json) {
+  let given;
+  try { given = JSON.parse(exact(json)); } catch { return json ? [["", unturned(json)]] : []; }
+  // With the same name twice, it's up to the tool which value counts, so both have to be seen.
+  if (typeof given !== "object" || given === null || Array.isArray(given) || namesIn(given) !== namesWritten(json)) return [["", unturned(json)]];
+  return Object.entries(given).map(([key, value]) => [unturned(key.replaceAll("_", " ")), unturned(typeof value === "string" ? value : JSON.stringify(value, null, 2))]);
+}
+const LONG = 700;
+const sizeOf = text => text.length > LONG ? [make("span", "size", `${text.length.toLocaleString("en")} characters`)] : [];
+const VERDICTS = { approved: "approved", declined: "declined", unanswered: "not approved", nobody_to_ask: "not approved" };
 const glance = json => { try { return Object.values(JSON.parse(json)).filter(v => typeof v !== "object").join(", "); } catch { return json; } };
 
 function row(kind, name, what) {
@@ -528,6 +563,10 @@ class Answer {
     this.node.append(this.waiting, this.foot);
     this.calls = new Map();
     this.steps = new Map();
+    this.asks = new Map();
+    this.questions = new Map();
+    this.verdicts = new Map();
+    this.isWaiting = false;
     this.used = { model: "", input: 0, output: 0 };
     this.whole = "";
     this.forget();
@@ -626,10 +665,79 @@ class Answer {
   }
 
   toolDone(key, { content, is_error }) {
-    const node = this.calls.get(key);
+    const node = this.calls.get(key), verdict = this.verdicts.get(key);
     if (!node) return;
-    node.settle(is_error, is_error ? "failed" : "");
+    node.settle(is_error, verdict && verdict !== "approved" ? VERDICTS[verdict] : is_error ? "failed" : verdict ? VERDICTS[verdict] : "");
     node.append(make("pre", "", pretty(content)));
+  }
+
+  /** Asks the user whether the agent may do something. `number` is what the server knows the question by. */
+  approval(number, step, asked) {
+    const { name, args, what } = asked;
+    // A step that asks about another text than before doesn't wait for the old one any more.
+    if (!name) this.settleAsks(other => other === step);
+    const node = make("section", "approval", make("h3", "", name ? "May I use " : "May I go on?", ...(name ? [make("code", "", name), "?"] : [])));
+    node.firstChild.tabIndex = -1;
+    if (what) node.append(make("p", "", unturned(what)));
+    const given = argumentsOf(args);
+    if (given.length) node.append(make("dl", "", ...given.flatMap(([key, value]) => [make("dt", "", key, ...sizeOf(value)), make("dd", "", value)])));
+    const note = Object.assign(make("input"), { placeholder: name ? "If not, say why or what instead" : "Add a note (optional)", maxLength: 1000 });
+    note.setAttribute("aria-label", "Note for the agent");
+    const answer = async (click, approved, always = false) => {
+      // The second click of a double click may hit a card that has just moved there.
+      if (click.detail > 1) return;
+      let taken = true;
+      const choices = node.querySelectorAll("button, input");
+      for (const c of choices) c.disabled = true;
+      try {
+        await call("POST", `/v1/runs/${this.id}/decisions`, { decisions: [{ approval: number, approved, note: note.value.trim(), always }] });
+      } catch (problem) {
+        // Someone else was faster, or it was stopped: what comes next says how it ended.
+        if (problem.status !== 409) { for (const c of choices) c.disabled = false; return complain(problem); }
+        taken = false;
+      }
+      this.settleAsk(number);
+      if (always && taken) for (const [other, ask] of this.asks) if (ask.asked.name === name) this.settleAsk(other);
+      const byKeyboard = click.detail === 0;
+      if (byKeyboard) (this.asks.values().next().value?.node.firstChild ?? $("input")).focus();
+      showButtons();
+      this.nudge();
+    };
+    const yes = button("Approve", (_, click) => answer(click, true));
+    yes.classList.add("yes");
+    node.append(make("div", "choices", yes, ...(name ? [button("Approve in this whole conversation", (_, click) => answer(click, true, true))] : []), button("Decline", (_, click) => answer(click, false)), note));
+    node.setAttribute("aria-label", `Approval of ${name || "the next step"}`);
+    this.put(node);
+    this.asks.set(number, { node, step, asked });
+    this.questions.set(number, what);
+  }
+
+  settleAsk(number) { this.asks.get(number)?.node.remove(); this.asks.delete(number); }
+
+  settleAsks(isOver) { for (const [number, { step }] of this.asks) if (isOver(step, number)) this.settleAsk(number); }
+
+  approvalGiven(step, { about, id, name, verdict, note }) {
+    this.settleAsk(about);
+    this.verdicts.set(`${step}:${id}`, verdict);
+    if (name) return;
+    const what = this.questions.get(about), node = row("note", verdict === "approved" ? "Approved" : "Not approved", note || what);
+    node.append(make("p", "said", what));
+    node.settle(false, "");
+    this.step(step).inner.append(node);
+    this.step(step).isDecision = true;
+  }
+
+  /** The server put the answer aside until the user has decided. */
+  waits({ approvals }) {
+    this.isWaiting = true;
+    this.settleAsks((step, number) => !approvals.some(a => a.approval === number));
+    this.working(false);
+  }
+
+  nudge() { this.isNudged = true; this.wake?.(); }
+  async nudged() {
+    if (!this.isNudged) await new Promise(done => { this.wake = done; });
+    this.isNudged = false;
   }
 
   count({ model, input_tokens, output_tokens }) {
@@ -639,7 +747,8 @@ class Answer {
   }
 
   take({ type, data, id }) {
-    if (type.startsWith("step.")) return this.takeStep(type.slice(5), data);
+    this.isWaiting = false;
+    if (type.startsWith("step.")) return this.takeStep(type.slice(5), data, id);
     switch (type) {
       case "thought.delta": this.think(data.text); break;
       case "text.delta": this.text += data.text; if (id) this.saved = this.text; this.show(); break;
@@ -649,7 +758,12 @@ class Answer {
       case "tool.finished": this.toolDone(`:${data.id}`, data); break;
       case "tool.left": this.tool(this.work(), `:${data.id}`, data); this.calls.get(`:${data.id}`).settle(false, "left to the program that asked"); break;
       case "usage": this.count(data); break;
+      case "approval.asked": this.approval(id, "", data); break;
+      case "approval.given": this.approvalGiven("", data); break;
+      case "run.waiting": this.waits(data); break;
+      case "run.stopped": this.settleAsks(() => true); break;
       case "message":
+        this.settleAsks(step => !step);
         if (data.role === "user") this.heard(data);
         if (data.role === "assistant") {
           const text = textOf(data), [sources] = partsOf(data, "Sources"), { open } = this.stopThinking(), behind = behindOf(data);
@@ -676,19 +790,22 @@ class Answer {
     }
   }
 
-  takeStep(type, { step: name, data, result }) {
+  takeStep(type, { step: name, data, result }, id) {
     const step = this.step(name);
     switch (type) {
       case "started": step.node.classList.add("busy"); break;
       case "failed": step.node.settle(true, "failed"); break;
       case "finished":
         step.node.settle(false, "");
-        if (!step.said && result) step.inner.after(make("pre", "", pretty(result)));
+        if (!step.said && !step.isDecision && result) step.inner.after(make("pre", "", pretty(result)));
         break;
       case "tool.started": this.tool(step.inner, `${name}:${data.id}`, data); break;
       case "tool.finished": this.toolDone(`${name}:${data.id}`, data); break;
       case "usage": this.count(data); break;
+      case "approval.asked": this.approval(id, name, data); break;
+      case "approval.given": this.approvalGiven(name, data); break;
       case "message": {
+        this.settleAsks(step => step === name);
         const text = textOf(data);
         if (data.role === "user" && !step.asked) { step.asked = text; step.node.querySelector(".what").textContent = text; }
         if (data.role === "assistant") step.inner.append(...behindOf(data));
@@ -702,6 +819,7 @@ class Answer {
 
   finish({ status, error }) {
     this.working(false);
+    this.settleAsks(() => true);
     this.node.classList.toggle("failed", status === "failed");
     for (const node of this.node.querySelectorAll(".busy")) node.settle(false, "stopped");
     if (status === "completed") {
@@ -753,6 +871,7 @@ async function follow(answer, reply, last = 0) {
         if (event.id) last = event.id;
         failures = 0;
         keepingBottom(() => answer.take(event));
+        if (/approval|message/.test(event.type)) showButtons();
         if (event.type === "run.finished") {
           giveBack(answer.takeUnheard());
           if (event.data.status !== "completed") answer.offerRetry(() => again(answer, last));
@@ -764,7 +883,15 @@ async function follow(answer, reply, last = 0) {
     }
     reply = null;
     answer.dropUnsaved();
-    await pause(500 + 250 * failures);
+    if (answer.isWaiting) {
+      answer.working(false);
+      showButtons();
+      showList();
+      await answer.nudged();
+      failures = 0;
+      answer.working(true);
+      showButtons();
+    } else await pause(500 + 250 * failures);
   }
 }
 
@@ -774,7 +901,7 @@ const stopReady = () => { $("stop").disabled = false; $("stop").textContent = "S
 function showButtons() {
   $("stop").hidden = !run;
   $("send").hidden = Boolean(run) && !$("input").value.trim() && !attached.length;
-  $("input").placeholder = run ? "Add something while it works" : "Ask something";
+  $("input").placeholder = !run ? "Ask something" : current?.asks.size ? "Approve or decline above, or write something else" : "Add something while it works";
 }
 
 async function answering(answer, work) {
@@ -849,10 +976,12 @@ async function add() {
   toBottom();
   try {
     await call("POST", `/v1/runs/${id}/messages`, { input, files: await Promise.all(files.map(sendable)) });
+    answer.nudge();
   } catch (problem) {
     if (node.isConnected) { node.remove(); giveBack([node.unsent]); }
     // The answer was finished in the meantime, so this becomes the next question.
     if (problem.status !== 409) return complain(problem);
+    answer.nudge();
     while (run) await pause(50);
     ask();
   }
@@ -891,8 +1020,9 @@ function whenOf(ms) {
   return days <= 0 ? "Today" : days === 1 ? "Yesterday" : days < 7 ? "This week" : days < 31 ? "This month" : "Earlier";
 }
 
-function talk({ id, title }) {
-  const open = make("a", "", title);
+function talk({ id, title, waiting }) {
+  const open = make("a", "", ...(waiting ? [Object.assign(make("span", "needed"), { title: "Waits for your approval" })] : []), title);
+  if (waiting) open.setAttribute("aria-label", `${title}, waits for your approval`);
   open.href = `#${id}`;
   open.title = title;
   const remove = button("Delete", async node => {
@@ -974,6 +1104,7 @@ async function open() {
     const latest = past.at(-1), answer = answers.at(-1);
     if ([...$("agent").options].some(o => o.value === latest.agent)) choose(latest.agent);
     if (["queued", "running"].includes(latest.status)) { run = latest.id; answering(answer, () => follow(answer, null)); }
+    else if (latest.status === "waiting") { run = latest.id; answering(answer, () => follow(answer, null, latest.events.at(-1).id)); }
     else if (latest.status !== "completed") answer.offerRetry(() => again(answer, latest.events.at(-1).id));
   } catch (problem) { $("log").replaceChildren(); complain(problem); }
   showList();
@@ -1059,12 +1190,14 @@ $("stop").addEventListener("click", () => {
   if (!run || run === "starting") return;
   $("stop").disabled = true;
   $("stop").textContent = "Stopping…";
-  call("DELETE", `/v1/runs/${run}`).catch(problem => { stopReady(); complain(problem); });
+  call("DELETE", `/v1/runs/${run}`).then(() => current?.nudge(), problem => { stopReady(); complain(problem); });
 });
 $("new").addEventListener("click", () => { if (location.hash) location.hash = ""; else open(); });
 $("menu").addEventListener("click", () => $("menu").setAttribute("aria-expanded", String(document.body.classList.toggle("side-open"))));
 $("shade").addEventListener("click", () => $("menu").click());
 addEventListener("keydown", event => { if (event.key === "Escape" && document.body.classList.contains("side-open")) $("menu").click(); });
+// The user may have decided in another window.
+document.addEventListener("visibilitychange", () => { if (!document.hidden) current?.nudge(); });
 // The running answer stays with the server, so leaving a conversation loses nothing.
 addEventListener("hashchange", () => { if (run) location.reload(); else { session = location.hash.slice(1); open(); } });
 

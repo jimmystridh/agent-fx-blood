@@ -1,0 +1,263 @@
+namespace agent.server
+
+// A run that needs a person's approval is put aside: its worker ends and nothing is held for it. The
+// answers wake it up, and any instance can go on with it from there.
+
+/// Something a person was asked about. `seq` is the number of the event that says so, and what the
+/// approval is known by outside the server. What the user had written up to message `after` isn't about it.
+struct Approval { seq: i64, step: str, about: agent.Proposal, after: i64, decision: Option<agent.Decision> = .None }
+
+@derive(std.Json)
+struct AskedBody { id: str, name: str = "", args: str = "", what: str = "", after: i64 = 0 }
+
+/// `about` is the approval's number.
+@derive(std.Json)
+struct GivenBody { about: i64, id: str, name: str, verdict: agent.Verdict, note: str = "", always: bool = false }
+
+/// An approval as clients see it.
+@derive(std.Json, std.Eq, std.Show)
+struct OpenApproval { approval: i64, step: str = "", id: str = "", name: str = "", args: str = "", what: str = "" }
+
+@derive(std.Json)
+struct WaitingBody { approvals: Vec<OpenApproval> }
+
+/// A person's answer. With `always`, the tool may be used in the rest of the conversation without asking.
+@derive(std.Json)
+struct Answer { approval: i64, approved: bool, note: str = "", always: bool = false }
+
+const LONGEST_NOTE: u64 = 4000
+
+/// The step an event belongs to, with the event as it would be outside of steps.
+fn out_of_step(e: Saved) -> (str, str, str) {
+    if !e.kind.starts_with("step.") { return ("", e.kind.clone(), e.body.clone()) }
+    let read = decoded_body<StepBody>(e.body)
+    if read is .Some(b) && b.data is .Some(data) { return (b.step.clone(), e.kind[5..e.kind.len()].clone(), data.encode()) }
+    ("", e.kind.clone(), e.body.clone())
+}
+
+/// What the run's agents have asked for since their last messages.
+fn approvals_in(events: Vec<Saved>) -> Vec<Approval> {
+    let all: Vec<Approval> = []
+    for e in events {
+        let (step, kind, body) = out_of_step(e)
+        match kind {
+            "approval.asked" => if decoded_body<AskedBody>(body) is .Some(b) {
+                let p = agent.Proposal { id: b.id.clone(), name: b.name.clone(), args: b.args.clone(), what: b.what.clone() }
+                make_way(mut all, step, p)
+                all.push(Approval { seq: e.seq, step, about: p, after: b.after })
+            }
+            "approval.given" => if decoded_body<GivenBody>(body) is .Some(g) {
+                for a in mut all { if a.seq == g.about { a.decision = .Some(agent.Decision { id: g.id.clone(), verdict: g.verdict, note: g.note.clone() }) } }
+            }
+            "message" => all.retain({ a => a.step != step })
+            "run.stopped" => all.clear()
+            _ => {}
+        }
+    }
+    all
+}
+
+/// A step that asks about another text than before doesn't want an answer to the old one any more.
+fn make_way(mut all: Vec<Approval>, step: str, p: agent.Proposal) { if p.name.is_empty() { all.retain({ a => a.step != step }) } }
+
+fn still_open(all: Vec<Approval>) -> Vec<OpenApproval> {
+    let open: Vec<OpenApproval> = []
+    for a in all {
+        if a.decision is .None { open.push(OpenApproval { approval: a.seq, step: a.step.clone(), id: a.about.id.clone(), name: a.about.name.clone(), args: a.about.args.clone(), what: a.about.what.clone() }) }
+    }
+    open
+}
+
+/// `NotOpen` means that the run is over, or that one of the approvals isn't waiting for an answer.
+@derive(std.Copy, std.Eq, std.Show)
+enum Answered { Taken, NotOpen }
+
+/// What a run in `r` waited for doesn't matter any more.
+const WOKEN: str = "woken AS (UPDATE events SET kind = 'run.continued' WHERE run IN (SELECT id FROM r WHERE status = 'queued') AND kind = 'run.waiting')"
+/// A run in `r` goes on once everything it waits for has been answered. Until then, the event says what is left.
+const ANSWERED: str = "answered AS (UPDATE events SET kind = CASE WHEN r.status = 'queued' THEN 'run.continued' ELSE kind END, body = CASE WHEN r.status = 'queued' THEN events.body ELSE json_build_object('approvals', (SELECT coalesce(json_agg(a), '[]'::json) FROM json_array_elements(events.body::json->'approvals') AS a WHERE a->>'approval' NOT IN (SELECT d->>'approval' FROM json_array_elements(?::json) AS d)))::text END FROM r WHERE run = r.id AND kind = 'run.waiting')"
+
+/// Takes a person's answers to some of what the run asked. All of them are taken, or none.
+fn answer_approvals(run: str, owner: str, answers: Vec<Answer>) -> Answered needs { sql.Db } fails { sql.Error } {
+    if answers.is_empty() || status_of(run, owner)? is .None { return .NotOpen }
+    let open = left_open(run)?
+    let all: Vec<Answer> = []
+    let tools: Vec<str> = []
+    for a in answers {
+        let .Some(at) = open.find_index({ o => o.approval == a.approval }) else { return .NotOpen }
+        let taken = a.clone()
+        taken.note = a.note[0..a.note.floor_char_boundary(std.num.min(a.note.len(), LONGEST_NOTE))].clone()
+        taken.always = a.always && a.approved && !open[at].name.is_empty()
+        if taken.always { tools.push(open[at].name.clone()) }
+        all.push(taken)
+    }
+    for o in open {
+        if tools.contains(o.name) && !all.any({ a => a.approval == o.approval }) { all.push(Answer { approval: o.approval, approved: true }) }
+    }
+    let n = sql.int(all.len().to_i64())
+    let taken = try sql.scalar_opt<str>(
+        "WITH r AS (UPDATE runs SET answers = answers + ?, status = CASE WHEN status = 'waiting' AND answers + ? >= wake_at THEN 'queued' ELSE status END FROM sessions s WHERE runs.id = ? AND s.id = runs.session AND s.owner = ? AND status IN ('queued', 'running', 'waiting') RETURNING runs.id, runs.status, runs.session, runs.agent), added AS (INSERT INTO decisions(run, about, body) SELECT r.id, (d->>'approval')::bigint, d::text FROM r, json_array_elements(?::json) AS d), known AS (INSERT INTO allowed(session, agent, tool) SELECT DISTINCT r.session, r.agent, t FROM r, json_array_elements_text(?::json) AS t ON CONFLICT DO NOTHING), $ANSWERED SELECT status FROM r",
+        [n.clone(), n, sql.text(run), sql.text(owner), sql.text(std.json.encode(all)), sql.text(std.json.encode(tools)), sql.text(std.json.encode(all))],
+    )
+    match taken {
+        .Ok(.Some(_)) => .Taken
+        .Ok(.None) => .NotOpen
+        // Somebody else has answered one of them.
+        .Err(.UniqueViolation) => .NotOpen
+        .Err(e) => fail e
+    }
+}
+
+/// What the run has asked and nobody has answered yet.
+fn left_open(run: str) -> Vec<OpenApproval> needs { sql.Db } fails { sql.Error } {
+    let open = still_open(approvals_in(events_after(run, 0)?))
+    if open.is_empty() { return open }
+    let answers = answers_to(run)?
+    open.retain({ o => !answers.any({ a => a.approval == o.approval }) })
+    open
+}
+
+fn answers_to(run: str) -> Vec<Answer> needs { sql.Db } fails { sql.Error } {
+    let all: Vec<Answer> = []
+    for b in sql.query_as<Body>("SELECT body FROM decisions WHERE run = ? ORDER BY about", [sql.text(run)])? { all.push(body_as<Answer>(b.body)?) }
+    all
+}
+
+/// The tools that the agent may use in this conversation without asking again.
+fn allowed_in(session: str, agent: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let tools: Vec<str> = []
+    for b in sql.query_as<Body>("SELECT tool AS body FROM allowed WHERE session = ? AND agent = ?", [sql.text(session), sql.text(agent)])? { tools.push(b.body.clone()) }
+    tools
+}
+
+/// The user's messages that the agent hasn't read: how many there are, and the number of the latest.
+@derive(sql.Row, std.Copy)
+struct Unread { count: i64 = 0, latest: i64 = 0 }
+
+fn unread_in(run: str) -> Unread needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Unread>("SELECT count(*) AS count, coalesce(max(n), 0) AS latest FROM said WHERE run = ?", [sql.text(run)])?.get_cloned(0) ?? Unread {}
+}
+
+/// Puts the run aside until `open` more answers have come. False if something has come already.
+/// `seen` is how many answers the supervisor knows of, and `unread` how many messages.
+fn park(run: str, epoch: i64, seen: u64, unread: i64, open: u64, event: Saved) -> bool needs { sql.Db } fails { sql.Error } {
+    let parked = sql.exec(
+        "WITH r AS (UPDATE runs SET status = 'waiting', wake_at = answers + ? WHERE id = ? AND epoch = ? AND status = 'running' AND unread = ? AND NOT cancel AND answers = ? RETURNING id) INSERT INTO events(run, seq, kind, body) SELECT id, ?, ?, ? FROM r",
+        [sql.int(open.to_i64()), sql.text(run), sql.int(epoch), sql.int(unread), sql.int(seen.to_i64()), sql.int(event.seq), sql.text(event.kind), sql.text(event.body)],
+    )? == 1
+    parked || sql.scalar<i64>("SELECT count(*) FROM events WHERE run = ? AND seq = ? AND kind IN ('run.waiting', 'run.continued')", [sql.text(run), sql.int(event.seq)])? == 1
+}
+
+/// What the supervisor knows about a run's approvals, and about what else is going on in it.
+/// `seen` is how many answers it has read, and `unread` how many messages wait for the agent.
+struct Waiting {
+    asked: Vec<Approval> = []
+    allowed: Vec<str> = []
+    nobody_to_ask: bool = false
+    seen: u64 = 0
+    unread: i64 = 0
+    /// Steps whose model is writing, once for each of its models, and steps that have begun.
+    thinking: Vec<str> = []
+    begun: Vec<str> = []
+    quiet_since: u64 = 0
+}
+
+/// Workers ask again this often.
+const ASK_AGAIN_MS: i64 = 500
+/// How long nothing must have happened before a run is put aside.
+const QUIET_MS: u64 = 1500
+/// The same if a step is going on that doesn't wait for anyone, as far as the server can see.
+const QUIET_FOR_STEPS_MS: u64 = 30000
+
+fn Waiting.has_open(w: Waiting) -> bool { w.asked.any({ a => a.decision is .None }) }
+
+/// Learns from an event what is going on.
+fn Waiting.saw(mut w: Waiting, step: str, event: agent.Event, tools_open: bool, now: u64) {
+    w.quiet_since = now
+    match event {
+        .ModelAsked { .. } => w.thinking.push(step.clone())
+        .TokensUsed { .. } => if w.thinking.find_index({ s => s == step }) is .Some(at) { let _ = w.thinking.swap_remove(at) ?? "" }
+        // A helper whose model failed says nothing more, but the tool call it worked for ends.
+        .ToolFinished { .. } => if !tools_open { w.thinking.retain({ s => s != step }) }
+        .MessageAdded { .. } => { w.thinking.retain({ s => s != step }); w.asked.retain({ a => a.step != step }) }
+        .StepStarted { step: name } => w.begun.push(name.clone())
+        .StepFinished { step: name, .. } | .StepFailed { step: name } => { w.begun.retain({ s => s != name }); w.thinking.retain({ s => s != name }) }
+        _ => {}
+    }
+}
+
+/// Whether there is nothing left to do but wait for a person.
+fn Waiting.is_idle(w: Waiting, now: u64) -> bool {
+    if !w.has_open() || !w.thinking.is_empty() { return false }
+    let others = w.begun.any({ s => !w.asked.any({ a => a.step == s && a.decision is .None }) })
+    now - w.quiet_since >= if others { QUIET_FOR_STEPS_MS } else { QUIET_MS }
+}
+
+/// Whether a person was asked about this call and didn't approve it.
+fn Waiting.has_refused(w: Waiting, step: str, id: str) -> bool { w.asked.any({ a => a.step == step && a.about.id == id && a.decision is .Some(d) && !d.is_approved() }) }
+
+/// Answers a worker with the decisions there are so far. It asks again until none is missing.
+fn RunLog.decide(mut log: RunLog, step: str, proposals: Vec<agent.Proposal>) -> Told needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+    let decisions: Vec<agent.Decision> = []
+    let asking: Vec<str> = []
+    for p in proposals {
+        if log.approvals.asked.any({ a => a.step == step && a.about.id == p.id }) { asking.push(p.id.clone()); continue }
+        if log.approvals.nobody_to_ask { decisions.push(agent.Decision { id: p.id.clone(), verdict: .nobody_to_ask }); continue }
+        if !p.name.is_empty() && log.approvals.allowed.contains(p.name) { decisions.push(agent.Decision { id: p.id.clone(), verdict: .approved }); continue }
+        let after = insist(log.lease_until, { => try unread_in(log.run) })?.latest
+        let (kind, body) = in_step(step, "approval.asked", std.json.encode(AskedBody { id: p.id.clone(), name: p.name.clone(), args: p.args.clone(), what: p.what.clone(), after }))
+        if !log.flush()? || !log.save(kind, body)? { return Told { problem: "The run is somewhere else now." } }
+        make_way(mut log.approvals.asked, step, p)
+        log.approvals.asked.push(Approval { seq: log.seq, step: step.clone(), about: p.clone(), after })
+        log.approvals.quiet_since = now_ms()
+        asking.push(p.id.clone())
+    }
+    if log.approvals.has_open() && !log.take_answers()? { return Told { problem: "The run is somewhere else now." } }
+    for a in log.approvals.asked { if a.step == step && asking.contains(a.about.id) && a.decision is .Some(d) { decisions.push(d.clone()) } }
+    Told { decisions }
+}
+
+/// Saves the answers that have come. If the user wrote something else instead, that is the answer to
+/// everything that is still open. False if another instance has the run now.
+fn RunLog.take_answers(mut log: RunLog) -> bool needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+    // Read before the answers, so that one is never missed that the user gave before they wrote this.
+    let unread = insist(log.lease_until, { => try unread_in(log.run) })?
+    let answers = insist(log.lease_until, { => try answers_to(log.run) })?
+    log.approvals.seen = answers.len()
+    log.approvals.unread = unread.count
+    for i in 0..log.approvals.asked.len() {
+        let a = log.approvals.asked[i].clone()
+        if a.decision is .Some(_) { continue }
+        let given: Option<Answer> = if answers.find_index({ d => d.approval == a.seq }) is .Some(at) { .Some(answers[at].clone()) } else { .None }
+        let decision = agent.Decision { id: a.about.id.clone(), verdict: .unanswered }
+        let always = false
+        if given is .Some(g) {
+            decision.verdict = if g.approved { .approved } else { .declined }
+            decision.note = g.note.clone()
+            always = g.always
+        } else if unread.latest <= a.after { continue }
+        let (kind, body) = in_step(a.step, "approval.given", std.json.encode(GivenBody { about: a.seq, id: decision.id.clone(), name: a.about.name.clone(), verdict: decision.verdict, note: decision.note.clone(), always }))
+        if !log.flush()? || !log.save(kind, body)? { return false }
+        log.approvals.asked[i].decision = .Some(decision)
+        log.approvals.quiet_since = now_ms()
+        if always { log.approvals.allowed.push(a.about.name.clone()) }
+    }
+    true
+}
+
+/// Before a run that waited goes on. An answer that came in the same moment as the run was put aside
+/// can't see the event that says so, which would then send everyone away who looks at the run.
+fn woke_up(run: str, epoch: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE events SET kind = 'run.continued' WHERE run = ? AND kind = 'run.waiting' AND EXISTS (SELECT 1 FROM runs WHERE id = ? AND epoch = ? AND status = 'running')", [sql.text(run), sql.text(run), sql.int(epoch)])?
+}
+
+/// Puts the run aside. False if something has come that it can go on with.
+fn RunLog.wait_for_answers(mut log: RunLog) -> bool needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+    if !log.flush()? { return false }
+    let open = still_open(log.approvals.asked)
+    let event = Saved { seq: log.seq + 1, before: log.seq, kind: "run.waiting", body: std.json.encode(WaitingBody { approvals: open.clone() }) }
+    if !insist(log.lease_until, { => try park(log.run, log.epoch, log.approvals.seen, log.approvals.unread, open.len(), event) })? { log.approvals.quiet_since = now_ms(); return false }
+    log.seq += 1
+    Hub.saved(log.run, event, true)
+    true
+}

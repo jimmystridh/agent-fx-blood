@@ -96,6 +96,24 @@ main { position: relative; display: grid; grid-template-rows: minmax(0, 1fr) aut
 .work pre { margin: .3rem 0 .6rem .3rem; max-height: 18rem; overflow: auto; padding: .6rem .75rem; border-radius: .4rem; background: var(--code); font: .78rem/1.5 var(--machine); white-space: pre-wrap; overflow-wrap: anywhere; }
 .work .said { margin: .35rem 0 .7rem .3rem; padding-left: .8rem; border-left: 1px solid var(--line); font-size: .95rem; max-height: 24rem; overflow: auto; }
 
+.approval { margin: 0 0 1rem; padding: .85rem 1rem .9rem; border: 1px solid var(--vein); border-radius: .7rem; background: var(--raised); }
+.approval h3 { margin: 0; font-size: 1rem; font-weight: 600; overflow-wrap: anywhere; }
+.approval h3 code { font: .92em var(--machine); }
+.approval p { margin: .4rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.approval dl { display: grid; grid-template-columns: minmax(4rem, max-content) minmax(0, 1fr); gap: .3rem 1rem; margin: .6rem 0 0; font-size: .92rem; }
+.approval dt { color: var(--quiet); }
+.approval dt .size { display: block; font-size: .8rem; }
+.approval dd { margin: 0; max-height: 24rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.approval dt:has(.size) + dd { padding: .4rem .6rem; border: 1px solid var(--line); border-radius: .4rem; }
+.approval h3:focus { outline: none; }
+.approval h3:focus-visible { outline: 2px solid var(--vein); outline-offset: .3rem; }
+.approval .choices { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .85rem; }
+.approval .choices .small { padding: .3rem .85rem; font-size: .85rem; color: var(--ink); }
+.approval .choices .yes { border-color: var(--ink); background: var(--ink); color: var(--paper); font-weight: 600; }
+.approval .choices :disabled { opacity: .55; cursor: default; }
+.approval input { flex: 1 1 11rem; min-width: 0; padding: .3rem .1rem; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: none; color: inherit; font: .88rem var(--speaking); }
+.needed { display: inline-block; width: .5rem; height: .5rem; margin-right: .45rem; border-radius: 50%; background: var(--vein); vertical-align: .08em; }
+
 .text { font: 1.09rem/1.62 var(--reading); overflow-wrap: anywhere; }
 .text > :first-child { margin-top: 0; }
 .text > :last-child { margin-bottom: .8rem; }

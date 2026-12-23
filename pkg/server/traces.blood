@@ -255,9 +255,10 @@ fn RunTrace.end_step(mut t: RunTrace, at: u64, problem: str, now: u64) {
     t.add(b.span, t.root, "invoke_agent ${b.step}", .Internal, b.began, now, move attributes, problem)
 }
 
-/// Closes the trace. `problem` is a short, fixed word for what went wrong.
-fn RunTrace.end(mut t: RunTrace, problem: str, now: u64) -> Vec<otel.SpanData> {
-    while t.branches.len() > 1 { t.end_step(1, if problem.is_empty() { "interrupted" } else { problem }, now) }
+/// Closes the trace. `problem` is a short, fixed word for what went wrong. If the run only waits for
+/// approval, nothing has gone wrong in the steps that are still open.
+fn RunTrace.end(mut t: RunTrace, problem: str, now: u64, is_waiting: bool = false) -> Vec<otel.SpanData> {
+    while t.branches.len() > 1 { t.end_step(1, if problem.is_empty() && !is_waiting { "interrupted" } else { problem }, now) }
     t.end_step(0, problem, now)
     let attributes = usage_attributes(t.usage)
     attributes.push(otel.Attribute.str("gen_ai.operation.name", "invoke_agent"))
