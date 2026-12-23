@@ -170,7 +170,9 @@ fn ChatReply.finish(a: ChatReply) -> agent.Reply fails { agent.ModelError } {
     attach(mut parts, "", a.extra)
     let calls = a.calls.clone()
     calls.sort_by { x, y => x.index.cmp(y.index) }
-    for c in calls {
+    for c in mut calls {
+        // Some servers give calls no ID, but two calls can't be told apart without one.
+        if c.id.is_empty() { c.id = "call_${c.index + 1}" }
         attach(mut parts, c.id, c.extra)
         parts.push(.ToolCall { id: c.id.clone(), name: c.name.clone(), args: if c.args.is_empty() { "{}" } else { c.args.clone() } })
     }
