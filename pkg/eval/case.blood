@@ -1,8 +1,8 @@
 namespace agent.eval
 
-/// Something to ask an agent, and what must be true of its answer.
+/// Something to ask an agent, and what must be true of its answer. `files` go along with the question.
 @derive(std.Json)
-pub struct Case { name: str, question: str, history: Vec<agent.Message> = [], checks: Vec<Check> }
+pub struct Case { name: str, question: str, files: Vec<agent.Part> = [], history: Vec<agent.Message> = [], checks: Vec<Check> }
 
 @derive(std.Json, Eq, Show)
 pub enum Check {

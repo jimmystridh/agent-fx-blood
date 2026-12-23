@@ -278,7 +278,7 @@ When the text of a conversation has grown beyond `Config.shorten_above` (100,000
 
 ### 4.13 Evaluation (**built**)
 
-`agent.eval.evaluate` asks an agent a list of questions, each several times, and checks every answer: words it must or mustn't have, tools it must or mustn't use and with what arguments, time and tokens, and anything else through another model as the judge. The judge gives its reason before its decision. The assistant's own cases are in `evals/assistant.json`.
+`agent.eval.evaluate` asks an agent a list of questions, with files or earlier messages if a case has them, each several times, and checks every answer: words it must or mustn't have, tools it must or mustn't use and with what arguments, time and tokens, and anything else through another model as the judge. The judge gives its reason before its decision. The assistant's own cases are in `evals/assistant.json`.
 
 ## 5. Server
 

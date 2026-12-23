@@ -40,6 +40,6 @@ fn put_to(who: str, c: agent.eval.Case, d: Desk) -> agent.eval.Trial
     needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup }
 {
     provide { agent.Events.Watched, agent.server.Server.Absent, Colleagues(d.at, d.tools, d.local_token) } {
-        agent.eval.Watch.trial(try agent.server.Agents.run(who, d.caller, c.history, agent.Progress { added: [agent.Message.user(c.question)] }))
+        agent.eval.Watch.trial(try agent.server.Agents.run(who, d.caller, c.history, agent.Progress { added: [agent.Message.user_with(c.files, c.question)] }))
     }
 }
