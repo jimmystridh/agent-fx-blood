@@ -7,9 +7,6 @@ namespace agent.server
 /// What the answer has to repeat from the request. `tools`, `metadata` and `instructions` are JSON.
 struct OpenAiRequest { model: str = "", at: i64 = 0, with_usage: bool = false, previous: str = "", tools: str = "[]", metadata: str = "{}", instructions: str = "null" }
 
-/// A message of a conversation that the program keeps itself.
-struct Turn { role: agent.Role, words: Words = Words {}, calls: Vec<agent.Part> = [], done: Vec<Done> = [] }
-
 fn openai_problem(r: Refused) -> http.Outcome {
     let kind = if r.status >= 500 { "server_error" } else { "invalid_request_error" }
     .Reply(http.Response.text(r.status, "{\"error\":{\"message\":${json(r.why)},\"type\":\"$kind\",\"param\":null,\"code\":${json(r.code)}}}").with_content_type("application/json"))
@@ -67,11 +64,7 @@ fn turns_in(items: Vec<std.json.Value>) -> (Vec<Turn>, str) fails { Refused } {
             "system" | "developer" => notes.push(content_of(m)?.text.clone())
             "user" => turns.push(Turn { role: .user, words: content_of(m)? })
             "assistant" => {
-                let calls: Vec<agent.Part> = []
-                for c in list_at(m, "tool_calls") {
-                    if c.get_view("function") is .Some(f) { calls.push(.ToolCall { id: text_at(c, "id"), name: text_at(f, "name"), args: text_at(f, "arguments") }) }
-                }
-                turns.push(Turn { role: .assistant, words: content_of(m)?, calls })
+                turns.push(Turn { role: .assistant, words: content_of(m)?, calls: calls_in(list_at(m, "tool_calls")) })
             }
             "function_call" => {
                 let call: agent.Part = .ToolCall { id: text_at(m, "call_id"), name: text_at(m, "name"), args: text_at(m, "arguments") }
@@ -88,15 +81,6 @@ fn turns_in(items: Vec<std.json.Value>) -> (Vec<Turn>, str) fails { Refused } {
         }
     }
     (turns, std.text.join(notes, "\n\n"))
-}
-
-/// A call's ID as the program gets it. It says which run is waiting for the result.
-fn call_name(run: str, id: str) -> str { "call_${run}_$id" }
-
-fn run_and_call(name: str) -> (str, str) {
-    if !name.starts_with("call_") { return ("", name.clone()) }
-    let end = name.find_from("_", 5) catch { NotFound { .. } => return ("", name.clone()) }
-    (name[5..end].clone(), name[end + 1..name.len()].clone())
 }
 
 /// What the program sends along for the agent.
@@ -128,62 +112,6 @@ fn wanted_schema(request: std.json.Value) -> str fails { Refused } {
     }
 }
 
-/// Where a question goes on: in a conversation that this server has, or in a new one.
-struct Place { session: str, message: agent.Message, more: Option<agent.Message> = .None }
-
-/// `known` is the conversation to go on with, or empty. Otherwise the program has sent all of it.
-fn place_for(turns: Vec<Turn>, known: str, caller: Caller, who: str, is_brief: bool) -> Place needs { sql.Db, std.sys.Random } fails { sql.Error, Refused } {
-    let start = turns.len()
-    while start > 0 && !(turns[start - 1].role is .assistant) { start -= 1 }
-    let said = Words {}
-    let done: Vec<Done> = []
-    for i in start..turns.len() {
-        said.add(turns[i].words.text)
-        for f in turns[i].words.files { said.files.push(f.clone()) }
-        for d in turns[i].done { done.push(d.clone()) }
-    }
-    let session = known.clone()
-    // A run that waits for these results still has all that led to them, also what models only give
-    // back to themselves.
-    let waiting = if done.is_empty() { "" } else { let (run, _) = run_and_call(done[0].id); run }
-    if session.is_empty() && !waiting.is_empty() { session = session_of(waiting, caller.id)? ?? "" }
-    if !session.is_empty() && !done.is_empty() {
-        let own: Vec<Done> = []
-        for d in done { let (_, id) = run_and_call(d.id); own.push(Done { id, content: d.content.clone() }) }
-        let parts = if latest_run(session)? == .Some(waiting) { results_for(calls_left(session)?, own) } else { [] }
-        if !parts.is_empty() {
-            let more: Option<agent.Message> = if said.text.is_empty() && said.files.is_empty() { .None } else { .Some(acceptable(session, said)?) }
-            return Place { session, message: agent.Message { role: .tool, parts }, more }
-        }
-        if !known.is_empty() { fail Refused { status: 409, code: "not_waiting", why: "Nobody is waiting for the results of these calls." } }
-    }
-    if known.is_empty() {
-        session = new_id()?
-        let _ = session_known_as(session, "${if is_brief { BRIEF } else { "openai:" }}$session", caller.id, session)?
-        let past: Vec<agent.Message> = []
-        for t in turns.slice(0, start) {
-            if past.is_empty() && !(t.role is .user) { continue }
-            past.push(if t.role is .user { acceptable(session, t.words)? } else if t.role is .tool { tool_message(t.done) } else { t.answer() })
-        }
-        if !past.is_empty() { add_past(new_id()?, session, caller, who, past)? }
-        if !done.is_empty() { return Place { session, message: tool_message(done), more: if said.text.is_empty() { .None } else { .Some(acceptable(session, said)?) } } }
-    }
-    Place { session, message: acceptable(session, said)? }
-}
-
-fn Turn.answer(t: Turn) -> agent.Message {
-    let parts: Vec<agent.Part> = []
-    if !t.words.text.is_empty() { parts.push(.Text { text: t.words.text.clone() }) }
-    for c in t.calls { parts.push(c.clone()) }
-    agent.Message { role: .assistant, parts }
-}
-
-fn tool_message(done: Vec<Done>) -> agent.Message {
-    let parts: Vec<agent.Part> = []
-    for d in done { parts.push(.ToolResult { id: d.id.clone(), content: d.content.clone(), is_error: false }) }
-    agent.Message { role: .tool, parts }
-}
-
 fn yes_at(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(b) { b.as_bool() ?? false } else { false } }
 
 fn json_at(v: std.json.Value, key: str, otherwise: str) -> str { if v.get_view(key) is .Some(found) && !found.is_null() { found.encode() } else { otherwise.clone() } }
@@ -212,7 +140,7 @@ fn chat_completions(meta: http.RequestMeta, req: http.Request, caller: Caller, j
     asking.brought = openai_brought(request, notes, "")?
     let with_usage = if request.get_view("stream_options") is .Some(o) { yes_at(o, "include_usage") } else { false }
     let asked = OpenAiRequest { model: text_at(request, "model"), at: now, with_usage }
-    let place = place_for(turns, "", asking, who.name, true)?
+    let place = place_for(turns, "", asking, who.name, BRIEF)?
     let style: Style = if yes_at(request, "stream") { .Chat } else { .ChatWhole }
     openai_begin(meta.request_id, place, asking, who, jobs, Listener { style, asked, is_data: !asking.brought.answer_schema.is_empty() }, false)?
 }
@@ -240,7 +168,7 @@ fn responses(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: st
         known = session_known_as(name, "openai:$name", caller.id, new_id()?)?
     }
     let asked = OpenAiRequest { model: text_at(request, "model"), at: now, previous, tools: json_at(request, "tools", "[]"), metadata: json_at(request, "metadata", "{}"), instructions: json_at(request, "instructions", "null") }
-    let place = place_for(turns, known, asking, who.name, request.get_view("store") is .Some(kept) && kept.as_bool() == .Some(false))?
+    let place = place_for(turns, known, asking, who.name, if request.get_view("store") is .Some(kept) && kept.as_bool() == .Some(false) { BRIEF } else { "openai:" })?
     let later = yes_at(request, "background")
     let style: Style = if yes_at(request, "stream") && !later { .Responses } else { .ResponsesWhole }
     openai_begin(meta.request_id, place, asking, who, jobs, Listener { style, asked, is_data: !asking.brought.answer_schema.is_empty() }, later)?

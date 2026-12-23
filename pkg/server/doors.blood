@@ -18,7 +18,7 @@ fn begin(viewer: u64, session: str, caller: Caller, name: str, message: agent.Me
 
 /// Like [[begin]], with a new run's ID that is known already.
 fn begin_as(run: str, viewer: u64, session: str, caller: Caller, name: str, message: agent.Message, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
-    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { sql.Db, Hub } fails { sql.Error, Refused }
 {
     if caller.brought.problem() is .Some(why) { fail Refused { why } }
     let created = create_run(run, session, caller, name, std.json.encode(message))?
@@ -87,9 +87,6 @@ fn agent_called(agents: [AgentInfo], slugged: str) -> AgentInfo fails { Refused 
 
 // ---- AG-UI
 
-/// Of a conversation that began elsewhere.
-const MOST_PAST_BYTES: u64 = 1048576
-
 fn ag_ui(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>) -> http.Outcome
     needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
@@ -98,34 +95,48 @@ fn ag_ui(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sy
     let thread = if text_at(input, "threadId").is_empty() { text_at(input, "thread_id") } else { text_at(input, "threadId") }
     let its_run = if text_at(input, "runId").is_empty() { text_at(input, "run_id") } else { text_at(input, "runId") }
     if thread.is_empty() { fail Refused { why: "Send a threadId." } }
-    let (before, said, results) = ag_ui_messages(list_at(input, "messages"))
-    let fresh = new_id()?
-    let session = session_known_as(thread, "ag-ui:$thread", caller.id, fresh)?
-    // The client keeps its own copy of the conversation. This server has the rest already, unless the
-    // conversation began elsewhere.
-    let past_bytes: u64 = 0
-    for m in before { past_bytes += m.text().len() }
-    if past_bytes > MOST_PAST_BYTES { fail Refused { status: 413, code: "too_much", why: "That's too long a conversation to begin with." } }
-    let done = results_for(calls_left(session)?, results)
-    let message = if done.is_empty() { acceptable(session, said)? } else { agent.Message { role: .tool, parts: done.clone() } }
+    let (turns, notes) = ag_ui_turns(list_at(input, "messages"))
     let tools: Vec<agent.ToolSpec> = []
     for t in list_at(input, "tools") { tools.push(tool_in(t)?) }
+    notes.push(ag_ui_context(input))
     let asking = caller.clone()
-    asking.brought = Brought { tools, notes: ag_ui_context(input), state: ag_ui_state(input) }
-    if session == fresh && !before.is_empty() { add_past(new_id()?, session, caller, who.name, before)? }
+    asking.brought = Brought { tools, notes: std.text.join(notes, "\n\n").trim().clone(), state: ag_ui_state(input) }
+    let place = place_for(turns, session_called(thread, "ag-ui:$thread", caller.id)? ?? "", asking, who.name, "ag-ui:$thread")?
     let run = new_id()?
-    let stream = begin_as(run, meta.request_id, session, asking, who.name, message, jobs, Listener { style: .AgUi, thread, its_run })?
-    if !done.is_empty() && !said.text.is_empty() { let _ = say_in_run(run, caller.id, std.json.encode(acceptable(session, said)?))? }
+    let stream = begin_as(run, meta.request_id, place.session, asking, who.name, place.message, jobs, Listener { style: .AgUi, thread, its_run })?
+    if place.more is .Some(more) { let _ = say_in_run(run, caller.id, std.json.encode(more))? }
     move stream
 }
 
-/// What the program did itself, as far as the agent asked for it.
-struct Done { id: str, content: str, is_error: bool = false }
+/// The conversation as the client has it, and what its system messages say.
+fn ag_ui_turns(messages: Vec<std.json.Value>) -> (Vec<Turn>, Vec<str>) {
+    let turns: Vec<Turn> = []
+    let notes: Vec<str> = []
+    for m in messages {
+        match text_at(m, "role") {
+            "user" => turns.push(Turn { role: .user, words: ag_ui_content(m) })
+            "system" | "developer" => notes.push(text_at(m, "content"))
+            "assistant" => {
+                let listed = list_at(m, "toolCalls")
+                turns.push(Turn { role: .assistant, words: Words { text: ag_ui_content(m).text }, calls: calls_in(if listed.is_empty() { list_at(m, "tool_calls") } else { listed }) })
+            }
+            "tool" => {
+                let id = if text_at(m, "toolCallId").is_empty() { text_at(m, "tool_call_id") } else { text_at(m, "toolCallId") }
+                let error = text_at(m, "error")
+                turns.push(Turn { role: .tool, done: [Done { id, content: if error.is_empty() { ag_ui_content(m).text } else { error }, is_error: !error.is_empty() }] })
+            }
+            _ => {}
+        }
+    }
+    (turns, notes)
+}
 
-fn results_for(left: Vec<str>, all: Vec<Done>) -> Vec<agent.Part> {
-    let parts: Vec<agent.Part> = []
-    for d in all { if left.contains(d.id) { parts.push(.ToolResult { id: d.id.clone(), content: d.content.clone(), is_error: d.is_error }) } }
-    parts
+fn calls_in(listed: Vec<std.json.Value>) -> Vec<agent.Part> {
+    let calls: Vec<agent.Part> = []
+    for c in listed {
+        if c.get_view("function") is .Some(f) { calls.push(.ToolCall { id: text_at(c, "id"), name: text_at(f, "name"), args: text_at(f, "arguments") }) }
+    }
+    calls
 }
 
 /// A tool as AG-UI and OpenAI describe one.
@@ -144,32 +155,6 @@ fn ag_ui_context(input: std.json.Value) -> str {
 
 /// Clients always send a state, and it's empty for the many that have none.
 fn ag_ui_state(input: std.json.Value) -> str { if input.get_view("state") is .Some(s) && s.is_object() && s.len() > 0 { s.encode() } else { "" } }
-
-/// What was said up to the last answer, beginning with the user, and what the user has said and the
-/// program has done since.
-fn ag_ui_messages(messages: Vec<std.json.Value>) -> (Vec<agent.Message>, Words, Vec<Done>) {
-    let before: Vec<agent.Message> = []
-    let now = Words {}
-    let done: Vec<Done> = []
-    for m in messages {
-        let role = text_at(m, "role")
-        let said = ag_ui_content(m)
-        if role == "user" {
-            now.add(said.text)
-            for f in said.files { now.files.push(f.clone()) }
-        } else if role == "assistant" {
-            if !now.text.is_empty() { before.push(agent.Message.user(now.text)) }
-            if !said.text.is_empty() && !before.is_empty() { before.push(agent.Message { role: .assistant, parts: [.Text { text: said.text.clone() }] }) }
-            now = Words {}
-            done.clear()
-        } else if role == "tool" {
-            let id = if text_at(m, "toolCallId").is_empty() { text_at(m, "tool_call_id") } else { text_at(m, "toolCallId") }
-            let error = text_at(m, "error")
-            done.push(Done { id, content: if error.is_empty() { said.text.clone() } else { error }, is_error: !error.is_empty() })
-        }
-    }
-    (before, now, done)
-}
 
 fn ag_ui_content(m: std.json.Value) -> Words {
     let said = Words { text: text_at(m, "content") }

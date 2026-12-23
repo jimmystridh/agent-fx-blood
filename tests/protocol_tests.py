@@ -244,6 +244,19 @@ async def agent_framework_can_use_it_over_ag_ui(s, http):
         pieces = [u.text async for u in agent.run("say second agui", session=session, stream=True) if u.text]
         assert "".join(pieces).strip() == "second agui", pieces
         assert conversation("say second agui")[0]["content"] == "say hello agui", conversation("say second agui")
+    from agent_framework import tool
+    painted = []
+    @tool
+    def paint(color: str) -> str:
+        """Paints the page."""
+        painted.append(color); return "painted by the framework"
+    client = AGUIChatClient(endpoint=f"{url(s)}/ag-ui/trouble"); painter = Agent(client=client, tools=[paint]); order = "tools " + json.dumps([["paint", {"color": "teal"}]])
+    assert (await painter.run(order, session=painter.create_session())).text == "done" and painted == ["teal"]
+    assert [m["content"] for m in talk(order) if m["role"] == "tool"] == ["painted by the framework"], talk(order)
+    assert talk(order)[1].get("tool_calls"), "it went on in the same conversation"
+    session = painter.create_session(); order = "tools " + json.dumps([["paint", {"color": "gold"}]]); await painter.run(order, session=session)
+    assert (await painter.run("say after gold", session=session)).text.strip() == "after gold"
+    assert [m["role"] for m in talk("say after gold")] == ["user", "assistant", "tool", "assistant", "user"], talk("say after gold")
 
 async def agent_framework_can_use_it_over_mcp(s, http):
     from agent_framework import MCPStreamableHTTPTool

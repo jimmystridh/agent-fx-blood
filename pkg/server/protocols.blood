@@ -165,7 +165,7 @@ fn Listener.tool_left(mut l: Listener, t: ToolStart) -> str {
     if l.left.any({ known => known.id == t.id }) { return "" }
     l.left.push(t.clone())
     match l.style {
-        .AgUi => l.tool_started(t)
+        .AgUi => l.tool_started(ToolStart { id: call_name(l.run, t.id), name: t.name.clone(), args: t.args.clone() })
         .Chat => l.chat_chunk("{\"tool_calls\":[{\"index\":${l.left.len() - 1},${l.call_json(t)}}]}", "null")
         .Responses => l.responses_call(t)
         _ => ""

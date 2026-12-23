@@ -1,0 +1,91 @@
+namespace agent.server
+
+// Programs that keep a conversation themselves send all of it each time, over AG-UI and OpenAI's API.
+
+/// Of a conversation that began elsewhere.
+const MOST_PAST_BYTES: u64 = 1048576
+
+/// A message of a conversation that the program keeps itself.
+struct Turn { role: agent.Role, words: Words = Words {}, calls: Vec<agent.Part> = [], done: Vec<Done> = [] }
+
+
+/// What the program did itself, as far as the agent asked for it.
+struct Done { id: str, content: str, is_error: bool = false }
+
+fn results_for(left: Vec<str>, all: Vec<Done>) -> Vec<agent.Part> {
+    let parts: Vec<agent.Part> = []
+    for d in all { if left.contains(d.id) { parts.push(.ToolResult { id: d.id.clone(), content: d.content.clone(), is_error: d.is_error }) } }
+    parts
+}
+
+const RUN_LENGTH: u64 = 32
+
+/// A call's ID as the program gets it. It says which run is waiting for the result.
+fn call_name(run: str, id: str) -> str { "call_${run}_$id" }
+
+fn run_and_call(name: str) -> (str, str) {
+    let start = 5 + RUN_LENGTH
+    if name.len() <= start || !name.starts_with("call_") || name.byte(start) != '_' { return ("", name.clone()) }
+    (name[5..start].clone(), name[start + 1..name.len()].clone())
+}
+
+/// Where a question goes on: in a conversation that this server has, or in a new one.
+struct Place { session: str, message: agent.Message, more: Option<agent.Message> = .None }
+
+/// `known` is the conversation to go on with. If it is empty, the program has sent all of it, and the
+/// new one here is known by the name `called`, to which its ID is added if that ends with a colon.
+fn place_for(turns: Vec<Turn>, known: str, caller: Caller, who: str, called: str) -> Place needs { sql.Db, std.sys.Random } fails { sql.Error, Refused } {
+    let start = turns.len()
+    while start > 0 && !(turns[start - 1].role is .assistant) { start -= 1 }
+    let said = Words {}
+    let done: Vec<Done> = []
+    for i in start..turns.len() {
+        said.add(turns[i].words.text)
+        for f in turns[i].words.files { said.files.push(f.clone()) }
+        for d in turns[i].done { done.push(d.clone()) }
+    }
+    let session = known.clone()
+    // A run that waits for these results still has all that led to them, also what models only give
+    // back to themselves.
+    let waiting = ""
+    for d in done { let (run, _) = run_and_call(d.id); if !run.is_empty() { waiting = run } }
+    if session.is_empty() && !waiting.is_empty() { session = session_of(waiting, caller.id)? ?? "" }
+    if !session.is_empty() && !done.is_empty() {
+        let own: Vec<Done> = []
+        for d in done { let (_, id) = run_and_call(d.id); own.push(Done { id, content: d.content.clone(), is_error: d.is_error }) }
+        let parts = if latest_run(session)? == .Some(waiting) { results_for(calls_left(session)?, own) } else { [] }
+        if !parts.is_empty() {
+            let more: Option<agent.Message> = if said.text.is_empty() && said.files.is_empty() { .None } else { .Some(acceptable(session, said)?) }
+            return Place { session, message: agent.Message { role: .tool, parts }, more }
+        }
+        if !known.is_empty() && said.text.is_empty() && said.files.is_empty() { fail Refused { status: 409, code: "not_waiting", why: "Nobody is waiting for the results of these calls." } }
+    }
+    if known.is_empty() {
+        session = new_id()?
+        let _ = session_known_as(session, if called.ends_with(":") { "$called$session" } else { called }, caller.id, session)?
+        let past: Vec<agent.Message> = []
+        let bytes: u64 = 0
+        for t in turns.slice(0, start) { bytes += t.words.text.len(); for d in t.done { bytes += d.content.len() } }
+        if bytes > MOST_PAST_BYTES { fail Refused { status: 413, code: "too_much", why: "That's too long a conversation to begin with." } }
+        for t in turns.slice(0, start) {
+            if past.is_empty() && !(t.role is .user) { continue }
+            past.push(if t.role is .user { acceptable(session, t.words)? } else if t.role is .tool { tool_message(t.done) } else { t.answer() })
+        }
+        if !past.is_empty() { add_past(new_id()?, session, caller, who, past)? }
+        if !done.is_empty() { return Place { session, message: tool_message(done), more: if said.text.is_empty() { .None } else { .Some(acceptable(session, said)?) } } }
+    }
+    Place { session, message: acceptable(session, said)? }
+}
+
+fn Turn.answer(t: Turn) -> agent.Message {
+    let parts: Vec<agent.Part> = []
+    if !t.words.text.is_empty() { parts.push(.Text { text: t.words.text.clone() }) }
+    for c in t.calls { parts.push(c.clone()) }
+    agent.Message { role: .assistant, parts }
+}
+
+fn tool_message(done: Vec<Done>) -> agent.Message {
+    let parts: Vec<agent.Part> = []
+    for d in done { parts.push(.ToolResult { id: d.id.clone(), content: d.content.clone(), is_error: d.is_error }) }
+    agent.Message { role: .tool, parts }
+}

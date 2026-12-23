@@ -21,7 +21,7 @@ test "what a program brings has limits" {
 }
 
 test "a call's name tells which run waits for it" {
-    assert agent.server.run_and_call(agent.server.call_name("0a1b", "toolu_01_x")) == ("0a1b", "toolu_01_x")
+    assert agent.server.run_and_call(agent.server.call_name("0123456789abcdef0123456789abcdef", "toolu_01_x")) == ("0123456789abcdef0123456789abcdef", "toolu_01_x")
     assert agent.server.run_and_call("call-7") == ("", "call-7")
-    assert agent.server.run_and_call("call_abc") == ("", "call_abc")
+    assert agent.server.run_and_call("call_12_0") == ("", "call_12_0")
 }

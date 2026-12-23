@@ -209,6 +209,10 @@ fn session_known_as(name: str, outside: str, owner: str, fresh: str) -> str need
     sql.scalar<str>("SELECT id FROM sessions WHERE owner = ? AND outside = ?", [sql.text(owner), sql.text(outside)])?
 }
 
+fn session_called(name: str, outside: str, owner: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT id FROM sessions WHERE owner = ? AND (id = ? OR outside = ?) LIMIT 1", [sql.text(owner), sql.text(name), sql.text(outside)])?
+}
+
 /// Puts what was said elsewhere before the session's first run, as a run that is over.
 fn add_past(run: str, session: str, caller: Caller, agent: str, messages: Vec<agent.Message>) needs { sql.Db } fails { sql.Error } {
     let bodies: Vec<str> = []
