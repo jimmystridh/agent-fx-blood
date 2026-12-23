@@ -615,12 +615,13 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 | Fallback to Claude 5.5 while 5.6 isn't enabled | Works for Opus and Sonnet, with a tool call |
 | Chat with Gemini | Tool calls, follow-up questions and reloading the page all work |
 | Streaming | Text arrives in pieces through IAP and the gateway |
-| Deployments while people read long answers | All 19, 32, 39, 85 and 80 answers complete, in five deployments, with no text lost or repeated. Cloud Run lets the old instance finish the open ones, then stops it. |
+| Deployments while people read long answers | All 19, 32, 39, 85, 80 and 103 answers complete, in six deployments, with no text lost or repeated. Cloud Run lets the old instance finish the open ones, then stops it. |
 | 30 questions at once, each with a tool call | All complete. Half were answered within 6.6 s, the slowest took 8.4 s. A single one took 4.7 s. |
 | Thoughts, a chart from Python, a recording, a skill, `Proofreader` and web search | All work, in 3 to 10 s |
 | `Project team`, and starting it over from its first review | 46 s, and 24 s from there. Finished steps before it weren't repeated. |
 | Search in documents by meaning | "Puppy" finds a Swedish passage about dogs, 12 s after the handbook was added |
 | Chat Completions and Responses | Both answer, called from the signed-in browser. No other program has signed in yet. |
+| Approval, with Gemini | `forget` asks first. The question was still there after reloading the page. A no with a note kept the fact, and a later yes deleted it. |
 | Stop and continue | Stopped in 0.35 s, then continued to a complete answer |
 | `Research` with real models | The same question took 51, 80 and 84 s, with 23 to 27 tool calls. It read 566,000 tokens before results were shortened, and 457,000 and 428,000 after. |
 | Deployment after the browser dropped its connection | The old instance finished the answer while the browser read it through the new one |
@@ -634,7 +635,7 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 |---|---|
 | All suites | 171 unit, 80 server, 33 page, 21 MCP, 21 protocol, 8 trace and 4 provider tests pass on macOS arm64. CI runs them on Linux x86-64. The type check is clean. Lint only has advice, such as about failures that are ignored on purpose. |
 | Hostile and very large requests on Linux, in 1 GiB | All refused or answered, and the server never stopped. Memory peaked at 543 MB, with eight answers about 9 MB of files each at once. |
-| Two versions on one database | Conversations move between them both ways, and the old one's runs go on in the new one |
+| Two versions on one database | Conversations move between them both ways, and the old one's runs go on in the new one. From M7 on, one that waits for approval can't go back (section 5.8). |
 | The four model APIs | Gemini and Claude on Google Cloud with real models. OpenAI Responses, Claude's own API and Azure only against stand-ins that check requests with the providers' published types. |
 | `Research` killed halfway, with real models | Server and workers killed with `kill -9`. Taken over after 18 s, and no finished step was repeated. |
 | Database away for 6 s | The answer pauses and completes. Nothing restarts. |
