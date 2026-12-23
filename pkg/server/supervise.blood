@@ -9,7 +9,7 @@ const RENEW_EVERY_MS: u64 = 5000
 const LEASE_MARGIN_MS: u64 = 2000
 
 /// Everything a task needs to run agents on this instance. `memory` has a permit for each byte of
-/// [[FILE_BYTES_IN_RUNS]].
+/// [[BYTES_IN_RUNS]].
 struct Desk { program: str, limits: Limits, handle: http.ServerHandle, jobs: std.sync.Channel<str>, memory: std.sync.Semaphore }
 
 fn Desk.release(move desk: Desk) {
@@ -24,7 +24,8 @@ struct OpenCall { step: str, id: str, since: u64 }
 /// The one place a run's events are written, by the instance that holds its lease.
 ///
 /// `waiting` are the numbers of the user's messages that the worker was given but hasn't added yet.
-struct RunLog { run: str, owner: str, epoch: i64, seq: i64, waiting: Vec<i64> = [], began: u64, lease_until: u64, trace: RunTrace, open: Vec<OpenCall> = [], text: str = "", text_since: u64 = 0 }
+/// `held` is what the run has taken of the desk's `memory`.
+struct RunLog { run: str, owner: str, epoch: i64, held: u64, seq: i64, waiting: Vec<i64> = [], began: u64, lease_until: u64, trace: RunTrace, open: Vec<OpenCall> = [], text: str = "", text_since: u64 = 0 }
 
 enum Ending { Completed, Failed { why: str }, Crashed { why: str }, Stuck { why: str }, Cancelled, LostToAnother, GivenBack }
 
@@ -85,14 +86,25 @@ fn RunLog.save_said(mut log: RunLog, body: str) -> bool needs { sql.Db, Hub, std
     true
 }
 
-/// Answers the worker.
-fn RunLog.tell(mut log: RunLog, ask: Ask) -> Told needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    if !(ask is .Heard) { return insist(log.lease_until, { => try serve_ask(ask, log.owner) })? }
+/// Takes more memory if there are new files. False if other runs use too much of it.
+fn RunLog.has_room_for(mut log: RunLog, heard: [agent.Message], desk: Desk) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !heard.any({ m => m.parts.any({ p => p is .File { .. } }) }) { return true }
+    let weight = insist(log.lease_until, { => try weight_of(log.run) })?
+    let more = std.num.min(weight, BYTES_IN_RUNS).saturating_sub(log.held)
+    if !desk.memory.try_acquire(more) { return false }
+    log.held += more
+    true
+}
+
+/// Answers the worker, unless there is no room for the answer. Then the run has to wait, and hears it later.
+fn RunLog.tell(mut log: RunLog, ask: Ask, desk: Desk) -> Option<Told> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !(ask is .Heard) { return .Some(insist(log.lease_until, { => try serve_ask(ask, log.owner) })?) }
     let heard = insist(log.lease_until, { => try said_in(log.run) })?
     let messages: Vec<agent.Message> = []
     log.waiting.clear()
     for s in heard { log.waiting.push(s.n); messages.push(body_as<agent.Message>(s.body)?) }
-    Told { messages: with_files(messages)? }
+    if !log.has_room_for(messages, desk)? { return .None }
+    .Some(Told { messages: insist(log.lease_until, { => try with_files(messages) })? })
 }
 
 /// False if the run has to go on, because the user has said something more.
@@ -190,7 +202,7 @@ fn follow(mut child: std.sys.PipeChild, mut log: RunLog, desk: Desk) -> Ending
                     let _ = try child.write_all("saved\n")
                 }
                 .Asking { ask } => {
-                    let told = log.tell(ask)?
+                    let .Some(told) = log.tell(ask, desk)? else { return .GivenBack }
                     let _ = try child.write_all("${std.json.encode(told)}\n")
                 }
             }
@@ -243,12 +255,19 @@ fn supervise(move job: str, mut log: RunLog, desk: Desk) -> Ending needs { sql.D
     match followed { .Ok(e) => e.clone(), .Err(e) => fail e }
 }
 
-fn run_one(run: str, desk: Desk) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+/// `held` is what the run has taken of the desk's memory, which may grow.
+fn run_one(run: str, desk: Desk, mut held: u64) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let lease_until = now_ms() + LEASE_MS
     let .Some(claimed) = (claim(run) catch { sql.Error.Busy => claim(run)?, _ => ? }) else { return }
     let events = insist(lease_until, { => try events_after(run, 0) })?
     let ids = otel.IdGenerator.from_random() catch { std.os.Errno { .. } => otel.IdGenerator.seeded(wall_ns()) }
-    let log = RunLog { run: run.clone(), owner: claimed.owner.clone(), epoch: claimed.epoch, seq: events.len().to_i64(), began: now_ms(), lease_until, trace: RunTrace.begin(run, claimed, move ids, wall_ns()) }
+    let log = RunLog { run: run.clone(), owner: claimed.owner.clone(), epoch: claimed.epoch, held, seq: events.len().to_i64(), began: now_ms(), lease_until, trace: RunTrace.begin(run, claimed, move ids, wall_ns()) }
+    let done = try run_claimed(run, claimed, mut log, desk)
+    held = log.held
+    done?
+}
+
+fn run_claimed(run: str, claimed: Claim, mut log: RunLog, desk: Desk) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock } fails { sql.Error } {
     if claimed.cancel || claimed.takeovers > desk.limits.takeovers {
         if claimed.agent == READER { shelve(claimed.session, claimed.owner, "", "failed")?; return }
         let _ = if claimed.cancel { log.finish("cancelled", "")? } else { log.finish("failed", "The run was interrupted too many times.")? }
@@ -256,7 +275,7 @@ fn run_one(run: str, desk: Desk) needs { sql.Db, Hub, Traces, std.sys.Process, s
     }
     if !log.save(if claimed.epoch == 1 { "run.started" } else { "turn.restarted" }, "{}")? { return }
     desk.handle.wake()
-    let ending = supervise(job_for(run, claimed, lease_until)?, mut log, desk)?
+    let ending = supervise(job_for(run, claimed, log.lease_until)?, mut log, desk)?
     let repairs: u64 = 0
     loop {
         if (ending is .Crashed { .. } | .Stuck { .. }) && !log.open.is_empty() && repairs < desk.limits.repairs {
@@ -280,7 +299,7 @@ fn run_one(run: str, desk: Desk) needs { sql.Db, Hub, Traces, std.sys.Process, s
         .Failed { why } | .Crashed { why } => { let _ = log.finish("failed", why)? }
         .Stuck { .. } => { let _ = log.finish("failed", "Its tools kept taking too long.")? }
         .Cancelled => { let _ = log.finish("cancelled", "")? }
-        .LostToAnother => Hub.moved(run)
+        .LostToAnother => if run_exists(run)? { Hub.moved(run) } else { Hub.gone(run) }
         .GivenBack => { let _ = log.flush()?; give_back(run, claimed.epoch)?; Hub.moved(run) }
     }
 }
@@ -319,18 +338,21 @@ fn RunLog.repair(mut log: RunLog, ending: Ending) -> bool needs { sql.Db, Hub, s
     log.save("turn.restarted", "{}")?
 }
 
-/// A worker needs about seven times the size of its files, and the server almost as much while it
-/// passes them on. This keeps both within the memory of `deploy/service.yaml`.
-pub const FILE_BYTES_IN_RUNS: u64 = 32000000
+/// A worker needs about seven times the size of its files and messages, and the server almost as much
+/// while it passes them on. This keeps both within the memory of `deploy/service.yaml`.
+pub const BYTES_IN_RUNS: u64 = 32000000
 
-/// Leaves the run queued if other runs with files take up the memory it needs. [[keep_house]] tries
+/// When a run of this size ends, others may be waiting for the memory it had.
+const HEAVY_BYTES: u64 = 1000000
+
+/// Leaves the run queued if other runs take up the memory it needs. [[keep_house]] tries
 /// again, or another instance does.
 fn run_if_light_enough(run: str, desk: Desk) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error } {
-    let weight = std.num.min(weight_of(run)?, FILE_BYTES_IN_RUNS)
-    if !desk.memory.try_acquire(weight) { return }
-    let done = try run_one(run, desk)
-    desk.memory.release(weight)
-    if weight > 0 && !desk.handle.is_stopping() { for next in claimable(desk.limits.active_runs)? { let _ = desk.jobs.try_send(next.clone()) } }
+    let held = std.num.min(weight_of(run)?, BYTES_IN_RUNS)
+    if !desk.memory.try_acquire(held) { return }
+    let done = try run_one(run, desk, mut held)
+    desk.memory.release(held)
+    if held >= HEAVY_BYTES && !desk.handle.is_stopping() { for next in claimable(desk.limits.active_runs)? { let _ = desk.jobs.try_send(next.clone()) } }
     done?
 }
 
@@ -383,7 +405,7 @@ fn keep_house(desk: Desk, pool: sql.pg.Pool)
             if done is .Err(e) { std.sys.Stdio.eprintln("housekeeping: database error: $e") }
             if tick % 30 == 29 {
                 Hub.ping()
-                let checked: Result<(), sql.Error> = try { for l in Hub.lagging() { if !run_exists(l.run)? { Hub.moved(l.run) } } }
+                let checked: Result<(), sql.Error> = try { for l in Hub.lagging() { if !run_exists(l.run)? { Hub.gone(l.run) } } }
                 if checked is .Err(e) { std.sys.Stdio.eprintln("housekeeping: database error: $e") }
             }
             if tick % FORGET_EVERY_TICKS == 0 && desk.limits.keep_days > 0 {

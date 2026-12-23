@@ -82,7 +82,7 @@ class Server:
 
     def ask(self, order, session=None, **how): return list(self.start(session or self.session(), order, **how)[1])
 
-    def add(self, run, words): return self.call("POST", f"/v1/runs/{run}/messages", {"input": words})[0]
+    def add(self, run, words, files=()): return self.call("POST", f"/v1/runs/{run}/messages", {"input": words, "files": list(files)})[0]
 
     def follow(self, run, after=0): return events(self.open("GET", f"/v1/runs/{run}/events?after={after}"))
 
@@ -568,6 +568,7 @@ def files_reach_the_model_and_nobody_else(s, database):
     file = es[0]["data"]["parts"][0]["File"]
     assert (file["name"], file["media_type"], file["data"]) == ("å  b.png", "image/png", ""), file
     reply = s.open("GET", f"/v1/files/{file['id']}")
+    assert "max-age" in reply.headers["Cache-Control"] and s.open("GET", "/v1/files/nothing").headers["Cache-Control"] == "no-store"
     assert reply.status == 200 and reply.read() == PNG and reply.headers["Content-Type"] == "image/png" and reply.headers["X-Content-Type-Options"] == "nosniff"
     s.ask("say again", session)
     assert conversation("say again")[0]["content"][0]["image_url"]["url"].endswith(base64.b64encode(PNG).decode())
@@ -595,6 +596,67 @@ def a_file_that_got_no_answer_is_left_out_later(s):
     assert outcome(s.ask("status 400", session, files=[sent("bad.png", "image/png", PNG)]))["status"] == "failed"
     s.ask("say later", session)
     assert "never got an answer" in json.dumps(conversation("say later")[0]) and "image_url" not in json.dumps(asked("say later"))
+
+def pdf(megabytes): return sent("big.pdf", "application/pdf", b"%PDF-1.7\n" + os.urandom(int(megabytes * 1e6)))
+
+def files_without_an_answer_take_no_room(s, database):
+    session = s.session()
+    assert outcome(s.ask("status 400", session, files=[pdf(9)]))["status"] == "failed"
+    run, stream = s.start(session, "say " + "w " * 60)
+    next(e for e in stream if e["type"] == "text.delta")
+    assert s.add(run, "say never", files=[pdf(9)]) == 202
+    s.call("DELETE", f"/v1/runs/{run}"); list(stream)
+    assert outcome(s.ask("say seen", session, files=[pdf(9)]))["status"] == "completed"
+    assert psql(f"SELECT count(*) FROM files WHERE session = '{session}'", database) == "2"
+
+def large_files_go_along_with_steps_and_during_a_run(s):
+    es = s.ask("flow " + json.dumps({"questions": ["say one"]}), files=[pdf(1.5)])
+    assert outcome(es)["status"] == "completed", es[-1]
+    run, stream = s.start(s.session(), "say " + "w " * 20)
+    assert s.add(run, "say two", files=[pdf(1.5)]) == 202
+    es = list(stream)
+    assert outcome(es)["status"] == "completed" and text(es).endswith("two "), es[-1]
+
+def heavy_runs_take_turns(database):
+    s = Server(database).ready()
+    try:
+        big = pdf(9)
+        heavy = lambda words: s.start(s.session(), "say " + "w " * words, files=[big])
+        first, second = heavy(160), heavy(160)
+        for _, stream in (first, second): next(e for e in stream if e["type"] == "text.delta")
+        light, light_stream = s.start(s.session(), "say " + "w " * 50)
+        assert s.add(light, "say seen", files=[big]) == 202
+        third, third_stream = heavy(5)
+        until(lambda: psql("SELECT string_agg(status, ' ' ORDER BY created_at) FROM runs", database) == "running running queued queued")
+        asked = time.monotonic()
+        assert s.call("DELETE", f"/v1/runs/{third}")[0] == 202
+        assert outcome(list(third_stream))["status"] == "cancelled" and time.monotonic() - asked < 1.5
+        _, fourth_stream = heavy(5)
+        list(light_stream); es = list(s.follow(light))
+        assert outcome(es)["status"] == "completed" and text(es).split() == ["w"] * 50 + ["seen"], es[-1]
+        for stream in (first[1], second[1], fourth_stream): assert outcome(list(stream))["status"] == "completed"
+    finally: s.kill()
+
+def oversized_requests_are_refused(s, database):
+    session = s.session()
+    post = lambda body: s.call("POST", f"/v1/sessions/{session}/runs", {"agent": "trouble"} | body)
+    status, body = post({"input": "say " + "x" * 300_000})
+    assert status == 400 and "text file" in body["message"], (status, body)
+    assert s.call("POST", "/a2a/trouble", {"method": "SendMessage", "id": 1, "params": [0] * 200_000})[0] == 413
+    said = {"threadId": uuid.uuid4().hex, "messages": [{"role": r, "content": "x" * 250_000} for r in ("user", "assistant") * 3] + [{"role": "user", "content": "say x"}]}
+    assert s.call("POST", "/ag-ui/trouble", said)[0] == 413
+    s.ask("say x", session)
+    psql(f"INSERT INTO events SELECT id, 1000 + n, 'message', repeat('x', 1000000) FROM runs, generate_series(1, 17) n WHERE session = '{session}'", database)
+    status, body = post({"input": "say y"})
+    assert status == 400 and "too long" in body["message"], (status, body)
+
+def a_program_hears_that_its_conversation_was_deleted(s, database):
+    words = uuid.uuid4().hex
+    reply = s.open("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ask_trouble", "arguments": {"question": f"say {words} " + "w " * 200}}})
+    session = psql(f"SELECT session FROM runs JOIN events ON run = id WHERE body LIKE '%{words}%' LIMIT 1", database)
+    assert s.call("DELETE", f"/v1/sessions/{session}")[0] == 204
+    asked = time.monotonic(); said = reply.read().decode()
+    assert "The conversation was deleted." in said and time.monotonic() - asked < 3, said[-300:]
 
 def words_during_a_run_are_answered_in_it(s):
     session = s.session()
@@ -671,18 +733,32 @@ def documents_can_be_searched(s, database):
     assert add("Report.pdf", "application/pdf", b"%PDF-1.7\nThe quarterly walrus report.")[0] == 201
     until(lambda: {d["name"]: d["status"] for d in s.call("GET", "/v1/documents")[1]["documents"]}["Report.pdf"] == "ready")
     assert "quarterly walrus" in found(s, "walruses")["content"]
+    called = lambda name: sorted(d["status"] for d in s.call("GET", "/v1/documents")[1]["documents"] if d["name"] == name)
+    for _ in range(2):
+        add("Report.pdf", "application/pdf", b"%PDF-1.7\n")
+        until(lambda: called("Report.pdf") == ["failed", "ready"])
+        assert "quarterly walrus" in found(s, "walruses")["content"]
+    add("Report.pdf", "application/pdf", b"%PDF-1.7\nThe yearly walrus report.")
+    until(lambda: called("Report.pdf") == ["ready"])
+    assert "yearly walrus" in found(s, "walruses")["content"]
     assert not any("walrus report" in c["title"] or c["title"] == "Report.pdf" for c in s.call("GET", "/v1/sessions")[1]["sessions"])
     assert psql("SELECT count(*) FROM files WHERE name = 'Report.pdf'", database) == "0"
     assert add("empty.pdf", "application/pdf", b"%PDF-1.7\n")[0] == 201
     until(lambda: {d["name"]: d["status"] for d in s.call("GET", "/v1/documents")[1]["documents"]}["empty.pdf"] == "failed")
     assert add("a.png", "image/png", PNG)[0] == 400
+    long = " ".join(f"word{i}" for i in range(40_000))
+    assert add("Long.txt", "text/plain", long.encode())[0] == 201 and "word39999" in found(s, "word39999")["content"]
+    pages = int(psql("SELECT count(*) FROM passages JOIN documents ON id = document WHERE name = 'Long.txt'", database))
+    assert pages > 200 and f"passage {pages} of {pages}" in found(s, "word39999")["content"]
+    status, refused = add("Longest.txt", "text/plain", b"word " * 700_000)
+    assert status == 400 and "3 MB" in refused["message"], (status, refused)
     other = Server(database, user="eve@example.com").ready()
     try:
         assert found(other, "walruses")["is_error"] and other.call("GET", "/v1/documents")[1]["documents"] == []
         assert other.call("DELETE", f"/v1/documents/{body['documents'][0]['id']}")[0] == 404
     finally: other.kill()
     add("Guide.md", "text/markdown", b"Nothing here now")
-    assert found(s, "hotell")["is_error"] and len(s.call("GET", "/v1/documents")[1]["documents"]) == 3
+    assert found(s, "hotell")["is_error"] and len(s.call("GET", "/v1/documents")[1]["documents"]) == 4
     for d in s.call("GET", "/v1/documents")[1]["documents"]: assert s.call("DELETE", f"/v1/documents/{d['id']}")[0] == 204
     assert found(s, "walruses")["is_error"]
 
@@ -707,13 +783,13 @@ def search_suggestions_get_a_page_of_their_own(s, database):
     assert reply.status == 200 and ".chip" in page and "sandbox" in reply.headers["Content-Security-Policy"] and "script-src" not in reply.headers["Content-Security-Policy"]
     assert "chip" not in json.dumps([e["data"] for e in s.follow(run)])
 
-SHARED = [files_go_along_with_the_steps_of_a_workflow, files_reach_the_model_and_nobody_else, unusable_files_are_refused, a_file_that_got_no_answer_is_left_out_later, words_during_a_run_are_answered_in_it, words_nobody_read_are_dropped_with_the_run, no_words_are_lost_at_the_end_of_a_run, facts_are_remembered_until_forgotten,
+SHARED = [files_go_along_with_the_steps_of_a_workflow, files_without_an_answer_take_no_room, large_files_go_along_with_steps_and_during_a_run, oversized_requests_are_refused, a_program_hears_that_its_conversation_was_deleted, files_reach_the_model_and_nobody_else, unusable_files_are_refused, a_file_that_got_no_answer_is_left_out_later, words_during_a_run_are_answered_in_it, words_nobody_read_are_dropped_with_the_run, no_words_are_lost_at_the_end_of_a_run, facts_are_remembered_until_forgotten,
           documents_can_be_searched, long_conversations_are_shortened_once, search_suggestions_get_a_page_of_their_own,
           streams_text_as_it_is_written, replays_a_finished_run, reconnects_without_losing_or_repeating_text, remembers_the_conversation, uses_tools_as_the_signed_in_user, only_harmless_tools_run_side_by_side,
           a_crashing_tool_is_reported_to_the_model, a_tool_that_always_crashes_ends_the_run, a_workflow_keeps_its_steps_apart, a_failed_run_can_be_continued, an_impossible_position_is_harmless, long_answers_arrive_whole_even_when_read_slowly, a_long_conversation_comes_in_parts,
           a_running_answer_is_only_told_once, a_worker_waits_until_its_tool_call_is_saved, conversations_are_listed_and_deleted, a_tool_that_prints_fails_the_run, model_errors_reach_the_user, a_run_can_be_cancelled, one_run_at_a_time, bad_requests_are_refused,
           unusual_text_survives, closed_browsers_are_forgotten, many_runs_at_once, a_failed_run_does_not_break_the_conversation, others_cannot_see_it]
-OWN = [another_server_can_show_a_run, starting_leaves_the_tables_alone, a_killed_server_loses_nothing, a_lost_database_connection_does_not_stop_a_run, viewers_of_a_deleted_conversation_are_let_go, a_deployment_in_mid_answer_loses_nothing, a_short_answer_finishes_during_shutdown, a_run_that_takes_too_long_is_stopped, a_killed_workflow_repeats_nothing_that_finished,
+OWN = [another_server_can_show_a_run, heavy_runs_take_turns, starting_leaves_the_tables_alone, a_killed_server_loses_nothing, a_lost_database_connection_does_not_stop_a_run, viewers_of_a_deleted_conversation_are_let_go, a_deployment_in_mid_answer_loses_nothing, a_short_answer_finishes_during_shutdown, a_run_that_takes_too_long_is_stopped, a_killed_workflow_repeats_nothing_that_finished,
        a_tool_that_takes_too_long_is_reported_to_the_model, old_conversations_are_deleted,
        runs_wait_for_a_free_place, sign_in_cannot_be_switched_off_on_cloud_run, requests_without_a_token_are_refused, iap_tokens_are_checked]
 

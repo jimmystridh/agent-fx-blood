@@ -49,3 +49,18 @@ test "the last possible position doesn't overflow" {
         assert agent.server.Hub.lagging().len() == 1
     }
 }
+
+test "viewers of a deleted conversation hear that it's over" {
+    provide { agent.server.Hub.Memory } {
+        agent.server.Hub.join(1, "r", 0, agent.server.Listener {}, "")
+        agent.server.Hub.join(2, "r", 0, agent.server.Listener { style: .Mcp, thread: "t", request: "7" }, "")
+        agent.server.Hub.join(3, "other", 0, agent.server.Listener {}, "")
+        agent.server.Hub.gone("r")
+        let page = std.bytes.Bytes.new()
+        let client = std.bytes.Bytes.new()
+        let other = std.bytes.Bytes.new()
+        assert agent.server.Hub.drain(1, mut page) is .Done && page.is_empty()
+        assert agent.server.Hub.drain(2, mut client) is .Done && client.to_str()?.contains("The conversation was deleted.")
+        assert agent.server.Hub.drain(3, mut other) is .Wait
+    }
+}

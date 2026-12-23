@@ -29,6 +29,8 @@ struct Document { id: str, name: str, status: str, added_ms: i64 }
 const MOST_DOCUMENTS: i64 = 200
 /// About 200 words: enough to stand on its own, and short enough to send many.
 const PASSAGE_BYTES: u64 = 1400
+/// A longer line isn't a heading. Each passage repeats the heading it's under.
+const LONGEST_HEADING: u64 = 200
 const MOST_FOUND: i64 = 8
 const PASSAGES_AT_ONCE: i64 = 12
 
@@ -36,10 +38,10 @@ fn documents_of(owner: str) -> Vec<Document> needs { sql.Db } fails { sql.Error 
     sql.query_as<Document>("SELECT id, name, status, (extract(epoch FROM created_at) * 1000)::bigint AS added_ms FROM documents WHERE owner = ? ORDER BY created_at DESC, id", [sql.text(owner)])?
 }
 
-/// Adds an empty document, unless the user has too many. One with the same name is replaced.
+/// Adds an empty document, unless the user has too many. One with the same name stays until this one
+/// can be searched. See [[mark_document]].
 fn add_document(id: str, owner: str, name: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("DELETE FROM documents WHERE owner = ? AND name = ?", [sql.text(owner), sql.text(name)])?
-    sql.exec("INSERT INTO documents(id, owner, name) SELECT ?, ?, ? WHERE (SELECT count(*) FROM documents WHERE owner = ?) < ?", [sql.text(id), sql.text(owner), sql.text(name), sql.text(owner), sql.int(MOST_DOCUMENTS)])? == 1
+    sql.exec("INSERT INTO documents(id, owner, name) SELECT ?, ?, ? WHERE (SELECT count(*) FROM documents WHERE owner = ? AND name <> ?) < ?", [sql.text(id), sql.text(owner), sql.text(name), sql.text(owner), sql.text(name), sql.int(MOST_DOCUMENTS)])? == 1
 }
 
 fn delete_document(id: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
@@ -48,8 +50,13 @@ fn delete_document(id: str, owner: str) -> bool needs { sql.Db } fails { sql.Err
     there
 }
 
+/// Of documents with the same name, only the latest that can be searched is kept, and the latest that failed.
 fn mark_document(id: str, status: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("UPDATE documents SET status = ? WHERE id = ?", [sql.text(status), sql.text(id)])?
+    let _ = sql.exec(
+        "WITH old AS (DELETE FROM documents o USING documents me, documents n WHERE me.id = ? AND o.owner = me.owner AND o.name = me.name AND n.owner = me.owner AND n.name = me.name AND (o.created_at, o.id) < (n.created_at, n.id) AND (n.status IN ('ready', 'partly') OR (n.status = 'failed' AND o.status = 'failed')) RETURNING o.id) DELETE FROM sessions WHERE id IN (SELECT id FROM old)",
+        [sql.text(id)],
+    )?
 }
 
 /// Splits text into passages at its paragraphs, each with the heading it is under.
@@ -58,20 +65,22 @@ fn passages(text: str) -> Vec<str> {
     let heading = ""
     let passage = ""
     for paragraph in text.replace("\r\n", "\n").replace("\0", "").split("\n\n") {
-        let left = paragraph.trim().clone()
-        if left.is_empty() { continue }
-        let is_heading = left.starts_with("#") && !left.contains("\n")
-        if !passage.is_empty() && (is_heading || (passage != heading && passage.len() + left.len() > PASSAGE_BYTES)) {
+        let whole = paragraph.trim().clone()
+        if whole.is_empty() { continue }
+        let is_heading = whole.starts_with("#") && whole.len() <= LONGEST_HEADING && !whole.contains("\n")
+        if !passage.is_empty() && (is_heading || (passage != heading && passage.len() + whole.len() > PASSAGE_BYTES)) {
             all.push(passage)
             passage = ""
         }
-        if is_heading { heading = left.clone() }
-        while !left.is_empty() {
-            let cut = if left.len() <= PASSAGE_BYTES { left.len() } else { best_cut(left) }
+        if is_heading { heading = whole.clone() }
+        let from: u64 = 0
+        while from < whole.len() {
+            let to = if whole.len() - from <= PASSAGE_BYTES { whole.len() } else { from + best_cut(whole[from..whole.len()]) }
             if passage.is_empty() { if !is_heading && !heading.is_empty() { passage.push("$heading\n\n") } } else { passage.push("\n\n") }
-            passage.push(left[0..cut].trim())
-            left = left[cut..left.len()].trim().clone()
-            if !left.is_empty() { all.push(passage); passage = "" }
+            passage.push(whole[from..to].trim())
+            from = to
+            while from < whole.len() && (whole.byte(from) == ' ' || whole.byte(from) == '\n' || whole.byte(from) == '\t') { from += 1 }
+            if from < whole.len() { all.push(passage); passage = "" }
         }
     }
     if !passage.is_empty() { all.push(passage) }
@@ -86,14 +95,24 @@ fn best_cut(text: str) -> u64 {
     whole
 }
 
+/// Postgres needs about a second for a megabyte, on a fast computer.
+const LONGEST_TEXT_DOCUMENT: u64 = 3000000
+/// How many passages are indexed in one go. The runs need the few database connections in between.
+const INDEXED_AT_ONCE: u64 = 100
+
 /// Replaces the document's passages. Words are indexed by their Swedish and their English stems.
 fn index_document(id: str, text: str) -> u64 needs { sql.Db } fails { sql.Error } {
     let found = passages(text)
     let _ = sql.exec("DELETE FROM passages WHERE document = ?", [sql.text(id)])?
-    let _ = sql.exec(
-        "INSERT INTO passages(document, n, body, words) SELECT d.id, t.n, t.body, to_tsvector('swedish', d.name || ' ' || t.body) || to_tsvector('english', d.name || ' ' || t.body) FROM documents d, json_array_elements_text(?::json) WITH ORDINALITY AS t(body, n) WHERE d.id = ?",
-        [sql.text(std.json.encode(found)), sql.text(id)],
-    )?
+    let at: u64 = 0
+    while at < found.len() {
+        let next = std.num.min(at + INDEXED_AT_ONCE, found.len())
+        let _ = sql.exec(
+            "INSERT INTO passages(document, n, body, words) SELECT d.id, t.n + ?, t.body, to_tsvector('swedish', d.name || ' ' || t.body) || to_tsvector('english', d.name || ' ' || t.body) FROM documents d, json_array_elements_text(?::json) WITH ORDINALITY AS t(body, n) WHERE d.id = ?",
+            [sql.int(at.to_i64()), sql.text(std.json.encode(found.slice(at, next))), sql.text(id)],
+        )?
+        at = next
+    }
     found.len()
 }
 

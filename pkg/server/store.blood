@@ -144,11 +144,14 @@ fn append_said(run: str, epoch: i64, n: i64, event: Saved) -> bool needs { sql.D
 @derive(std.Copy)
 enum Closing { Closed, Unread, Lost }
 
+/// Forgets what was said in runs that are `done`, with its files.
+const DROPPED: str = "dropped AS (DELETE FROM said WHERE run IN (SELECT id FROM done)), left_over AS (DELETE FROM files f USING said s, runs r WHERE s.run IN (SELECT id FROM done) AND r.id = s.run AND f.session = r.session AND strpos(s.body, f.id) > 0)"
+
 /// Like [[append]], for the run's last event. If the run failed or was stopped, messages that were
 /// still waiting are dropped: the user has them back, to change or send again.
 fn close_run(run: str, epoch: i64, status: str, event: Saved) -> Closing needs { sql.Db } fails { sql.Error } {
     let closed = sql.exec(
-        "WITH done AS (UPDATE runs SET status = ?, unread = 0 WHERE id = ? AND epoch = ? AND status = 'running' AND (unread = 0 OR ? <> 'completed') RETURNING id), dropped AS (DELETE FROM said WHERE run IN (SELECT id FROM done)) INSERT INTO events(run, seq, kind, body) SELECT id, ?, ?, ? FROM done",
+        "WITH done AS (UPDATE runs SET status = ?, unread = 0 WHERE id = ? AND epoch = ? AND status = 'running' AND (unread = 0 OR ? <> 'completed') RETURNING id), $DROPPED INSERT INTO events(run, seq, kind, body) SELECT id, ?, ?, ? FROM done",
         [sql.text(status), sql.text(run), sql.int(epoch), sql.text(status), sql.int(event.seq), sql.text(event.kind), sql.text(event.body)],
     )? == 1
     if closed || sql.scalar<i64>("SELECT count(*) FROM events e JOIN runs r ON r.id = e.run WHERE e.run = ? AND e.seq = ? AND e.kind = ? AND r.epoch = ?", [sql.text(run), sql.int(event.seq), sql.text(event.kind), sql.int(epoch)])? == 1 { return .Closed }
@@ -159,7 +162,14 @@ fn give_back(run: str, epoch: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("UPDATE runs SET status = 'queued' WHERE id = ? AND epoch = ? AND status = 'running'", [sql.text(run), sql.int(epoch)])?
 }
 
+/// Ends a run that waits for its turn. Its supervisor ends one that is going on. A document is always
+/// ended by a supervisor, which marks it as failed.
 fn request_cancel(run: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let ended = sql.exec(
+        "WITH done AS (UPDATE runs SET status = 'cancelled', unread = 0 FROM sessions s WHERE runs.id = ? AND s.id = runs.session AND s.owner = ? AND status = 'queued' AND agent <> ? RETURNING runs.id), $DROPPED INSERT INTO events(run, seq, kind, body) SELECT id, (SELECT coalesce(max(seq), 0) + 1 FROM events WHERE run = done.id), 'run.finished', ? FROM done",
+        [sql.text(run), sql.text(owner), sql.text(READER), sql.text(std.json.encode(FinishedBody { status: "cancelled", error: "" }))],
+    )? == 1
+    if ended { return true }
     sql.exec("UPDATE runs SET cancel = true FROM sessions s WHERE runs.id = ? AND s.id = runs.session AND s.owner = ? AND status IN ('queued', 'running')", [sql.text(run), sql.text(owner)])? == 1
 }
 
@@ -267,13 +277,24 @@ fn add_file(session: str, file: agent.Part) needs { sql.Db } fails { sql.Error }
 
 fn delete_file(id: str) needs { sql.Db } fails { sql.Error } { let _ = sql.exec("DELETE FROM files WHERE id = ?", [sql.text(id)])? }
 
+/// How many bytes of files the session's next run will bring. Like in [[history]], those that never got
+/// an answer don't count.
 fn file_bytes_in(session: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql.scalar<i64>("SELECT coalesce(sum(octet_length(data)), 0)::bigint FROM files WHERE session = ?", [sql.text(session)])?
+    sql.scalar<i64>(
+        "SELECT coalesce(sum(octet_length(f.data)), 0)::bigint FROM files f WHERE f.session = ? AND NOT EXISTS (SELECT 1 FROM runs r JOIN events e ON e.run = r.id WHERE r.session = f.session AND r.status IN ('failed', 'cancelled') AND e.kind = 'message' AND strpos(e.body, f.id) > 0 AND NOT EXISTS (SELECT 1 FROM events a WHERE a.run = r.id AND a.kind = 'message' AND a.body LIKE '{\"role\":\"assistant\"%'))",
+        [sql.text(session)],
+    )?
 }
 
-/// How many bytes of files the run's model will get to see.
+/// How many bytes of messages a run in the session will bring, and with what `run` itself has done.
+fn text_bytes_in(session: str, run: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT coalesce(sum(octet_length(e.body)), 0)::bigint FROM events e JOIN runs r ON r.id = e.run WHERE r.session = ? AND (e.kind = 'message' OR r.id = ?)", [sql.text(session), sql.text(run)])?
+}
+
+/// How many bytes the run's worker will be given.
 fn weight_of(run: str) -> u64 needs { sql.Db } fails { sql.Error } {
-    sql.scalar<i64>("SELECT coalesce(sum(octet_length(f.data)), 0)::bigint FROM files f JOIN runs r ON r.session = f.session WHERE r.id = ?", [sql.text(run)])?.to_u64()
+    let .Some(session) = sql.scalar_opt<str>("SELECT session FROM runs WHERE id = ?", [sql.text(run)])? else { return 0 }
+    (file_bytes_in(session)? + text_bytes_in(session, run)?).to_u64()
 }
 
 fn file_of(id: str, owner: str) -> Option<FileData> needs { sql.Db } fails { sql.Error } {

@@ -20,3 +20,22 @@ test "files are what their first bytes say" {
     assert agent.server.kind_of([0xFF, 0xFE, 0], "text/plain") is .None
     assert agent.server.kind_of([], "text/plain") is .None
 }
+
+test "a long first line isn't repeated as a heading" {
+    let found = agent.server.passages("# ${std.text.repeat("a", 5000)}\n\n${std.text.repeat("Short.\n\n", 1000)}")
+    let bytes: u64 = 0
+    for p in found { bytes += p.len(); assert p.len() <= 1420 }
+    assert bytes < 15000
+}
+
+test "values in JSON are counted without reading it" {
+    assert agent.server.json_values(std.bytes.of_str(r#"{"a": [1, 2, {"b": "x,y:[{\"},"}], "c\\": 0}"#)) == 9
+    assert agent.server.json_values(std.bytes.of_str("\"unfinished,,,")) == 0
+}
+
+test "a long paragraph is split in time that grows with its length" {
+    let found = agent.server.passages(std.text.repeat("Words in a row. ", 620000))
+    let bytes: u64 = 0
+    for p in found { bytes += p.len() }
+    assert found.len() > 7000 && bytes > 9900000 && bytes < 9920000
+}

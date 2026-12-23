@@ -51,8 +51,25 @@ fn list_at(v: std.json.Value, key: str) -> Vec<std.json.Value> {
     all
 }
 
+/// Each value takes about sixty bytes once it's read, so a big request of nothing but small ones
+/// would take most of the server's memory.
+const MOST_JSON_VALUES: u64 = 100000
+
+/// Counts the values by what stands before each: a comma, a colon or a bracket.
+fn json_values(body: [u8]) -> u64 {
+    let n: u64 = 0
+    let in_text = false
+    let escaped = false
+    for b in body {
+        if escaped { escaped = false; continue }
+        if b == '"' { in_text = !in_text } else if in_text { escaped = b == '\\' } else if b == ',' || b == ':' || b == '[' || b == '{' { n += 1 }
+    }
+    n
+}
+
 fn json_body(req: http.Request) -> std.json.Value fails { Refused } {
     if !is_json(req) { fail Refused { status: 415, code: "json_only", why: "Send application/json." } }
+    if json_values(req.body_bytes()) > MOST_JSON_VALUES { fail Refused { status: 413, code: "too_much", why: "That request has too many parts." } }
     std.json.Value.parse_bytes(req.body_bytes()) catch { std.json.Bad { .. } => fail Refused { why: "That isn't JSON." } }
 }
 
@@ -62,6 +79,9 @@ fn agent_called(agents: [AgentInfo], slugged: str) -> AgentInfo fails { Refused 
 }
 
 // ---- AG-UI
+
+/// Of a conversation that began elsewhere.
+const MOST_PAST_BYTES: u64 = 1048576
 
 fn ag_ui(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>) -> http.Outcome
     needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
@@ -76,6 +96,9 @@ fn ag_ui(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sy
     let session = session_known_as(thread, "ag-ui:$thread", caller.id, fresh)?
     // The client keeps its own copy of the conversation. This server has the rest already, unless the
     // conversation began elsewhere.
+    let past_bytes: u64 = 0
+    for m in before { past_bytes += m.text().len() }
+    if past_bytes > MOST_PAST_BYTES { fail Refused { status: 413, code: "too_much", why: "That's too long a conversation to begin with." } }
     let message = acceptable(session, said)?
     if session == fresh && !before.is_empty() { add_past(new_id()?, session, caller, who.name, before)? }
     begin(meta.request_id, session, caller, who.name, message, jobs, Listener { style: .AgUi, thread, its_run })?
@@ -171,7 +194,7 @@ fn a2a_call(viewer: u64, id: str, method: str, params: std.json.Value, who: Agen
         "SendStreamingMessage" => a2a_send(viewer, id, params, who, caller, jobs, .A2a)?
         "GetTask" => {
             let status = task_status(run, caller)?
-            let (l, last) = heard_so_far(run, id, .A2aCancelled, caller)?
+            let (l, last, _) = heard_so_far(run, id, .A2aCancelled, caller)?
             if last.is_empty() { rpc_result(id, l.task(state_of(status), "")) } else { json_reply(last) }
         }
         "SubscribeToTask" => {
@@ -239,25 +262,27 @@ fn a2a_content(message: std.json.Value) -> Words fails { Refused } {
 
 fn json_reply(body: str) -> http.Outcome { .Reply(http.Response.text(200, body.clone()).with_content_type("application/json")) }
 
-/// A listener that has heard all that is saved of the run, and what it says of the end if that was it.
-fn heard_so_far(run: str, id: str, style: Style, caller: Caller) -> (Listener, str) needs { sql.Db } fails { sql.Error, Refused } {
+/// A listener that has heard all that is saved of the run, what it says of the end if that was it, and
+/// the number of the last event it has heard.
+fn heard_so_far(run: str, id: str, style: Style, caller: Caller) -> (Listener, str, i64) needs { sql.Db } fails { sql.Error, Refused } {
     let _ = task_status(run, caller)?
     let session = session_of(run, caller.id)? ?? ""
     let outside = outside_name(session)?
     let l = Listener { style, run: run.clone(), thread: if outside.starts_with("a2a:") { outside[4..outside.len()].clone() } else { session }, request: id.clone(), began: true }
     let last = ""
+    let seq: i64 = 0
     for e in events_after(run, 0)? {
+        seq = e.seq
         let said = l.frame(e.kind, e.body, false)
         // A run that failed and was continued has ended before.
         last = if e.kind == "run.finished" { said } else { "" }
     }
-    (l, last)
+    (l, last, seq)
 }
 
 /// Goes on from where the run is, beginning with the whole task as it is now.
 fn a2a_follow(viewer: u64, id: str, run: str, style: Style, caller: Caller) -> http.Outcome needs { sql.Db, Hub } fails { sql.Error, Refused } {
-    let seq = last_seq(run)?
-    let (l, ending) = heard_so_far(run, id, style, caller)?
+    let (l, ending, seq) = heard_so_far(run, id, style, caller)?
     let first = if style is .A2a { l.result("{\"task\":${l.task("TASK_STATE_WORKING", "")}}") } else { "" }
     if !ending.is_empty() {
         first.push(ending)

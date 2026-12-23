@@ -514,9 +514,12 @@ class Answer {
     return node;
   }
 
+  /** Messages with large files can arrive after ones that were sent later. */
   heard(message) {
-    this.waiting.firstElementChild?.remove();
-    this.put(shownQuestion(textOf(message), partsOf(message, "File").map(f => ({ ...f, address: `/v1/files/${f.id}` }))));
+    const files = partsOf(message, "File"), text = textOf(message), names = list => list.map(f => f.name).join("\n");
+    const waiting = [...this.waiting.children];
+    (waiting.find(({ unsent }) => unsent.text === text && names(unsent.files) === names(files)) ?? waiting[0])?.remove();
+    this.put(shownQuestion(text, files.map(f => ({ ...f, address: `/v1/files/${f.id}` }))));
   }
 
   /** What was never seen, for the user to send again. */

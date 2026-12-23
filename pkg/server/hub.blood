@@ -30,6 +30,8 @@ pub shareable service Hub {
     /// Disconnects the run's viewers, because this instance no longer has it. Pages reconnect. Clients
     /// of other protocols may not, so they are kept and hear what is saved.
     fn moved(run: str)
+    /// Disconnects all of the run's viewers, because its conversation was deleted.
+    fn gone(run: str)
     fn lagging() -> Vec<Lagging>
     /// Keeps quiet connections open, and forgets viewers that are gone.
     fn ping()
@@ -81,6 +83,16 @@ pub layer Hub.Memory: Hub {
     }
     fn moved(run: str) {
         std.sync.Shared.with_mutex(all, { mut vs => for i in 0..vs.len() { if vs[i].run == run { if vs[i].listener.style is .Own { vs[i].done = true } else { vs[i].live = false } } } })
+    }
+    fn gone(run: str) {
+        let ending = std.json.encode(FinishedBody { status: "failed", error: "The conversation was deleted." })
+        std.sync.Shared.with_mutex(all, { mut vs =>
+            for i in 0..vs.len() {
+                if vs[i].run != run || vs[i].done { continue }
+                if !(vs[i].listener.style is .Own) { let last = vs[i].listener.frame("run.finished", ending, false); vs[i].out.push_str(last) }
+                vs[i].done = true
+            }
+        })
     }
     fn lagging() -> Vec<Lagging> {
         std.sync.Shared.with_mutex(all, { mut vs =>

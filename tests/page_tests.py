@@ -248,6 +248,19 @@ def something_can_be_added_while_it_answers(page):
     assert page.locator(".run").count() == 1 and page.locator(".waiting > *").count() == 0
     same_after_reload(page)
 
+def a_slow_message_is_not_mistaken_for_a_quick_one(page):
+    ask(page, "say " + "one " * 60); page.wait_for_selector(".text")
+    held = []
+    page.route("**/messages", lambda route: route.continue_() if held else held.append(route))
+    page.fill("#input", "say slow"); page.keyboard.press("Enter"); expect(page.locator(".waiting .question")).to_have_count(1)
+    while not held: page.wait_for_timeout(50)
+    page.fill("#input", "say " + "quick " * 40); page.keyboard.press("Enter")
+    expect(page.locator(".waiting .question")).to_have_count(2)
+    expect(page.locator(".waiting .question")).to_have_text(["say slow"], timeout=15000)
+    held[0].continue_()
+    expect(page.locator(".waiting .question")).to_have_count(0, timeout=15000); finished(page)
+    assert page.locator(".run").count() == 1 and page.input_value("#input") == ""
+
 def what_was_not_read_can_be_sent_again(page):
     ask(page, "say " + "one " * 80); page.wait_for_selector(".text")
     page.fill("#input", "say two"); page.keyboard.press("Enter"); expect(page.locator(".waiting .question")).to_have_count(1)
@@ -296,7 +309,7 @@ def everything_fits_on_a_phone(page):
     page.click("#menu"); expect(page.locator("#side")).to_be_visible()
     page.keyboard.press("Escape"); expect(page.locator("#side")).to_be_hidden()
 
-TESTS = [files_are_sent_and_shown, a_large_picture_is_made_smaller, files_can_be_dropped_and_pasted, unusable_files_come_back_with_the_reason, something_can_be_added_while_it_answers, what_was_not_read_can_be_sent_again,
+TESTS = [files_are_sent_and_shown, a_large_picture_is_made_smaller, files_can_be_dropped_and_pasted, unusable_files_come_back_with_the_reason, something_can_be_added_while_it_answers, a_slow_message_is_not_mistaken_for_a_quick_one, what_was_not_read_can_be_sent_again,
          sources_are_linked_where_they_belong, a_shortened_conversation_says_so, documents_and_facts_can_be_managed, model_text_never_becomes_markup, common_markdown_is_understood, a_tool_call_can_be_opened_and_looks_the_same_after_a_reload, steps_of_a_workflow_are_shown_with_their_results, a_stopped_answer_can_be_continued,
          a_failure_is_explained, a_lost_connection_loses_and_repeats_nothing, problems_are_said_in_plain_words, another_conversation_can_be_opened_while_one_answers, a_long_answer_is_followed_to_its_end, a_long_conversation_can_be_read_from_the_start, deleting_a_conversation_takes_two_clicks,
          shift_enter_makes_a_new_line, everything_fits_on_a_phone]

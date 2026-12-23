@@ -119,7 +119,7 @@ pub fn serve(move config: Config) needs { Agents, SignIn, Traces, std.sys.Host, 
     defer api.release()
     let address = http.ServerConfig { port: config.port, config: http.Config { max_body: LARGEST_UPLOAD_BYTES } }
     let (server, handle) = http.BoundServer.bind(address) catch { _ => fail Misconfigured { why: "port ${config.port} can't be used" } }
-    let desk = Desk { program, limits: config.limits, handle: move handle, jobs: std.sync.Channel.new(1024), memory: std.sync.Semaphore.new(FILE_BYTES_IN_RUNS) }
+    let desk = Desk { program, limits: config.limits, handle: move handle, jobs: std.sync.Channel.new(1024), memory: std.sync.Semaphore.new(BYTES_IN_RUNS) }
     defer desk.release()
     std.sys.Stdio.eprintln("listening on port ${config.port}")
     provide { Hub.Memory } {

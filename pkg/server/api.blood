@@ -35,6 +35,8 @@ const LARGEST_UPLOAD_BYTES: u64 = 14680064
 const MOST_FILES: u64 = 5
 /// Models read all of a conversation's files again with every question, and Google takes 20 MB at once.
 const MOST_FILE_BYTES: i64 = 18000000
+/// Of all messages in a conversation. The server reads them all for each question.
+const MOST_TEXT_BYTES: i64 = 16000000
 
 const PAGE_POLICY: str = "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'"
 /// Google's search suggestions bring their own styles, and links that open in a new tab. They can
@@ -87,7 +89,7 @@ layer Front: http.Exchange needs { Hub } {
     }
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
         let policy = if meta.route_id == SUGGESTIONS { SUGGESTIONS_POLICY } else { PAGE_POLICY }
-        let caching = if meta.route_id == FILE { "private, max-age=86400" } else { "no-store" }
+        let caching = if meta.route_id == FILE && head.status == 200 { "private, max-age=86400" } else { "no-store" }
         head = add_header(add_header(add_header(move head, "Content-Security-Policy", policy), "X-Content-Type-Options", "nosniff"), "Cache-Control", caching)
     }
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { Hub.drain(flight.raw(), mut out) }
@@ -192,6 +194,8 @@ fn accepted(file: NewFile) -> agent.Part needs { std.sys.Random } fails { sql.Er
 /// Saves the files in the session, and returns the message without their contents.
 fn message_of(session: str, input: str, files: Vec<NewFile>) -> agent.Message needs { sql.Db, std.sys.Random } fails { sql.Error, Unacceptable } {
     if input.trim().is_empty() && files.is_empty() { fail Unacceptable { why: "Write something first." } }
+    if input.len() > LARGEST_INPUT_BYTES { fail Unacceptable { why: "That's too long for a message. Send it as a text file instead." } }
+    if text_bytes_in(session, "")? > MOST_TEXT_BYTES { fail Unacceptable { why: "This conversation has grown too long. Start a new one." } }
     if files.len() > MOST_FILES { fail Unacceptable { why: "Send at most $MOST_FILES files at a time." } }
     let whole: Vec<agent.Part> = []
     let bytes = if files.is_empty() { 0 } else { file_bytes_in(session)? }
@@ -328,8 +332,10 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
             let file = accepted(wanted) catch { Unacceptable { why } => return problem(400, "bad_file", why), _ => ? }
             let .File { id: document, name, media_type, .. } = file else { return problem(400, "bad_file", "Send a file.") }
             if media_type.starts_with("image/") { return problem(400, "bad_file", "Add PDFs and text files here. Pictures can be sent with a question.") }
+            let is_text = media_type.starts_with("text/")
+            if is_text && wanted.data.len() / 4 * 3 > LONGEST_TEXT_DOCUMENT { return problem(400, "bad_file", "A text file can be 3 MB here, which is more than a thousand pages. Split it into parts.") }
             if !add_document(document, caller.id, name)? { return problem(409, "full", "You have $MOST_DOCUMENTS documents, and that's the most. Delete some first.") }
-            if media_type.starts_with("text/") {
+            if is_text {
                 let bytes: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(wanted.data), .Standard) ?? []
                 mark_document(document, if index_document(document, std.text.from_utf8_lossy(bytes))? > 0 { "ready" } else { "failed" })?
             } else {

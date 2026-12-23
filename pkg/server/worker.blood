@@ -60,7 +60,8 @@ pub layer agent.Events.ToServer: agent.Events, Server needs { std.sys.Clock, std
     let said: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
 
     fn emit(step: str, event: agent.Event) {
-        std.sync.Shared.with_mutex(said, { mut n => { say(.Happened { step: step.clone(), event: event.clone(), at: wall_ns() }); n += 1 } })
+        let told = if event is .MessageAdded { message } { agent.Event.MessageAdded { message: without_contents(message) } } else { event.clone() }
+        std.sync.Shared.with_mutex(said, { mut n => { say(.Happened { step: step.clone(), event: told.clone(), at: wall_ns() }); n += 1 } })
     }
     /// Holds the lock while waiting, so the next line on standard input is the answer to this.
     fn commit() {
