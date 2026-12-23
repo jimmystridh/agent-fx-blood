@@ -25,7 +25,7 @@ struct OpenCall { step: str, id: str, since: u64 }
 ///
 /// `waiting` are the numbers of the user's messages that the worker was given but hasn't added yet.
 /// `held` is what the run has taken of the desk's `memory`.
-struct RunLog { run: str, owner: str, epoch: i64, held: u64, seq: i64, waiting: Vec<i64> = [], began: u64, lease_until: u64, trace: RunTrace, open: Vec<OpenCall> = [], text: str = "", text_since: u64 = 0 }
+struct RunLog { run: str, owner: str, epoch: i64, held: u64, seq: i64, waiting: Vec<i64> = [], began: u64, lease_until: u64, trace: RunTrace, state: str = "", open: Vec<OpenCall> = [], text: str = "", text_since: u64 = 0 }
 
 enum Ending { Completed, Failed { why: str }, Crashed { why: str }, Stuck { why: str }, Cancelled, LostToAnother, GivenBack }
 
@@ -97,7 +97,8 @@ fn RunLog.has_room_for(mut log: RunLog, heard: [agent.Message], desk: Desk) -> b
 }
 
 /// Answers the worker, unless there is no room for the answer. Then the run has to wait, and hears it later.
-fn RunLog.tell(mut log: RunLog, ask: Ask, desk: Desk) -> Option<Told> needs { sql.Db, std.sys.Clock, std.sys.Stdio, agent.models.Embeddings } fails { sql.Error } {
+fn RunLog.tell(mut log: RunLog, ask: Ask, desk: Desk) -> Option<Told> needs { sql.Db, Hub, std.sys.Clock, std.sys.Stdio, agent.models.Embeddings } fails { sql.Error } {
+    if ask is .ChangeState { changes } { return .Some(log.change_state(changes)?) }
     if !(ask is .Heard) { return .Some(insist(log.lease_until, { => try serve_ask(ask, log.owner) })?) }
     let heard = insist(log.lease_until, { => try said_in(log.run) })?
     let messages: Vec<agent.Message> = []
@@ -105,6 +106,18 @@ fn RunLog.tell(mut log: RunLog, ask: Ask, desk: Desk) -> Option<Told> needs { sq
     for s in heard { log.waiting.push(s.n); messages.push(body_as<agent.Message>(s.body)?) }
     if !log.has_room_for(messages, desk)? { return .None }
     .Some(Told { messages: insist(log.lease_until, { => try with_files(messages) })? })
+}
+
+/// Takes changes to what the user's page shows, and tells the page. If another instance has the run
+/// now, the worker will find out the next time it does something.
+fn RunLog.change_state(mut log: RunLog, changes: str) -> Told needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+    let wanted = std.json.Value.parse(changes) ?? std.json.Value.Null
+    if !wanted.is_object() { return Told { problem: "The changes have to be a JSON object." } }
+    let state = merged(std.json.Value.parse(log.state) ?? std.json.Value.Null, wanted).encode()
+    if state.len() > MOST_BROUGHT_BYTES { return Told { problem: "That would be too much to show." } }
+    if !log.flush()? || !log.save("state", state)? { return Told { problem: "The page can't be reached any more." } }
+    log.state = state.clone()
+    Told { text: state }
 }
 
 /// False if the run has to go on, because the user has said something more.
@@ -166,6 +179,7 @@ fn RunLog.record(mut log: RunLog, step: str, event: agent.Event, at: u64) -> boo
         .MessageAdded { message } => ("message", std.json.encode(log.save_pictures(message)?))
         .ToolStarted { id, name, args } => ("tool.started", std.json.encode(StartedBody { id: id.clone(), name: name.clone(), args: args.clone() }))
         .ToolFinished { id, content, is_error } => ("tool.finished", std.json.encode(ResultBody { id: id.clone(), content: content.clone(), is_error }))
+        .ToolLeft { id, name, args } => ("tool.left", std.json.encode(StartedBody { id: id.clone(), name: name.clone(), args: args.clone() }))
         .TokensUsed { usage: u } => ("usage", std.json.encode(UsageBody { model: log.trace.model_in(step), input_tokens: u.input_tokens, output_tokens: u.output_tokens, cached_input_tokens: u.cached_input_tokens }))
         .StepStarted { step: name } => ("step.started", std.json.encode(StepBody { step: name.clone() }))
         .StepFinished { step: name, result } => ("step.finished", std.json.encode(StepBody { step: name.clone(), result: .Some(result.clone()) }))
@@ -280,7 +294,7 @@ fn run_one(run: str, desk: Desk, mut held: u64) needs { sql.Db, Hub, Traces, std
     let .Some(claimed) = (claim(run) catch { sql.Error.Busy => claim(run)?, _ => ? }) else { return }
     let events = insist(lease_until, { => try events_after(run, 0) })?
     let ids = otel.IdGenerator.from_random() catch { std.os.Errno { .. } => otel.IdGenerator.seeded(wall_ns()) }
-    let log = RunLog { run: run.clone(), owner: claimed.owner.clone(), epoch: claimed.epoch, held, seq: if events.is_empty() { 0 } else { events[events.len() - 1].seq }, began: now_ms(), lease_until, trace: RunTrace.begin(run, claimed, move ids, wall_ns()) }
+    let log = RunLog { run: run.clone(), owner: claimed.owner.clone(), epoch: claimed.epoch, held, seq: if events.is_empty() { 0 } else { events[events.len() - 1].seq }, began: now_ms(), lease_until, trace: RunTrace.begin(run, claimed, move ids, wall_ns()), state: state_in(events, brought_by(claimed).state) }
     let done = try run_claimed(run, claimed, mut log, desk)
     held = log.held
     done?
@@ -326,17 +340,22 @@ fn run_claimed(run: str, claimed: Claim, mut log: RunLog, desk: Desk) needs { sq
 /// How often the [[READER]] may answer before a document counts as too long.
 pub const READER_TURNS: u64 = 6
 
+fn brought_by(claimed: Claim) -> Brought { std.json.decode<Brought>(claimed.brought) ?? Brought {} }
+
 /// All that a worker needs to go on with the run from where it is, as one line of JSON.
 fn job_for(run: str, claimed: Claim, lease_until: u64) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     insist(lease_until, { => try {
         let names: Vec<str> = []
         for d in documents_of(claimed.owner)? { if d.status == "ready" || d.status == "partly" { names.push(d.name.clone()) } }
-        let so_far = progress(events_after(run, 0)?)?
+        let events = events_after(run, 0)?
+        let so_far = progress(events)?
+        let brought = brought_by(claimed)
+        brought.state = state_in(events, brought.state)
         so_far.added = with_files(so_far.added)?
         for i in 0..so_far.steps.len() { if so_far.steps[i].result is .None { so_far.steps[i].added = with_files(so_far.steps[i].added)? } }
         std.json.encode(Job {
             agent: claimed.agent.clone()
-            caller: Caller { id: claimed.owner.clone(), email: claimed.owner_email.clone(), facts: facts_of(claimed.owner)?, documents: names }
+            caller: Caller { id: claimed.owner.clone(), email: claimed.owner_email.clone(), facts: facts_of(claimed.owner)?, documents: names, brought }
             history: with_files(history(claimed.session, run)?)?
             progress: so_far
         })
@@ -451,8 +470,11 @@ fn keep_house(desk: Desk, pool: sql.pg.Pool)
                 let checked: Result<(), sql.Error> = try { for l in Hub.lagging() { if !run_exists(l.run)? { Hub.gone(l.run) } } }
                 if checked is .Err(e) { std.sys.Stdio.eprintln("housekeeping: database error: $e") }
             }
-            if tick % FORGET_EVERY_TICKS == 0 && desk.limits.keep_days > 0 {
-                let forgotten = try forget_older_than(desk.limits.keep_days)
+            if tick % FORGET_EVERY_TICKS == 0 {
+                let forgotten: Result<(), sql.Error> = try {
+                    let _ = forget_older_than(1, BRIEF)?
+                    if desk.limits.keep_days > 0 { let _ = forget_older_than(desk.limits.keep_days)? }
+                }
                 if forgotten is .Err(e) { std.sys.Stdio.eprintln("deleting old conversations: database error: $e") }
             }
             desk.handle.wake()

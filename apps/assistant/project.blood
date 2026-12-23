@@ -49,7 +49,7 @@ fn project(d: Desk, progress: agent.Progress) -> agent.Outcome
             let manager = claude_config(d.at.claude, d.caller.introduction())
             manager.files = progress.files()
             let reports = agent.manage(manager, so_far(history, progress.question()), TEAM)?
-            agent.resume(claude_config(d.at.claude, "$REPORTING${d.caller.preferences()}\n\n${agent.minutes("above", reports)}"), history, progress)?
+            agent.resume(d.caller.fit(claude_config(d.at.claude, "$REPORTING${d.caller.preferences()}\n\n${agent.minutes("above", reports)}")), history, progress)?
         }
     }
 }

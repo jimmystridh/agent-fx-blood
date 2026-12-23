@@ -1,13 +1,13 @@
 namespace agent.server
 
 /// How a viewer wants to hear about a run: as this server's own events, or in the words of another
-/// protocol. `A2aWhole` and `Mcp` say nothing of the answer until it is finished, and
-/// `A2aCancelled` is like `A2aWhole` for the request that stopped it.
+/// protocol. `A2aWhole`, `ChatWhole`, `ResponsesWhole` and `Mcp` say nothing of the answer until it is
+/// finished, and `A2aCancelled` is like `A2aWhole` for the request that stopped it.
 @derive(std.Copy)
-enum Style { Own, AgUi, A2a, A2aWhole, A2aCancelled, Mcp }
+enum Style { Own, AgUi, A2a, A2aWhole, A2aCancelled, Mcp, Chat, ChatWhole, Responses, ResponsesWhole }
 
 /// Whether the answer is one JSON value, and not a stream of events.
-fn Style.is_json(s: Style) -> bool { s is .A2aWhole || s is .A2aCancelled }
+fn Style.is_json(s: Style) -> bool { s is .A2aWhole | .A2aCancelled | .ChatWhole | .ResponsesWhole }
 
 /// Turns one run's events into another protocol's. It hears every event from the run's first.
 struct Listener {
@@ -28,6 +28,13 @@ struct Listener {
     reports: u64 = 0
     steps: Vec<str> = []
     tools: Vec<str> = []
+    /// Calls that the program has to do itself.
+    left: Vec<ToolStart> = []
+    asked: OpenAiRequest = OpenAiRequest {}
+    /// The answer is JSON, so nothing may be added to it.
+    is_data: bool = false
+    used: UsageBody = UsageBody { model: "", input_tokens: 0, output_tokens: 0, cached_input_tokens: 0 }
+    events: u64 = 0
 }
 
 @derive(std.Json)
@@ -38,6 +45,9 @@ struct ToolEnd { id: str, content: str }
 
 @derive(std.Json)
 struct StepName { step: str }
+
+@derive(std.Json)
+struct InStep<T> { step: str, data: T }
 
 @derive(std.Json)
 struct Finish { status: str, error: str = "" }
@@ -56,6 +66,10 @@ fn Listener.frame(mut l: Listener, kind: str, body: str, has_text: bool) -> str 
         "turn.restarted" => out.push(l.restarted())
         "message" => if decoded_body<agent.Message>(body) is .Some(m) && m.role is .assistant { out.push(l.said(m)) }
         "tool.started" => if decoded_body<ToolStart>(body) is .Some(t) { out.push(l.tool_started(t)) }
+        "tool.left" => if decoded_body<ToolStart>(body) is .Some(t) { out.push(l.tool_left(t)) }
+        "state" => if l.style is .AgUi { out.push(sse("{\"type\":\"STATE_SNAPSHOT\",\"snapshot\":$body}")) }
+        "usage" => if decoded_body<UsageBody>(body) is .Some(u) { l.count(u) }
+        "step.usage" => if decoded_body<InStep<UsageBody>>(body) is .Some(s) { l.count(s.data) }
         "tool.finished" => if decoded_body<ToolEnd>(body) is .Some(t) { out.push(l.tool_finished(t)) }
         "step.started" => if decoded_body<StepName>(body) is .Some(s) { out.push(l.step_started(s.step)) }
         "step.finished" | "step.failed" => if decoded_body<StepName>(body) is .Some(s) { out.push(l.step_ended(s.step)) }
@@ -67,11 +81,13 @@ fn Listener.frame(mut l: Listener, kind: str, body: str, has_text: bool) -> str 
 
 fn decoded_body<T: std.Json>(body: str) -> Option<T> { try std.json.decode<T>(body) }
 
-fn Listener.opening(l: Listener) -> str {
+fn Listener.opening(mut l: Listener) -> str {
     match l.style {
         .AgUi => sse("{\"type\":\"RUN_STARTED\",\"threadId\":${json(l.thread)},\"runId\":${json(l.its_run)}}")
         .A2a => l.result("{\"task\":${l.task("TASK_STATE_WORKING", "")}}")
-        .Own | .A2aWhole | .A2aCancelled | .Mcp => ""
+        .Chat => l.chat_chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null")
+        .Responses => l.responses_opening()
+        .Own | .A2aWhole | .A2aCancelled | .Mcp | .ChatWhole | .ResponsesWhole => ""
     }
 }
 
@@ -92,17 +108,19 @@ fn Listener.text(mut l: Listener, text: str) -> str {
             out.push(sse("{\"type\":\"TEXT_MESSAGE_CONTENT\",\"messageId\":${json(l.message_id())},\"delta\":${json(text)}}"))
         }
         .A2a => out.push(l.result("{\"artifactUpdate\":{\"taskId\":${json(l.run)},\"contextId\":${json(l.thread)},\"artifact\":${l.artifact(l.message_id(), text)},\"append\":$appending}}"))
-        .Own | .A2aWhole | .A2aCancelled | .Mcp => {}
+        .Chat => out.push(l.chat_chunk("{\"content\":${json(if first && n > 0 { "\n\n$text" } else { text })}}", "null"))
+        .Responses => out.push(l.responses_text(text, first))
+        .Own | .A2aWhole | .A2aCancelled | .Mcp | .ChatWhole | .ResponsesWhole => {}
     }
     l.again = false
     out
 }
 
-/// The model starts its message over. AG-UI has no way to take text back, so there it becomes a
-/// message of its own, and A2A replaces what it had.
+/// The model starts its message over. AG-UI and OpenAI's protocols have no way to take text back, so
+/// there it becomes a message of its own, and A2A replaces what it had.
 fn Listener.restarted(mut l: Listener) -> str {
     if !l.writing { return "" }
-    if l.style is .AgUi { return l.end_text() }
+    if l.style is .AgUi | .Chat | .Responses { return l.end_text() }
     l.again = true
     ""
 }
@@ -111,13 +129,17 @@ fn Listener.end_text(mut l: Listener) -> str {
     if !l.writing { return "" }
     l.writing = false
     l.again = false
-    if l.style is .AgUi { sse("{\"type\":\"TEXT_MESSAGE_END\",\"messageId\":${json(l.message_id())}}") } else { "" }
+    match l.style {
+        .AgUi => sse("{\"type\":\"TEXT_MESSAGE_END\",\"messageId\":${json(l.message_id())}}")
+        .Responses => l.responses_text_done()
+        _ => ""
+    }
 }
 
 fn Listener.said(mut l: Listener, m: agent.Message) -> str {
     let out = if l.writing && !l.again { "" } else { l.text(m.text()) }
     for p in m.parts {
-        if p is .Sources { links, .. } && !links.is_empty() && l.writing {
+        if p is .Sources { links, .. } && !links.is_empty() && l.writing && !l.is_data {
             let named: Vec<str> = []
             for link in links { named.push("[${link.title.replace("[", "(").replace("]", ")")}](${link.url})") }
             out.push(l.text("\n\nSources: ${std.text.join(named, ", ")}"))
@@ -139,6 +161,23 @@ fn Listener.tool_started(mut l: Listener, t: ToolStart) -> str {
     out
 }
 
+fn Listener.tool_left(mut l: Listener, t: ToolStart) -> str {
+    if l.left.any({ known => known.id == t.id }) { return "" }
+    l.left.push(t.clone())
+    match l.style {
+        .AgUi => l.tool_started(t)
+        .Chat => l.chat_chunk("{\"tool_calls\":[{\"index\":${l.left.len() - 1},${l.call_json(t)}}]}", "null")
+        .Responses => l.responses_call(t)
+        _ => ""
+    }
+}
+
+fn Listener.count(mut l: Listener, u: UsageBody) {
+    l.used.input_tokens += u.input_tokens
+    l.used.output_tokens += u.output_tokens
+    l.used.cached_input_tokens += u.cached_input_tokens
+}
+
 fn Listener.tool_finished(l: Listener, t: ToolEnd) -> str {
     if !(l.style is .AgUi) || !l.tools.contains(t.id) { return "" }
     sse("{\"type\":\"TOOL_CALL_RESULT\",\"messageId\":${json("${l.run}-${t.id}")},\"toolCallId\":${json(t.id)},\"content\":${json(t.content)},\"role\":\"tool\"}")
@@ -151,7 +190,7 @@ fn Listener.step_started(mut l: Listener, step: str) -> str {
     match l.style {
         .AgUi => sse("{\"type\":\"STEP_STARTED\",\"stepName\":${json(step)}}")
         .Mcp => l.report("Working on $step")
-        .Own | .A2a | .A2aWhole | .A2aCancelled => ""
+        _ => ""
     }
 }
 
@@ -173,6 +212,10 @@ fn Listener.ended(mut l: Listener, e: Finish) -> str {
         .A2aWhole => out.push("{\"jsonrpc\":\"2.0\",\"id\":${l.request},\"result\":{\"task\":${l.task(state_of(e.status), why)}}}")
         .A2aCancelled => out.push("{\"jsonrpc\":\"2.0\",\"id\":${l.request},\"result\":${l.task(state_of(e.status), why)}}")
         .Mcp => out.push("event: message\n${sse("{\"jsonrpc\":\"2.0\",\"id\":${l.request},\"result\":${l.tool_result(why)}}")}")
+        .Chat => out.push(l.chat_ended(why))
+        .ChatWhole => out.push(l.chat_whole(why))
+        .Responses => out.push(l.responses_ended(e.status, why))
+        .ResponsesWhole => out.push(l.response(e.status, why))
         .Own => {}
     }
     out

@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, session TEXT NOT NULL REFER
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS outside TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS session_by_outside_name ON sessions(owner, outside);
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS unread BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS brought TEXT NOT NULL DEFAULT '{}';
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_run ON runs(session) WHERE status IN ('queued', 'running');
 CREATE INDEX IF NOT EXISTS runs_of_session ON runs(session, created_at);
 CREATE INDEX IF NOT EXISTS waiting_runs ON runs(lease_until) WHERE status IN ('queued', 'running');
@@ -46,7 +47,7 @@ const MOST_QUEUED: i64 = 1000
 struct Saved { seq: i64, before: i64, kind: str, body: str }
 
 @derive(sql.Row)
-struct Claim { epoch: i64, takeovers: i64, cancel: bool, session: str, agent: str, owner: str, owner_email: str }
+struct Claim { epoch: i64, takeovers: i64, cancel: bool, session: str, agent: str, owner: str, owner_email: str, brought: str }
 
 @derive(std.Copy)
 enum Created { Queued, NoSession, Busy, Full }
@@ -64,8 +65,8 @@ fn create_session(id: str, owner: str) needs { sql.Db } fails { sql.Error } {
 fn create_run(id: str, session: str, caller: Caller, agent: str, message: str) -> Created needs { sql.Db } fails { sql.Error } {
     if sql.scalar<i64>("SELECT count(*) FROM runs WHERE status = 'queued'", [])? >= MOST_QUEUED { return .Full }
     let added = try sql.exec(
-        "WITH r AS (INSERT INTO runs(id, session, agent, owner_email) SELECT ?, id, ?, ? FROM sessions WHERE id = ? AND owner = ? RETURNING id) INSERT INTO events(run, seq, kind, body) SELECT id, 1, 'message', ? FROM r",
-        [sql.text(id), sql.text(agent), sql.text(caller.email), sql.text(session), sql.text(caller.id), sql.text(message)],
+        "WITH r AS (INSERT INTO runs(id, session, agent, owner_email, brought) SELECT ?, id, ?, ?, ? FROM sessions WHERE id = ? AND owner = ? RETURNING id) INSERT INTO events(run, seq, kind, body) SELECT id, 1, 'message', ? FROM r",
+        [sql.text(id), sql.text(agent), sql.text(caller.email), sql.text(std.json.encode(caller.brought)), sql.text(session), sql.text(caller.id), sql.text(message)],
     )
     match added {
         .Ok(1) => .Queued
@@ -78,7 +79,7 @@ fn create_run(id: str, session: str, caller: Caller, agent: str, message: str) -
 /// Takes a queued run, or one whose instance stopped renewing its lease.
 fn claim(run: str) -> Option<Claim> needs { sql.Db } fails { sql.Error } {
     let rows = sql.query_as<Claim>(
-        "UPDATE runs r SET status = 'running', epoch = epoch + 1, takeovers = takeovers + CASE WHEN status = 'running' THEN 1 ELSE 0 END, lease_until = now() + ? * interval '1 second' FROM sessions s WHERE r.id = ? AND s.id = r.session AND (status = 'queued' OR (status = 'running' AND lease_until < now())) RETURNING epoch, takeovers, cancel, r.session, agent, s.owner, owner_email",
+        "UPDATE runs r SET status = 'running', epoch = epoch + 1, takeovers = takeovers + CASE WHEN status = 'running' THEN 1 ELSE 0 END, lease_until = now() + ? * interval '1 second' FROM sessions s WHERE r.id = ? AND s.id = r.session AND (status = 'queued' OR (status = 'running' AND lease_until < now())) RETURNING epoch, takeovers, cancel, r.session, agent, s.owner, owner_email, brought",
         [sql.int(LEASE_SECONDS), sql.text(run)],
     )?
     rows.get_cloned(0)
@@ -223,6 +224,25 @@ fn outside_name(session: str) -> str needs { sql.Db } fails { sql.Error } {
     sql.scalar_opt<str>("SELECT coalesce(outside, '') FROM sessions WHERE id = ?", [sql.text(session)])? ?? ""
 }
 
+/// The calls that the session's latest run left to the program that asked.
+fn calls_left(session: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<str> = []
+    for e in sql.query_as<Body>("SELECT body::json->>'id' AS body FROM events WHERE kind = 'tool.left' AND run = (SELECT id FROM runs WHERE session = ? AND status = 'completed' ORDER BY created_at DESC, id DESC LIMIT 1)", [sql.text(session)])? { ids.push(e.body.clone()) }
+    ids
+}
+
+fn latest_run(session: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT id FROM runs WHERE session = ? ORDER BY created_at DESC, id DESC LIMIT 1", [sql.text(session)])?
+}
+
+/// `at` is when the run was asked for, in seconds since 1970.
+@derive(sql.Row)
+struct AboutRun { agent: str, status: str, at: i64 }
+
+fn about_run(run: str, owner: str) -> Option<AboutRun> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<AboutRun>("SELECT r.agent, r.status, extract(epoch FROM r.created_at)::bigint AS at FROM runs r JOIN sessions s ON s.id = r.session WHERE r.id = ? AND s.owner = ?", [sql.text(run), sql.text(owner)])?.get_cloned(0)
+}
+
 fn session_exists(session: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
     sql.scalar<i64>("SELECT count(*) FROM sessions WHERE id = ? AND owner = ?", [sql.text(session), sql.text(owner)])? == 1
 }
@@ -232,7 +252,7 @@ fn active_run(session: str) -> Option<str> needs { sql.Db } fails { sql.Error } 
 }
 
 @derive(sql.Row)
-struct SavedMessage { run: str, kind: str, body: str, answered: bool }
+struct SavedMessage { run: str, kind: str, body: str, answered: bool, completed: bool }
 
 @derive(std.Json)
 struct ShortenedBody { summary: str, kept: u64 }
@@ -240,12 +260,12 @@ struct ShortenedBody { summary: str, kept: u64 }
 /// Messages of every run in the session but `except`, oldest first, or a summary with the latest of
 /// them if the conversation was shortened.
 ///
-/// Runs that stopped in the middle of a tool call lose that last request, since models refuse a call
-/// without a result. Files that never got an answer are left out, since one that no model can read
+/// Runs that stopped in the middle of a tool call lose that last request. One that was completed left
+/// the call to the program that asked. Files that never got an answer are left out, since one that no model can read
 /// would otherwise break every later question.
 fn history(session: str, except: str) -> Vec<agent.Message> needs { sql.Db } fails { sql.Error } {
     let rows = sql.query_as<SavedMessage>(
-        "SELECT e.run, e.kind, e.body, EXISTS (SELECT 1 FROM events a WHERE a.run = r.id AND a.kind = 'message' AND a.body LIKE '{\"role\":\"assistant\"%') AS answered FROM events e JOIN runs r ON r.id = e.run WHERE r.session = ? AND ((e.kind = 'message' AND r.id <> ?) OR e.kind = 'history.shortened') ORDER BY r.created_at, r.id, (e.kind = 'message'), e.seq",
+        "SELECT e.run, e.kind, e.body, EXISTS (SELECT 1 FROM events a WHERE a.run = r.id AND a.kind = 'message' AND a.body LIKE '{\"role\":\"assistant\"%') AS answered, r.status = 'completed' AS completed FROM events e JOIN runs r ON r.id = e.run WHERE r.session = ? AND ((e.kind = 'message' AND r.id <> ?) OR e.kind = 'history.shortened') ORDER BY r.created_at, r.id, (e.kind = 'message'), e.seq",
         [sql.text(session), sql.text(except)],
     )?
     let messages: Vec<agent.Message> = []
@@ -258,7 +278,7 @@ fn history(session: str, except: str) -> Vec<agent.Message> needs { sql.Db } fai
         let m = body_as<agent.Message>(rows[i].body)?
         if !rows[i].answered { m = without_files(m) }
         let ends_run = i + 1 == rows.len() || rows[i + 1].run != rows[i].run
-        if !(ends_run && m.role is .assistant && calls_tools(m)) { messages.push(move m) }
+        if !(ends_run && m.role is .assistant && calls_tools(m) && !rows[i].completed) { messages.push(move m) }
     }
     messages
 }
@@ -396,7 +416,7 @@ struct Listed { id: str, updated_ms: i64, question: str }
 /// AG-UI are left out: its clients have a page of their own, and some begin a new thread each time.
 fn conversations(owner: str) -> Vec<Listed> needs { sql.Db } fails { sql.Error } {
     sql.query_as<Listed>(
-        "SELECT s.id, (extract(epoch FROM r.latest) * 1000)::bigint AS updated_ms, e.body AS question FROM sessions s JOIN LATERAL (SELECT max(created_at) AS latest, (array_agg(id ORDER BY created_at))[1] AS first FROM runs WHERE session = s.id) r ON r.first IS NOT NULL JOIN events e ON e.run = r.first AND e.seq = 1 WHERE s.owner = ? AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = s.id) AND coalesce(s.outside, '') NOT LIKE 'ag-ui:%' ORDER BY r.latest DESC LIMIT 100",
+        "SELECT s.id, (extract(epoch FROM r.latest) * 1000)::bigint AS updated_ms, e.body AS question FROM sessions s JOIN LATERAL (SELECT max(created_at) AS latest, (array_agg(id ORDER BY created_at))[1] AS first FROM runs WHERE session = s.id) r ON r.first IS NOT NULL JOIN events e ON e.run = r.first AND e.seq = 1 WHERE s.owner = ? AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = s.id) AND coalesce(s.outside, '') NOT LIKE 'ag-ui:%' AND coalesce(s.outside, '') NOT LIKE 'openai:%' ORDER BY r.latest DESC LIMIT 100",
         [sql.text(owner)],
     )?
 }
@@ -405,11 +425,16 @@ fn delete_session(session: str, owner: str) -> bool needs { sql.Db } fails { sql
     sql.exec("DELETE FROM sessions WHERE id = ? AND owner = ?", [sql.text(session), sql.text(owner)])? == 1
 }
 
-/// Deletes conversations that nobody has written in for `days`, a few at a time.
-fn forget_older_than(days: u64) -> u64 needs { sql.Db } fails { sql.Error } {
+/// How conversations are known that a program doesn't expect us to keep: it sends the whole conversation
+/// each time, and only comes back to one with the results of its tools.
+const BRIEF: str = "openai:brief:"
+
+/// Deletes conversations that nobody has written in for `days`, a few at a time: all, or only those
+/// known by a name that begins with `known_as`.
+fn forget_older_than(days: u64, known_as: str = "") -> u64 needs { sql.Db } fails { sql.Error } {
     sql.exec(
-        "DELETE FROM sessions WHERE id IN (SELECT s.id FROM sessions s WHERE s.created_at < now() - ? * interval '1 day' AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.session = s.id AND (r.created_at >= now() - ? * interval '1 day' OR r.status IN ('queued', 'running'))) LIMIT 500)",
-        [sql.int(days.to_i64()), sql.int(days.to_i64())],
+        "DELETE FROM sessions WHERE id IN (SELECT s.id FROM sessions s WHERE starts_with(coalesce(s.outside, ''), ?) AND s.created_at < now() - ? * interval '1 day' AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.session = s.id AND (r.created_at >= now() - ? * interval '1 day' OR r.status IN ('queued', 'running'))) LIMIT 500)",
+        [sql.text(known_as), sql.int(days.to_i64()), sql.int(days.to_i64())],
     )?.to_u64()
 }
 

@@ -28,6 +28,12 @@ const A2A: u32 = 25
 const AGENT_CARD: u32 = 26
 const FIRST_AGENT_CARD: u32 = 27
 const MCP: u32 = 28
+const MODELS: u32 = 29
+const MODEL: u32 = 30
+const CHAT_COMPLETIONS: u32 = 31
+const RESPONSES: u32 = 32
+const RESPONSE: u32 = 33
+const CANCEL_RESPONSE: u32 = 34
 
 const LARGEST_INPUT_BYTES: u64 = 262144
 /// Files are sent as base64, which is a third larger than they are.
@@ -68,6 +74,12 @@ layer Front: http.Exchange needs { Hub } {
         b.add_with_plan(.Get, "/a2a/{agent}/.well-known/agent-card.json", AGENT_CARD, waits)?
         b.add_with_plan(.Get, "/.well-known/agent-card.json", FIRST_AGENT_CARD, waits)?
         b.add_with_plan(.Post, "/mcp", MCP, uploads)?
+        b.add_with_plan(.Get, "/v1/models", MODELS, waits)?
+        b.add_with_plan(.Get, "/v1/models/{id}", MODEL, waits)?
+        b.add_with_plan(.Post, "/v1/chat/completions", CHAT_COMPLETIONS, uploads)?
+        b.add_with_plan(.Post, "/v1/responses", RESPONSES, uploads)?
+        b.add_with_plan(.Get, "/v1/responses/{id}", RESPONSE, waits)?
+        b.add_with_plan(.Post, "/v1/responses/{id}/cancel", CANCEL_RESPONSE, waits)?
         b.add_with_plan(.Get, "/v1/facts", FACTS, waits)?
         b.add_with_plan(.Delete, "/v1/facts/{id}", FORGET_FACT, waits)?
         b.add_with_plan(.Get, "/v1/documents", DOCUMENTS, waits)?
@@ -263,11 +275,13 @@ layer Api(jobs: std.sync.Channel<str>, pool: sql.pg.Pool, agents: Vec<AgentInfo>
     }
 }
 
+fn seconds() -> i64 needs { std.sys.Clock } { (wall_ns() / 1000000000).to_i64() }
+
 /// Browsers only send this type across sites after asking first, and this server never agrees.
 fn is_json(req: http.Request) -> bool { (req.header("content-type") ?? "").starts_with("application/json") }
 
 fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>) -> http.Outcome
-    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error }
+    needs { sql.Db, Hub, std.sys.Random, std.sys.Clock } fails { sql.Error }
 {
     let id = req.param(0) ?? ""
     match meta.route_id {
@@ -373,6 +387,16 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
         AG_UI => ag_ui(meta, req, caller, jobs, agents) catch { Refused { status, code, why, .. } => problem(status, code, why), _ => ? }
         A2A => a2a(meta, req, caller, jobs, agents) catch { Refused { status, code, why, .. } => problem(status, code, why), _ => ? }
         MCP => mcp(meta, req, caller, jobs, agents) catch { Refused { status, code, why, .. } => problem(status, code, why), _ => ? }
+        MODELS => openai_models(agents)
+        MODEL => json_reply(model_json(model_called(agents, id) catch { Refused { status, code, why, .. } => return openai_problem(Refused { status, code, why }) }))
+        CHAT_COMPLETIONS => chat_completions(meta, req, caller, jobs, agents, seconds()) catch { Refused { status, code, why, .. } => openai_problem(Refused { status, code, why }), _ => ? }
+        RESPONSES => responses(meta, req, caller, jobs, agents, seconds()) catch { Refused { status, code, why, .. } => openai_problem(Refused { status, code, why }), _ => ? }
+        RESPONSE => response_now(id, caller) catch { Refused { status, code, why, .. } => openai_problem(Refused { status, code, why }), _ => ? }
+        CANCEL_RESPONSE => {
+            let run = if id.starts_with("resp_") { id[5..id.len()].clone() } else { id }
+            if request_cancel(run, caller.id)? { Hub.hurry(run) }
+            response_now(id, caller) catch { Refused { status, code, why, .. } => openai_problem(Refused { status, code, why }), _ => ? }
+        }
         AGENT_CARD => agent_card(req, agent_called(agents, id) catch { Refused { status, code, why, .. } => return problem(status, code, why) })
         FIRST_AGENT_CARD => agent_card(req, agents[0])
         CANCEL => {

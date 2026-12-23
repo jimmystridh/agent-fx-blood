@@ -1,0 +1,368 @@
+namespace agent.server
+
+// OpenAI's two ways to ask a model, Chat Completions and Responses, for programs that know no other.
+// Each agent is a model, and goes on using its own tools. Settings that only make sense for a bare
+// model, such as the temperature, are ignored.
+
+/// What the answer has to repeat from the request. `tools`, `metadata` and `instructions` are JSON.
+struct OpenAiRequest { model: str = "", at: i64 = 0, with_usage: bool = false, previous: str = "", tools: str = "[]", metadata: str = "{}", instructions: str = "null" }
+
+/// A message of a conversation that the program keeps itself.
+struct Turn { role: agent.Role, words: Words = Words {}, calls: Vec<agent.Part> = [], done: Vec<Done> = [] }
+
+fn openai_problem(r: Refused) -> http.Outcome {
+    let kind = if r.status >= 500 { "server_error" } else { "invalid_request_error" }
+    .Reply(http.Response.text(r.status, "{\"error\":{\"message\":${json(r.why)},\"type\":\"$kind\",\"param\":null,\"code\":${json(r.code)}}}").with_content_type("application/json"))
+}
+
+fn model_called(agents: Vec<AgentInfo>, name: str) -> AgentInfo fails { Refused } {
+    for a in agents { if a.name == name || slug(a.name, "-") == name { return a.clone() } }
+    fail Refused { status: 404, code: "model_not_found", why: "There is no agent called $name. GET /v1/models lists them." }
+}
+
+fn model_json(a: AgentInfo) -> str { "{\"id\":${json(slug(a.name, "-"))},\"object\":\"model\",\"created\":0,\"owned_by\":\"agents\"}" }
+
+fn openai_models(agents: Vec<AgentInfo>) -> http.Outcome {
+    let all: Vec<str> = []
+    for a in agents { all.push(model_json(a)) }
+    json_reply("{\"object\":\"list\",\"data\":[${std.text.join(all, ",")}]}")
+}
+
+/// A file from an address that holds the file itself: `data:image/png;base64,…`.
+fn file_in(url: str, name: str) -> NewFile fails { Refused } {
+    let comma = url.find(",") catch { NotFound { .. } => 0 }
+    if !url.starts_with("data:") || comma == 0 || !url[0..comma].ends_with(";base64") { fail Refused { why: "Send files as data: URLs with base64. This server doesn't fetch addresses." } }
+    NewFile { name: name.clone(), media_type: url[5..comma - 7].clone(), data: url[comma + 1..url.len()].clone() }
+}
+
+/// The content of a message in either protocol.
+fn openai_content(content: std.json.Value) -> Words fails { Refused } {
+    let said = Words { text: content.as_str() ?? "" }
+    if !content.is_array() { return said }
+    for i in 0..content.len() {
+        let .Some(part) = content.at_view(i) else { continue }
+        match text_at(part, "type") {
+            "text" | "input_text" | "output_text" => said.add(text_at(part, "text"))
+            "image_url" => if part.get_view("image_url") is .Some(image) { said.files.push(file_in(text_at(image, "url"), "image")?) }
+            "input_image" => said.files.push(file_in(text_at(part, "image_url"), "image")?)
+            "input_file" => said.files.push(file_in(text_at(part, "file_data"), text_at(part, "filename"))?)
+            "file" => if part.get_view("file") is .Some(file) { said.files.push(file_in(text_at(file, "file_data"), text_at(file, "filename"))?) }
+            "input_audio" => if part.get_view("input_audio") is .Some(sound) { said.files.push(NewFile { name: "recording", media_type: "audio/${text_at(sound, "format")}", data: text_at(sound, "data") }) }
+            "refusal" => said.add(text_at(part, "refusal"))
+            other => fail Refused { why: "Content of the type \"$other\" can't be used here." }
+        }
+    }
+    said
+}
+
+fn content_of(m: std.json.Value) -> Words fails { Refused } { if m.get_view("content") is .Some(c) { openai_content(c)? } else { Words {} } }
+
+/// The conversation in a request, and what its system messages say.
+fn turns_in(items: Vec<std.json.Value>) -> (Vec<Turn>, str) fails { Refused } {
+    let turns: Vec<Turn> = []
+    let notes: Vec<str> = []
+    for m in items {
+        let kind = text_at(m, "type")
+        match if kind.is_empty() || kind == "message" { text_at(m, "role") } else { kind } {
+            "system" | "developer" => notes.push(content_of(m)?.text.clone())
+            "user" => turns.push(Turn { role: .user, words: content_of(m)? })
+            "assistant" => {
+                let calls: Vec<agent.Part> = []
+                for c in list_at(m, "tool_calls") {
+                    if c.get_view("function") is .Some(f) { calls.push(.ToolCall { id: text_at(c, "id"), name: text_at(f, "name"), args: text_at(f, "arguments") }) }
+                }
+                turns.push(Turn { role: .assistant, words: content_of(m)?, calls })
+            }
+            "function_call" => {
+                let call: agent.Part = .ToolCall { id: text_at(m, "call_id"), name: text_at(m, "name"), args: text_at(m, "arguments") }
+                let last = turns.len()
+                if last > 0 && turns[last - 1].role is .assistant { turns[last - 1].calls.push(call) } else { turns.push(Turn { role: .assistant, calls: [call] }) }
+            }
+            "tool" => turns.push(Turn { role: .tool, done: [Done { id: text_at(m, "tool_call_id"), content: content_of(m)?.text }] })
+            "function_call_output" => {
+                let output = if m.get_view("output") is .Some(o) { openai_content(o)? } else { Words {} }
+                turns.push(Turn { role: .tool, done: [Done { id: text_at(m, "call_id"), content: output.text }] })
+            }
+            "reasoning" => {}
+            other => fail Refused { why: "Input of the type \"$other\" can't be used here." }
+        }
+    }
+    (turns, std.text.join(notes, "\n\n"))
+}
+
+/// A call's ID as the program gets it. It says which run is waiting for the result.
+fn call_name(run: str, id: str) -> str { "call_${run}_$id" }
+
+fn run_and_call(name: str) -> (str, str) {
+    if !name.starts_with("call_") { return ("", name.clone()) }
+    let end = name.find_from("_", 5) catch { NotFound { .. } => return ("", name.clone()) }
+    (name[5..end].clone(), name[end + 1..name.len()].clone())
+}
+
+/// What the program sends along for the agent.
+fn openai_brought(request: std.json.Value, notes: str, instructions: str) -> Brought fails { Refused } {
+    let choice = if request.get_view("tool_choice") is .Some(c) && !c.is_null() { c.as_str() ?? "one tool" } else { "auto" }
+    if choice != "auto" && choice != "none" { fail Refused { why: "tool_choice can be auto or none here." } }
+    let tools: Vec<agent.ToolSpec> = []
+    for t in list_at(request, "tools") {
+        if text_at(t, "type") != "function" { fail Refused { why: "Only tools of the type function can be sent. The agents have their own web search and more." } }
+        let one = if t.get_view("function") is .Some(f) { f.to_owned() } else { t.clone() }
+        tools.push(tool_in(one)?)
+    }
+    if choice == "none" { tools.clear() }
+    let all: Vec<str> = []
+    for n in [instructions.clone(), notes.clone()] { if !n.is_empty() { all.push(n.clone()) } }
+    Brought { tools, notes: std.text.join(all, "\n\n"), answer_schema: wanted_schema(request)? }
+}
+
+/// The JSON Schema that the answer has to follow, or nothing.
+fn wanted_schema(request: std.json.Value) -> str fails { Refused } {
+    let format = if request.get_view("response_format") is .Some(f) { f.to_owned() } else if request.get_view("text") is .Some(t) && t.get_view("format") is .Some(f) { f.to_owned() } else { return "" }
+    match text_at(format, "type") {
+        "" | "text" => ""
+        "json_schema" => {
+            let holder = if format.get_view("json_schema") is .Some(h) { h.to_owned() } else { format }
+            if holder.get_view("schema") is .Some(s) && s.is_object() { s.encode() } else { fail Refused { why: "The json_schema has no schema." } }
+        }
+        _ => fail Refused { why: "An answer can be text or follow a json_schema." }
+    }
+}
+
+/// Where a question goes on: in a conversation that this server has, or in a new one.
+struct Place { session: str, message: agent.Message, more: Option<agent.Message> = .None }
+
+/// `known` is the conversation to go on with, or empty. Otherwise the program has sent all of it.
+fn place_for(turns: Vec<Turn>, known: str, caller: Caller, who: str, is_brief: bool) -> Place needs { sql.Db, std.sys.Random } fails { sql.Error, Refused } {
+    let start = turns.len()
+    while start > 0 && !(turns[start - 1].role is .assistant) { start -= 1 }
+    let said = Words {}
+    let done: Vec<Done> = []
+    for i in start..turns.len() {
+        said.add(turns[i].words.text)
+        for f in turns[i].words.files { said.files.push(f.clone()) }
+        for d in turns[i].done { done.push(d.clone()) }
+    }
+    let session = known.clone()
+    // A run that waits for these results still has all that led to them, also what models only give
+    // back to themselves.
+    let waiting = if done.is_empty() { "" } else { let (run, _) = run_and_call(done[0].id); run }
+    if session.is_empty() && !waiting.is_empty() { session = session_of(waiting, caller.id)? ?? "" }
+    if !session.is_empty() && !done.is_empty() {
+        let own: Vec<Done> = []
+        for d in done { let (_, id) = run_and_call(d.id); own.push(Done { id, content: d.content.clone() }) }
+        let parts = if latest_run(session)? == .Some(waiting) { results_for(calls_left(session)?, own) } else { [] }
+        if !parts.is_empty() {
+            let more: Option<agent.Message> = if said.text.is_empty() && said.files.is_empty() { .None } else { .Some(acceptable(session, said)?) }
+            return Place { session, message: agent.Message { role: .tool, parts }, more }
+        }
+        if !known.is_empty() { fail Refused { status: 409, code: "not_waiting", why: "Nobody is waiting for the results of these calls." } }
+    }
+    if known.is_empty() {
+        session = new_id()?
+        let _ = session_known_as(session, "${if is_brief { BRIEF } else { "openai:" }}$session", caller.id, session)?
+        let past: Vec<agent.Message> = []
+        for t in turns.slice(0, start) {
+            if past.is_empty() && !(t.role is .user) { continue }
+            past.push(if t.role is .user { acceptable(session, t.words)? } else if t.role is .tool { tool_message(t.done) } else { t.answer() })
+        }
+        if !past.is_empty() { add_past(new_id()?, session, caller, who, past)? }
+        if !done.is_empty() { return Place { session, message: tool_message(done), more: if said.text.is_empty() { .None } else { .Some(acceptable(session, said)?) } } }
+    }
+    Place { session, message: acceptable(session, said)? }
+}
+
+fn Turn.answer(t: Turn) -> agent.Message {
+    let parts: Vec<agent.Part> = []
+    if !t.words.text.is_empty() { parts.push(.Text { text: t.words.text.clone() }) }
+    for c in t.calls { parts.push(c.clone()) }
+    agent.Message { role: .assistant, parts }
+}
+
+fn tool_message(done: Vec<Done>) -> agent.Message {
+    let parts: Vec<agent.Part> = []
+    for d in done { parts.push(.ToolResult { id: d.id.clone(), content: d.content.clone(), is_error: false }) }
+    agent.Message { role: .tool, parts }
+}
+
+fn yes_at(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(b) { b.as_bool() ?? false } else { false } }
+
+fn json_at(v: std.json.Value, key: str, otherwise: str) -> str { if v.get_view(key) is .Some(found) && !found.is_null() { found.encode() } else { otherwise.clone() } }
+
+fn openai_begin(viewer: u64, place: Place, caller: Caller, who: AgentInfo, jobs: std.sync.Channel<str>, listener: Listener, later: bool) -> http.Outcome
+    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+{
+    let run = new_id()?
+    let stream = begin_as(run, viewer, place.session, caller, who.name, place.message, jobs, listener)?
+    if place.more is .Some(more) { let _ = say_in_run(run, caller.id, std.json.encode(more))? }
+    if !later { return move stream }
+    Hub.leave(viewer)
+    let theirs = listener.clone()
+    theirs.run = run
+    json_reply(theirs.response("queued", ""))
+}
+
+fn chat_completions(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>, now: i64) -> http.Outcome
+    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+{
+    let request = json_body(req)?
+    let who = model_called(agents, text_at(request, "model"))?
+    if request.get_view("n") is .Some(n) && (n.as_u64() ?? 1) > 1 { fail Refused { why: "n can only be 1." } }
+    let (turns, notes) = turns_in(list_at(request, "messages"))?
+    let asking = caller.clone()
+    asking.brought = openai_brought(request, notes, "")?
+    let with_usage = if request.get_view("stream_options") is .Some(o) { yes_at(o, "include_usage") } else { false }
+    let asked = OpenAiRequest { model: text_at(request, "model"), at: now, with_usage }
+    let place = place_for(turns, "", asking, who.name, true)?
+    let style: Style = if yes_at(request, "stream") { .Chat } else { .ChatWhole }
+    openai_begin(meta.request_id, place, asking, who, jobs, Listener { style, asked, is_data: !asking.brought.answer_schema.is_empty() }, false)?
+}
+
+fn responses(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>, now: i64) -> http.Outcome
+    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+{
+    let request = json_body(req)?
+    let who = model_called(agents, text_at(request, "model"))?
+    let input = text_at(request, "input")
+    let (turns, notes) = turns_in(list_at(request, "input"))?
+    if !input.is_empty() { turns.push(Turn { role: .user, words: Words { text: input } }) }
+    let asking = caller.clone()
+    asking.brought = openai_brought(request, notes, text_at(request, "instructions"))?
+    let previous = text_at(request, "previous_response_id")
+    let known = ""
+    if !previous.is_empty() {
+        let run = if previous.starts_with("resp_") { previous[5..previous.len()].clone() } else { previous }
+        known = session_of(run, caller.id)? ?? ""
+        if known.is_empty() { fail Refused { status: 404, code: "previous_response_not_found", why: "There is no response $previous." } }
+        if latest_run(known)? != .Some(run) { fail Refused { status: 409, code: "not_latest", why: "The conversation has gone on after that response, and only its latest one can be followed." } }
+    } else if request.get_view("conversation") is .Some(c) && !c.is_null() {
+        let name = c.as_str() ?? text_at(c, "id")
+        if name.is_empty() { fail Refused { why: "The conversation has no id." } }
+        known = session_known_as(name, "openai:$name", caller.id, new_id()?)?
+    }
+    let asked = OpenAiRequest { model: text_at(request, "model"), at: now, previous, tools: json_at(request, "tools", "[]"), metadata: json_at(request, "metadata", "{}"), instructions: json_at(request, "instructions", "null") }
+    let place = place_for(turns, known, asking, who.name, request.get_view("store") is .Some(kept) && kept.as_bool() == .Some(false))?
+    let later = yes_at(request, "background")
+    let style: Style = if yes_at(request, "stream") && !later { .Responses } else { .ResponsesWhole }
+    openai_begin(meta.request_id, place, asking, who, jobs, Listener { style, asked, is_data: !asking.brought.answer_schema.is_empty() }, later)?
+}
+
+/// A response as it is now.
+fn response_now(name: str, caller: Caller) -> http.Outcome needs { sql.Db } fails { sql.Error, Refused } {
+    let run = if name.starts_with("resp_") { name[5..name.len()].clone() } else { name.clone() }
+    let .Some(about) = about_run(run, caller.id)? else { fail Refused { status: 404, code: "not_found", why: "There is no response $name." } }
+    let l = Listener { style: .ResponsesWhole, run: run.clone(), began: true, asked: OpenAiRequest { model: slug(about.agent, "-"), at: about.at } }
+    let whole = ""
+    for e in events_after(run, 0)? {
+        let said = l.frame(e.kind, e.body, false)
+        whole = if e.kind == "run.finished" { said } else { "" }
+    }
+    json_reply(if whole.is_empty() { l.response(about.status, "") } else { whole })
+}
+
+// ---- What is said of a run
+
+fn Listener.call_json(l: Listener, t: ToolStart) -> str { "\"id\":${json(call_name(l.run, t.id))},\"type\":\"function\",\"function\":{\"name\":${json(t.name)},\"arguments\":${json(t.args)}}" }
+
+fn Listener.chat_head(l: Listener, kind: str) -> str { "\"id\":${json("chatcmpl-${l.run}")},\"object\":\"$kind\",\"created\":${l.asked.at},\"model\":${json(l.asked.model)}" }
+
+fn Listener.chat_chunk(l: Listener, delta: str, finish: str) -> str { sse("{${l.chat_head("chat.completion.chunk")},\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":$finish}]}") }
+
+fn Listener.chat_usage(l: Listener) -> str {
+    "{\"prompt_tokens\":${l.used.input_tokens},\"completion_tokens\":${l.used.output_tokens},\"total_tokens\":${l.used.input_tokens + l.used.output_tokens},\"prompt_tokens_details\":{\"cached_tokens\":${l.used.cached_input_tokens}}}"
+}
+
+fn Listener.chat_finish(l: Listener) -> str { if l.left.is_empty() { "\"stop\"" } else { "\"tool_calls\"" } }
+
+fn chat_failed(why: str) -> str { "{\"error\":{\"message\":${json(why)},\"type\":\"server_error\",\"param\":null,\"code\":null}}" }
+
+fn Listener.chat_ended(l: Listener, why: str) -> str {
+    if !why.is_empty() { return "${sse(chat_failed(why))}data: [DONE]\n\n" }
+    let usage = if l.asked.with_usage { sse("{${l.chat_head("chat.completion.chunk")},\"choices\":[],\"usage\":${l.chat_usage()}}") } else { "" }
+    "${l.chat_chunk("{}", l.chat_finish())}${usage}data: [DONE]\n\n"
+}
+
+/// The status was sent long ago, so a failure can only be told in the answer itself.
+fn Listener.chat_whole(l: Listener, why: str) -> str {
+    if !why.is_empty() { return chat_failed(why) }
+    let text = std.text.join(l.texts, "\n\n")
+    let calls: Vec<str> = []
+    for t in l.left { calls.push("{${l.call_json(t)}}") }
+    let content = if text.is_empty() && !calls.is_empty() { "null" } else { json(text) }
+    let with_calls = if calls.is_empty() { "" } else { ",\"tool_calls\":[${std.text.join(calls, ",")}]" }
+    "{${l.chat_head("chat.completion")},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$content,\"refusal\":null$with_calls},\"logprobs\":null,\"finish_reason\":${l.chat_finish()}}],\"usage\":${l.chat_usage()}}"
+}
+
+fn Listener.told(mut l: Listener, kind: str, fields: str) -> str {
+    let n = l.events
+    l.events += 1
+    "event: $kind\ndata: {\"type\":\"$kind\",\"sequence_number\":$n,$fields}\n\n"
+}
+
+fn Listener.responses_opening(mut l: Listener) -> str {
+    let now = l.response("in_progress", "")
+    let out = l.told("response.created", "\"response\":$now")
+    out.push(l.told("response.in_progress", "\"response\":$now"))
+    out
+}
+
+fn output_text(text: str) -> str { "{\"type\":\"output_text\",\"text\":${json(text)},\"annotations\":[],\"logprobs\":[]}" }
+
+/// The `n`th text as an item of the output.
+fn Listener.text_item(l: Listener, n: u64, status: str) -> str {
+    let content = if status == "in_progress" { "" } else { output_text(l.texts[n]) }
+    "{\"id\":${json("msg_${l.run}-${n + 1}")},\"type\":\"message\",\"role\":\"assistant\",\"status\":\"$status\",\"content\":[$content]}"
+}
+
+fn Listener.call_item(l: Listener, t: ToolStart, status: str) -> str {
+    let args = if status == "in_progress" { "" } else { t.args }
+    "{\"id\":${json("fc_${l.run}_${t.id}")},\"type\":\"function_call\",\"call_id\":${json(call_name(l.run, t.id))},\"name\":${json(t.name)},\"arguments\":${json(args)},\"status\":\"$status\"}"
+}
+
+fn Listener.responses_text(mut l: Listener, text: str, first: bool) -> str {
+    let n = l.texts.len() - 1
+    let place = "\"item_id\":${json("msg_${l.run}-${n + 1}")},\"output_index\":$n,\"content_index\":0"
+    let out = ""
+    if first {
+        out.push(l.told("response.output_item.added", "\"output_index\":$n,\"item\":${l.text_item(n, "in_progress")}"))
+        out.push(l.told("response.content_part.added", "$place,\"part\":${output_text("")}"))
+    }
+    out.push(l.told("response.output_text.delta", "$place,\"delta\":${json(text)},\"logprobs\":[]"))
+    out
+}
+
+fn Listener.responses_text_done(mut l: Listener) -> str {
+    let n = l.texts.len() - 1
+    let place = "\"item_id\":${json("msg_${l.run}-${n + 1}")},\"output_index\":$n,\"content_index\":0"
+    let out = l.told("response.output_text.done", "$place,\"text\":${json(l.texts[n])},\"logprobs\":[]")
+    out.push(l.told("response.content_part.done", "$place,\"part\":${output_text(l.texts[n])}"))
+    out.push(l.told("response.output_item.done", "\"output_index\":$n,\"item\":${l.text_item(n, "completed")}"))
+    out
+}
+
+fn Listener.responses_call(mut l: Listener, t: ToolStart) -> str {
+    let n = l.texts.len() + l.left.len() - 1
+    let place = "\"item_id\":${json("fc_${l.run}_${t.id}")},\"output_index\":$n"
+    let out = l.told("response.output_item.added", "\"output_index\":$n,\"item\":${l.call_item(t, "in_progress")}")
+    out.push(l.told("response.function_call_arguments.delta", "$place,\"delta\":${json(t.args)}"))
+    out.push(l.told("response.function_call_arguments.done", "$place,\"name\":${json(t.name)},\"arguments\":${json(t.args)}"))
+    out.push(l.told("response.output_item.done", "\"output_index\":$n,\"item\":${l.call_item(t, "completed")}"))
+    out
+}
+
+/// The end of the stream. OpenAI has no event for a response that was cancelled.
+fn Listener.responses_ended(mut l: Listener, status: str, why: str) -> str {
+    let whole = l.response(status, why)
+    l.told(if why.is_empty() { "response.completed" } else { "response.failed" }, "\"response\":$whole")
+}
+
+/// The whole response, with a run's status in OpenAI's words.
+fn Listener.response(l: Listener, status: str, why: str) -> str {
+    let items: Vec<str> = []
+    for n in 0..l.texts.len() { items.push(l.text_item(n, "completed")) }
+    for t in l.left { items.push(l.call_item(t, "completed")) }
+    let state = if status == "running" { "in_progress" } else { status }
+    let error = if why.is_empty() || status == "cancelled" { "null" } else { "{\"code\":\"server_error\",\"message\":${json(why)}}" }
+    let usage = if l.used.input_tokens == 0 { "null" } else { "{\"input_tokens\":${l.used.input_tokens},\"input_tokens_details\":{\"cached_tokens\":${l.used.cached_input_tokens},\"cache_write_tokens\":0},\"output_tokens\":${l.used.output_tokens},\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":${l.used.input_tokens + l.used.output_tokens}}" }
+    let previous = if l.asked.previous.is_empty() { "null" } else { json(l.asked.previous) }
+    "{\"id\":${json("resp_${l.run}")},\"object\":\"response\",\"created_at\":${l.asked.at},\"status\":\"$state\",\"error\":$error,\"incomplete_details\":null,\"instructions\":${l.asked.instructions},\"max_output_tokens\":null,\"model\":${json(l.asked.model)},\"output\":[${std.text.join(items, ",")}],\"parallel_tool_calls\":true,\"previous_response_id\":$previous,\"store\":true,\"temperature\":null,\"tool_choice\":\"auto\",\"tools\":${l.asked.tools},\"top_p\":null,\"truncation\":\"disabled\",\"usage\":$usage,\"metadata\":${l.asked.metadata}}"
+}

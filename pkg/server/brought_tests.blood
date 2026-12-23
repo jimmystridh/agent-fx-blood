@@ -1,0 +1,27 @@
+namespace agent.server.brought_tests
+
+fn after(state: str, changes: str) -> str {
+    agent.server.merged(std.json.Value.parse(state) ?? std.json.Value.Null, std.json.Value.parse(changes) ?? std.json.Value.Null).encode()
+}
+
+test "changes to a state are merged as RFC 7396 says" {
+    assert after("{\"a\":1,\"b\":{\"c\":2,\"d\":3}}", "{\"b\":{\"c\":null,\"e\":[1]},\"f\":\"x\"}") == "{\"a\":1,\"b\":{\"d\":3,\"e\":[1]},\"f\":\"x\"}"
+    assert after("{\"a\":[1,2]}", "{\"a\":[3]}") == "{\"a\":[3]}"
+    assert after("{\"a\":1}", "{\"a\":{\"b\":null,\"c\":1}}") == "{\"a\":{\"c\":1}}"
+    assert after("{\"a\":1}", "{\"a\":null}") == "{}"
+}
+
+fn with_tool(name: str) -> agent.server.Brought { agent.server.Brought { tools: [agent.ToolSpec { name: name.clone(), description: "", schema: "{}" }] } }
+
+test "what a program brings has limits" {
+    assert with_tool("get_weather-2").problem() is .None
+    assert with_tool("").problem() is .Some(_)
+    assert with_tool("get weather").problem() is .Some(_)
+    assert agent.server.Brought { notes: std.text.repeat("x", 300000) }.problem() is .Some(_)
+}
+
+test "a call's name tells which run waits for it" {
+    assert agent.server.run_and_call(agent.server.call_name("0a1b", "toolu_01_x")) == ("0a1b", "toolu_01_x")
+    assert agent.server.run_and_call("call-7") == ("", "call-7")
+    assert agent.server.run_and_call("call_abc") == ("", "call_abc")
+}

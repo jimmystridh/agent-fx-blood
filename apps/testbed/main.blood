@@ -140,11 +140,11 @@ fn on_provider(name: str, url: str, history: Vec<agent.Message>, progress: agent
 
 /// An MCP server to try, as JSON: `tests/mcp_tests.py` passes it in `MCP_SERVER`.
 @derive(std.Json)
-struct Tried { url: str = "", command: Vec<str> = [], only: Vec<str> = [], cache_folder: str, start_ms: u64 = 15000, call_ms: u64 = 60000 }
+struct Tried { url: str = "", command: Vec<str> = [], only: Vec<str> = [], cache_folder: str, start_ms: u64 = 15000, call_ms: u64 = 60000, with_prompts: bool = false, with_resources: bool = false }
 
 fn Tried.server(t: Tried) -> agent.mcp.Server {
     let reach = if t.command.is_empty() { agent.mcp.Reach.Address { url: t.url.clone() } } else { agent.mcp.Reach.Program { command: t.command[0].clone(), args: t.command.slice(1, t.command.len()), env: [("GIVEN", "yes")] } }
-    agent.mcp.Server { name: "tried", reach, only: t.only.clone(), cache_folder: t.cache_folder.clone(), start_ms: t.start_ms, call_ms: t.call_ms }
+    agent.mcp.Server { name: "tried", reach, only: t.only.clone(), cache_folder: t.cache_folder.clone(), start_ms: t.start_ms, call_ms: t.call_ms, with_prompts: t.with_prompts, with_resources: t.with_resources }
 }
 
 layer TestAgents(providers_url: str, tried: str): agent.server.Agents
@@ -158,13 +158,13 @@ layer TestAgents(providers_url: str, tried: str): agent.server.Agents
         }
         if name == "artist" { return provide { agent.Toolbox.Empty, agent.Model.Artist } { agent.resume(agent.Config { model: "mock" }, history, progress)? } }
         if name == agent.server.READER { return provide { agent.Toolbox.Empty } { agent.resume(agent.Config { model: "mock", system: "read" }, history, progress)? } }
-        provide { Trouble.Live(caller), agent.server.Memory.OnServer, agent.server.Documents.OnServer, agent.Toolbox.Empty, Trouble.Tools, agent.server.Memory.Tools, agent.server.Documents.Tools } {
+        provide { Trouble.Live(caller), agent.server.Memory.OnServer, agent.server.Documents.OnServer, agent.Toolbox.Empty, Trouble.Tools, agent.server.Memory.Tools, agent.server.Documents.Tools, agent.Toolbox.Brought(caller) } {
             if PROVIDERS.contains(name) { return on_provider(name, providers_url, history, progress)? }
             if name == "flow" { return flow(history, progress)? }
             if name == "graph" { return graph(history, progress)? }
             if name == "brief" { return agent.resume(agent.Config { model: "mock", shorten_above: 60 }, history, progress)? }
             if name != "trouble" { fail .UnknownAgent { name: name.clone() } }
-            agent.resume(agent.Config { model: "mock", system: caller.introduction() }, history, progress)?
+            agent.resume(caller.fit(agent.Config { model: "mock", system: caller.introduction() }), history, progress)?
         }
     }
 }

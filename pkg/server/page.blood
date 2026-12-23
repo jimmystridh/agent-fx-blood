@@ -647,6 +647,7 @@ class Answer {
       case "turn.restarted": this.forget(); break;
       case "tool.started": this.tool(this.work(), `:${data.id}`, data); break;
       case "tool.finished": this.toolDone(`:${data.id}`, data); break;
+      case "tool.left": this.tool(this.work(), `:${data.id}`, data); this.calls.get(`:${data.id}`).settle(false, "left to the program that asked"); break;
       case "usage": this.count(data); break;
       case "message":
         if (data.role === "user") this.heard(data);

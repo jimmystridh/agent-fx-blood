@@ -8,6 +8,8 @@ pub struct Caller {
     /// See [[Caller.introduction]].
     facts: Vec<Fact> = []
     documents: Vec<str> = []
+    /// See [[Brought.introduction]].
+    brought: Brought = Brought {}
 }
 
 pub struct Denied { why: str }

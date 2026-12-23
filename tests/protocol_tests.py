@@ -1,11 +1,11 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["a2a-sdk>=1.0,<2", "ag-ui-protocol>=1.0", "mcp>=2.0", "httpx", "agent-framework-core", "agent-framework-a2a", "agent-framework-ag-ui", "tenacity"]
+# dependencies = ["a2a-sdk>=1.0,<2", "ag-ui-protocol>=1.0", "mcp>=2.0", "httpx", "agent-framework-core", "agent-framework-a2a", "agent-framework-ag-ui", "agent-framework-openai", "openai>=2", "tenacity"]
 #
 # [tool.uv]
 # prerelease = "allow"
 # ///
-"""Talks to the testbed server with the official clients of A2A, AG-UI and MCP, and with Microsoft
+"""Talks to the testbed server with the official clients of A2A, AG-UI, MCP and OpenAI, and with Microsoft
 Agent Framework's own. Needs the same Postgres settings as server_tests.py.
 
     uv run tests/protocol_tests.py TESTBED_PROGRAM [name ...]
@@ -16,10 +16,13 @@ import httpx
 from a2a.client import A2ACardResolver, ClientConfig, ClientFactory
 from a2a.helpers import new_text_message
 from a2a.types import a2a_pb2 as a2a
-from ag_ui.core import EventType, RunAgentInput, UserMessage
+from ag_ui.core import RunAgentInput, UserMessage
 from ag_ui.core import events as ag_ui_events
 from mcp.client.client import Client as McpClient
-from server_tests import MODEL_PORT, PNG, Server, asked, conversation, mock_model, psql
+import openai
+from openai.types.chat import ChatCompletion
+from openai.types.responses import Response
+from server_tests import MODEL_PORT, PNG, Server, asked, conversation, mock_model, psql, system_of
 
 url = lambda s: f"http://127.0.0.1:{s.port}"
 
@@ -86,8 +89,8 @@ async def a2a_files_and_failures_get_through(s, http):
     assert (await http.get(f"{url(s)}/.well-known/agent-card.json")).json()["name"] == "trouble"
     assert (await http.get(f"{url(s)}/a2a/nobody/.well-known/agent-card.json")).status_code == 404
 
-async def ag_ui(s, http, agent, thread, *messages, run="run1"):
-    body = RunAgentInput(thread_id=thread, run_id=run, state={}, messages=list(messages), tools=[], context=[], forwarded_props={}).model_dump(by_alias=True, exclude_none=True, mode="json")
+async def ag_ui(s, http, agent, thread, *messages, run="run1", state={}, tools=[], context=[]):
+    body = RunAgentInput(thread_id=thread, run_id=run, state=state, messages=list(messages), tools=tools, context=context, forwarded_props={}).model_dump(by_alias=True, exclude_none=True, mode="json")
     async with http.stream("POST", f"{url(s)}/ag-ui/{agent}", json=body, headers={"Accept": "text/event-stream"}) as reply:
         assert reply.status_code == 200, await reply.aread()
         return [json.loads(line[6:]) async for line in reply.aiter_lines() if line.startswith("data: ")]
@@ -108,6 +111,103 @@ async def ag_ui_events_are_valid(s, http):
     assert [e for e in await ag_ui(s, http, "trouble", str(uuid.uuid4()), user("status 400"))][-1]["type"] == "RUN_ERROR"
     await ag_ui(s, http, "trouble", str(uuid.uuid4()), user("I like tea"), {"id": "2", "role": "assistant", "content": "Noted"}, user("say elsewhere"))
     assert [m["content"] for m in conversation("say elsewhere")] == ["I like tea", "Noted", "say elsewhere"]
+
+PAINT = {"name": "paint", "description": "Paints the page", "parameters": {"type": "object", "properties": {"color": {"type": "string"}}, "required": ["color"]}}
+
+def words(m): return m["content"] if isinstance(m["content"], str) else " ".join(p.get("text", "") for p in m["content"] or [])
+def heard(order): return next(r["messages"] for r in reversed(mock_model.requests) if any(order in words(m) for m in r["messages"] if m["role"] == "user"))
+def talk(order): return [m for m in heard(order) if m["role"] != "system"]
+
+async def ag_ui_pages_have_tools_and_a_state(s, http):
+    thread, user = str(uuid.uuid4()), lambda text: {"id": str(uuid.uuid4()), "role": "user", "content": text}
+    order = user('tools ' + json.dumps([["whoami", {}], ["paint", {"color": "blue"}]]))
+    events = await ag_ui(s, http, "trouble", thread, order, tools=[PAINT], context=[{"description": "Today's theme", "value": "the sea"}])
+    for e in events: EVENTS[e["type"]].model_validate(e)
+    calls = [(e["toolCallName"], e["toolCallId"]) for e in events if e["type"] == "TOOL_CALL_START"]; results = [e["toolCallId"] for e in events if e["type"] == "TOOL_CALL_RESULT"]
+    assert [c[0] for c in calls] == ["whoami", "paint"] and results == [calls[0][1]] and events[-1]["type"] == "RUN_FINISHED", events
+    assert "the sea" in system_of(heard(order["content"][:60]))
+    said = {"id": "a", "role": "assistant", "toolCalls": [{"id": i, "type": "function", "function": {"name": n, "arguments": "{}"}} for n, i in calls]}
+    painted = {"id": "t", "role": "tool", "toolCallId": calls[1][1], "content": "It is blue now"}
+    events = await ag_ui(s, http, "trouble", thread, order, said, {"id": "r", "role": "tool", "toolCallId": calls[0][1], "content": "dev"}, painted, run="run2", tools=[PAINT])
+    assert "".join(e.get("delta", "") for e in events if e["type"] == "TEXT_MESSAGE_CONTENT") == "done", events
+    assert [m["content"] for m in talk(order["content"])][-1] == "It is blue now", talk(order["content"])
+    order = user('tools ' + json.dumps([["change_state", {"changes": json.dumps({"color": "red", "size": None})}]]))
+    events = await ag_ui(s, http, "trouble", str(uuid.uuid4()), order, state={"color": "blue", "size": 3, "name": "x"})
+    for e in events: EVENTS[e["type"]].model_validate(e)
+    assert [e["snapshot"] for e in events if e["type"] == "STATE_SNAPSHOT"] == [{"name": "x", "color": "red"}], events
+    assert '"size":3' in system_of(heard(order["content"][:60]))
+
+def openai_client(s, http): return openai.AsyncOpenAI(base_url=f"{url(s)}/v1", api_key="unused", http_client=http, max_retries=0)
+
+async def refused(call, kind):
+    try: await call
+    except kind as problem: return problem
+    raise AssertionError(f"no {kind.__name__}")
+
+async def openai_chat_completions_work(s, http):
+    client = openai_client(s, http); chat = client.chat.completions.create; user = lambda text: {"role": "user", "content": text}
+    assert [m.id async for m in client.models.list()][:3] == ["trouble", "artist", "flow"] and (await client.models.retrieve("trouble")).id == "trouble"
+    one = await chat(model="trouble", messages=[user("say hello chat")], temperature=0.3)
+    ChatCompletion.model_validate(one.model_dump()); assert (one.choices[0].message.content.strip(), one.choices[0].finish_reason, one.usage.total_tokens) == ("hello chat", "stop", 15), one
+    chunks = [c async for c in await chat(model="trouble", stream=True, stream_options={"include_usage": True}, messages=[
+        {"role": "system", "content": "Mind the gap"}, user("I like tea"), {"role": "assistant", "content": "Noted"}, user([{"type": "text", "text": "say streamed chat"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(PNG).decode()}}])])]
+    assert "".join(c.choices[0].delta.content or "" for c in chunks if c.choices).split() == ["streamed", "chat"] and chunks[-1].usage.prompt_tokens == 10 and chunks[-2].choices[0].finish_reason == "stop"
+    seen = talk("say streamed chat"); assert [m["content"] for m in seen[:2]] == ["I like tea", "Noted"] and seen[2]["content"][0]["type"] == "image_url", seen
+    assert "Mind the gap" in system_of(heard("say streamed chat"))
+    tools = [{"type": "function", "function": PAINT}]
+    for stream in (False, True):
+        order = user('tools ' + json.dumps([["whoami", {}], ["paint", {"color": f"blue{stream}"}]]))
+        if stream:
+            async with client.chat.completions.stream(model="trouble", messages=[order], tools=tools) as answer: first = await answer.get_final_completion()
+        else: first = await chat(model="trouble", messages=[order], tools=tools)
+        [call] = first.choices[0].message.tool_calls
+        assert first.choices[0].finish_reason == "tool_calls" and json.loads(call.function.arguments) == {"color": f"blue{stream}"}, first
+        said = first.choices[0].message.model_dump(include={"role", "content", "tool_calls"}, exclude_none=True)
+        second = await chat(model="trouble", messages=[order, said, {"role": "tool", "tool_call_id": call.id, "content": f"painted {stream}"}], tools=tools)
+        assert second.choices[0].message.content == "done", second
+        results = [m for m in talk(order["content"]) if m["role"] == "tool"]
+        assert len(results) == 2 and results[1]["content"] == f"painted {stream}" and results[1]["tool_call_id"] in call.id, results
+    elsewhere = await chat(model="trouble", tools=tools, messages=[user("tools elsewhere"), {"role": "assistant", "tool_calls": [{"id": "x1", "type": "function", "function": {"name": "paint", "arguments": "{}"}}]}, {"role": "tool", "tool_call_id": "x1", "content": "ok"}])
+    assert elsewhere.choices[0].message.content == "done"
+    shape = {"type": "json_schema", "json_schema": {"name": "a", "schema": {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"], "additionalProperties": False}}}
+    shaped = await chat(model="trouble", messages=[user('text ' + json.dumps('{"a": 1}'))], response_format=shape); assert json.loads(shaped.choices[0].message.content) == {"a": 1}
+    shapes = [r["response_format"]["json_schema"]["schema"]["required"] for r in mock_model.requests if "response_format" in r and r["messages"][-1]["content"].startswith("text ")]
+    assert shapes == [["a"]], shapes
+    assert "no agent" in (await refused(chat(model="nobody", messages=[user("x")]), openai.NotFoundError)).message
+    for bad in (dict(n=2), dict(tool_choice="required", tools=tools), dict(response_format={"type": "json_object"})): await refused(chat(model="trouble", messages=[user("say x")], **bad), openai.BadRequestError)
+    await refused(chat(model="trouble", messages=[user([{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}])]), openai.BadRequestError)
+    assert (await chat(model="trouble", messages=[user("status 400")])).error["message"]
+    await refused(collect(await chat(model="trouble", messages=[user("status 400")], stream=True)), openai.APIError)
+
+async def openai_responses_work(s, http):
+    client = openai_client(s, http); respond = client.responses.create
+    one = await respond(model="trouble", input="say first response", instructions="Mind the step", metadata={"k": "v"})
+    Response.model_validate(one.model_dump()); assert (one.output_text.strip(), one.status, one.metadata, one.usage.input_tokens) == ("first response", "completed", {"k": "v"}, 10), one
+    assert "Mind the step" in system_of(heard("say first response"))
+    events = [e async for e in await respond(model="trouble", input=[{"role": "user", "content": [{"type": "input_text", "text": "say second response"}]}], previous_response_id=one.id, stream=True)]
+    kinds = [e.type for e in events]; two = events[-1].response
+    assert kinds[:4] == ["response.created", "response.in_progress", "response.output_item.added", "response.content_part.added"] and kinds[-4:] == ["response.output_text.done", "response.content_part.done", "response.output_item.done", "response.completed"], kinds
+    assert [e.sequence_number for e in events] == list(range(len(events))) and "".join(e.delta for e in events if e.type.endswith("text.delta")) == two.output_text == "second response " and two.previous_response_id == one.id
+    assert [m["content"] for m in talk("say second response")][0] == "say first response"
+    assert "gone on" in (await refused(respond(model="trouble", input="say x", previous_response_id=one.id), openai.ConflictError)).message
+    assert (await client.responses.retrieve(two.id)).output_text == two.output_text
+    tools = [{"type": "function", **PAINT, "strict": True}]; order = 'tools ' + json.dumps([["paint", {"color": "green"}]])
+    async with client.responses.stream(model="trouble", input=order, tools=tools) as answer: first = await answer.get_final_response()
+    [call] = first.output; assert call.type == "function_call" and json.loads(call.arguments) == {"color": "green"}, first
+    answered = {"type": "function_call_output", "call_id": call.call_id, "output": "It is green"}
+    assert (await respond(model="trouble", input=[answered], previous_response_id=first.id, tools=tools)).output_text == "done"
+    assert [m["content"] for m in talk(order) if m["role"] == "tool"] == ["It is green"]
+    one = await respond(model="trouble", input="say in a thread", conversation="thread-1"); await respond(model="trouble", input="say more thread", conversation="thread-1")
+    assert len(talk("say more thread")) == 3
+    later = await respond(model="trouble", input="say " + "w " * 60, background=True); assert later.status == "queued"
+    assert (await client.responses.retrieve(later.id)).status in ("queued", "in_progress")
+    await client.responses.cancel(later.id)
+    for _ in range(100):
+        if (await client.responses.retrieve(later.id)).status == "cancelled": break
+        await asyncio.sleep(0.1)
+    else: raise AssertionError("not cancelled")
+    failed = await respond(model="trouble", input="status 400"); assert failed.status == "failed" and failed.error.message, failed
+    await refused(client.responses.retrieve("resp_nothing"), openai.NotFoundError)
 
 async def mcp_offers_the_agents_as_tools(s, http):
     for mode in ("auto", "legacy"):
@@ -151,7 +251,24 @@ async def agent_framework_can_use_it_over_mcp(s, http):
         ask = next(f for f in tool.functions if f.name.endswith("ask_trouble"))
         assert "hello tool" in str((await ask.invoke(arguments={"question": "say hello tool"}))[0].text)
 
-TESTS = [a2a_streams_an_answer, a2a_goes_on_with_a_conversation, a2a_adds_to_cancels_and_follows_a_task, a2a_files_and_failures_get_through, ag_ui_events_are_valid, mcp_offers_the_agents_as_tools,
+async def agent_framework_can_use_it_as_openai(s, http):
+    from agent_framework import Agent, tool
+    from agent_framework.openai import OpenAIChatClient, OpenAIChatCompletionClient
+    for Client in (OpenAIChatClient, OpenAIChatCompletionClient):
+        painted = []
+        @tool
+        def paint(color: str) -> str:
+            """Paints the page."""
+            painted.append(color); return "painted"
+        agent = Agent(client=Client(model="trouble", async_client=openai_client(s, http)), instructions="Mind the framework", tools=[paint]); session = agent.create_session()
+        assert (await agent.run(f"say hello {Client.__name__}", session=session)).text.strip() == f"hello {Client.__name__}"
+        order = "tools " + json.dumps([["paint", {"color": Client.__name__}]])
+        assert (await agent.run(order, session=session)).text == "done" and painted == [Client.__name__]
+        stream = agent.run(f"say streamed {Client.__name__}", session=session, stream=True); pieces = [u.text async for u in stream if u.text]
+        assert len(pieces) > 1 and (await stream.get_final_response()).text.strip() == f"streamed {Client.__name__}", (Client, pieces)
+        assert talk(f"say streamed {Client.__name__}")[0]["content"] == f"say hello {Client.__name__}"
+
+TESTS = [ag_ui_pages_have_tools_and_a_state, openai_chat_completions_work, openai_responses_work, agent_framework_can_use_it_as_openai, a2a_streams_an_answer, a2a_goes_on_with_a_conversation, a2a_adds_to_cancels_and_follows_a_task, a2a_files_and_failures_get_through, ag_ui_events_are_valid, mcp_offers_the_agents_as_tools,
          agent_framework_can_use_it_over_a2a, agent_framework_can_use_it_over_ag_ui, agent_framework_can_use_it_over_mcp]
 
 async def attempt(test, s):

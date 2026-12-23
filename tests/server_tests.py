@@ -521,12 +521,18 @@ def old_conversations_are_deleted(database):
     try:
         old, recent, kept = s.session(), s.session(), s.session()
         s.ask("say a", old); s.ask("say b", recent); s.ask("say c", recent)
+        brief = [s.call("POST", "/v1/chat/completions", {"model": "trouble", "messages": [{"role": "user", "content": "say brief"}]})[1], s.call("POST", "/v1/responses", {"model": "trouble", "input": "say brief", "store": False})[1]]
+        stored = s.call("POST", "/v1/responses", {"model": "trouble", "input": "say stored"})[1]
+        assert all("id" in b for b in brief + [stored]), brief
+        psql("UPDATE sessions SET created_at = now() - interval '2 days' WHERE outside LIKE 'openai:%'; UPDATE runs SET created_at = now() - interval '2 days' WHERE session IN (SELECT id FROM sessions WHERE outside LIKE 'openai:%')", database)
         psql(f"UPDATE sessions SET created_at = now() - interval '91 days' WHERE id IN ('{old}', '{recent}'); UPDATE runs SET created_at = now() - interval '91 days' WHERE session = '{old}'", database)
     finally: s.kill()
     s = Server(database).ready()
     try:
         until(lambda: s.call("GET", f"/v1/sessions/{old}")[0] == 404)
         assert [s.call("GET", f"/v1/sessions/{x}")[0] for x in (recent, kept)] == [200, 200]
+        until(lambda: psql("SELECT count(*) FROM sessions WHERE outside LIKE 'openai:brief:%'", database) == "0")
+        assert s.call("GET", f"/v1/responses/{stored['id']}")[1]["status"] == "completed"
         assert psql(f"SELECT count(*) FROM events e LEFT JOIN runs r ON r.id = e.run WHERE r.id IS NULL", database) == "0"
     finally: s.kill()
 

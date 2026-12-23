@@ -42,7 +42,7 @@ fn research(d: Desk, progress: agent.Progress) -> agent.Outcome
             agent.Toolbox.Mcp(tools.server("github", tools.github, GITHUB_TOOLS)),
             agent.Toolbox.Mcp(tools.server("data", tools.data)),
         } { agent.ask_each("look-up", gemini_config(at.gemini, "$LOOKING_UP${d.caller.introduction()}"), questions) }
-        agent.resume(claude_config(at.claude, "$WRITING${d.caller.preferences()}\n\n${notes(questions, found)}"), history, progress)?
+        agent.resume(d.caller.fit(claude_config(at.claude, "$WRITING${d.caller.preferences()}\n\n${notes(questions, found)}")), history, progress)?
     }
 }
 

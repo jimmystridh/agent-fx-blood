@@ -13,7 +13,14 @@ fn refusal(r: Refused) -> http.Outcome { problem(r.status, r.code, r.why) }
 fn begin(viewer: u64, session: str, caller: Caller, name: str, message: agent.Message, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
     needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
-    let run = new_id()?
+    begin_as(new_id()?, viewer, session, caller, name, message, jobs, listener)?
+}
+
+/// Like [[begin]], with a new run's ID that is known already.
+fn begin_as(run: str, viewer: u64, session: str, caller: Caller, name: str, message: agent.Message, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
+    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+{
+    if caller.brought.problem() is .Some(why) { fail Refused { why } }
     let created = create_run(run, session, caller, name, std.json.encode(message))?
     if !(created is .Queued) { forget_files(message)? }
     match created {
@@ -21,7 +28,7 @@ fn begin(viewer: u64, session: str, caller: Caller, name: str, message: agent.Me
             let theirs = listener.clone()
             theirs.run = run.clone()
             let stream = watch(viewer, run, 0, theirs, "")?
-            let _ = jobs.try_send(run)
+            let _ = jobs.try_send(run.clone())
             move stream
         }
         .NoSession => fail Refused { status: 404, code: "no_session", why: "There is no such conversation." }
@@ -91,7 +98,7 @@ fn ag_ui(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sy
     let thread = if text_at(input, "threadId").is_empty() { text_at(input, "thread_id") } else { text_at(input, "threadId") }
     let its_run = if text_at(input, "runId").is_empty() { text_at(input, "run_id") } else { text_at(input, "runId") }
     if thread.is_empty() { fail Refused { why: "Send a threadId." } }
-    let (before, said) = ag_ui_messages(list_at(input, "messages"))
+    let (before, said, results) = ag_ui_messages(list_at(input, "messages"))
     let fresh = new_id()?
     let session = session_known_as(thread, "ag-ui:$thread", caller.id, fresh)?
     // The client keeps its own copy of the conversation. This server has the rest already, unless the
@@ -99,15 +106,51 @@ fn ag_ui(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sy
     let past_bytes: u64 = 0
     for m in before { past_bytes += m.text().len() }
     if past_bytes > MOST_PAST_BYTES { fail Refused { status: 413, code: "too_much", why: "That's too long a conversation to begin with." } }
-    let message = acceptable(session, said)?
+    let done = results_for(calls_left(session)?, results)
+    let message = if done.is_empty() { acceptable(session, said)? } else { agent.Message { role: .tool, parts: done.clone() } }
+    let tools: Vec<agent.ToolSpec> = []
+    for t in list_at(input, "tools") { tools.push(tool_in(t)?) }
+    let asking = caller.clone()
+    asking.brought = Brought { tools, notes: ag_ui_context(input), state: ag_ui_state(input) }
     if session == fresh && !before.is_empty() { add_past(new_id()?, session, caller, who.name, before)? }
-    begin(meta.request_id, session, caller, who.name, message, jobs, Listener { style: .AgUi, thread, its_run })?
+    let run = new_id()?
+    let stream = begin_as(run, meta.request_id, session, asking, who.name, message, jobs, Listener { style: .AgUi, thread, its_run })?
+    if !done.is_empty() && !said.text.is_empty() { let _ = say_in_run(run, caller.id, std.json.encode(acceptable(session, said)?))? }
+    move stream
 }
 
-/// What was said up to the last answer, beginning with the user, and what the user has said since.
-fn ag_ui_messages(messages: Vec<std.json.Value>) -> (Vec<agent.Message>, Words) {
+/// What the program did itself, as far as the agent asked for it.
+struct Done { id: str, content: str, is_error: bool = false }
+
+fn results_for(left: Vec<str>, all: Vec<Done>) -> Vec<agent.Part> {
+    let parts: Vec<agent.Part> = []
+    for d in all { if left.contains(d.id) { parts.push(.ToolResult { id: d.id.clone(), content: d.content.clone(), is_error: d.is_error }) } }
+    parts
+}
+
+/// A tool as AG-UI and OpenAI describe one.
+fn tool_in(t: std.json.Value) -> agent.ToolSpec fails { Refused } {
+    let name = text_at(t, "name")
+    if name.is_empty() { fail Refused { why: "A tool has no name." } }
+    let schema = if t.get_view("parameters") is .Some(s) && s.is_object() { s.encode() } else { "{\"type\":\"object\",\"properties\":{}}" }
+    agent.ToolSpec { name, description: text_at(t, "description"), schema }
+}
+
+fn ag_ui_context(input: std.json.Value) -> str {
+    let all: Vec<str> = []
+    for c in list_at(input, "context") { all.push("${text_at(c, "description")}: ${text_at(c, "value")}") }
+    std.text.join(all, "\n")
+}
+
+/// Clients always send a state, and it's empty for the many that have none.
+fn ag_ui_state(input: std.json.Value) -> str { if input.get_view("state") is .Some(s) && s.is_object() && s.len() > 0 { s.encode() } else { "" } }
+
+/// What was said up to the last answer, beginning with the user, and what the user has said and the
+/// program has done since.
+fn ag_ui_messages(messages: Vec<std.json.Value>) -> (Vec<agent.Message>, Words, Vec<Done>) {
     let before: Vec<agent.Message> = []
     let now = Words {}
+    let done: Vec<Done> = []
     for m in messages {
         let role = text_at(m, "role")
         let said = ag_ui_content(m)
@@ -118,9 +161,14 @@ fn ag_ui_messages(messages: Vec<std.json.Value>) -> (Vec<agent.Message>, Words) 
             if !now.text.is_empty() { before.push(agent.Message.user(now.text)) }
             if !said.text.is_empty() && !before.is_empty() { before.push(agent.Message { role: .assistant, parts: [.Text { text: said.text.clone() }] }) }
             now = Words {}
+            done.clear()
+        } else if role == "tool" {
+            let id = if text_at(m, "toolCallId").is_empty() { text_at(m, "tool_call_id") } else { text_at(m, "toolCallId") }
+            let error = text_at(m, "error")
+            done.push(Done { id, content: if error.is_empty() { said.text.clone() } else { error }, is_error: !error.is_empty() })
         }
     }
-    (before, now)
+    (before, now, done)
 }
 
 fn ag_ui_content(m: std.json.Value) -> Words {

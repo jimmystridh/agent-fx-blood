@@ -26,7 +26,7 @@ fn second_opinion(d: Desk, progress: agent.Progress) -> agent.Outcome
             }
         })?
         provide { agent.Model.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(d.at.claude.slice(1, d.at.claude.len())) } {
-            agent.resume(claude_config(d.at.claude, "$SETTLING${d.caller.preferences()}\n\n${agent.minutes("above", remarks)}"), history, progress)?
+            agent.resume(d.caller.fit(claude_config(d.at.claude, "$SETTLING${d.caller.preferences()}\n\n${agent.minutes("above", remarks)}")), history, progress)?
         }
     }
 }

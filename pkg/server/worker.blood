@@ -36,6 +36,8 @@ enum Ask {
     Forget { id: i64 }
     Search { question: str, words: str }
     Read { document: str, from: i64 }
+    /// Both are JSON. See [[Brought]].
+    ChangeState { changes: str }
 }
 
 @derive(std.Json)

@@ -56,7 +56,7 @@ fn Desk.unusable_document_tools(d: Desk) -> Vec<str> { if d.caller.documents.is_
 fn answer(config: agent.Config, d: Desk, progress: agent.Progress, colleagues: Vec<agent.Colleague> = []) -> agent.Outcome
     needs { agent.Model, agent.Toolbox, agent.Events, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup } fails { agent.RunError }
 {
-    let personal = config.clone()
+    let personal = d.caller.fit(config)
     personal.system.push(d.caller.introduction())
     provide {
         agent.Model.Retry(agent.RetryPolicy {}),
@@ -72,6 +72,7 @@ fn answer(config: agent.Config, d: Desk, progress: agent.Progress, colleagues: V
         agent.Toolbox.Mcp(d.tools.server("data", d.tools.data)),
         agent.Toolbox.Skills(d.shelf.skills),
         agent.Toolbox.HandOver(colleagues),
+        agent.Toolbox.Brought(d.caller),
     } {
         agent.resume(personal, d.history, progress)?
     }
@@ -124,7 +125,7 @@ fn claude(d: Desk, models: Vec<str>, progress: agent.Progress, colleagues: Vec<a
 fn described(file: agent.files.AgentFile, d: Desk, progress: agent.Progress) -> agent.Outcome
     needs { agent.Events, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup } fails { agent.RunError }
 {
-    let config = file.config.clone()
+    let config = d.caller.fit(file.config)
     config.provider = "gcp.vertex_ai"
     config.system.push(d.caller.introduction())
     config.note_after_files = LANGUAGE_NOTE.clone()
@@ -144,6 +145,7 @@ fn described(file: agent.files.AgentFile, d: Desk, progress: agent.Progress) -> 
         agent.Toolbox.Mcp(d.server_of(file, 0)),
         agent.Toolbox.Mcp(d.server_of(file, 1)),
         agent.Toolbox.Mcp(d.server_of(file, 2)),
+        agent.Toolbox.Brought(d.caller),
     } {
         file.check_tools() catch { agent.files.BadFile { why, .. } => { std.sys.Stdio.eprintln("${file.name}: $why"); fail .UnknownAgent { name: file.name.clone() } } }
         if is_claude {

@@ -209,7 +209,7 @@ fn listed(found: Vec<Passage>, otherwise: str) -> Told {
 /// Does what a worker asked for, in the name of the run's user.
 fn serve_ask(ask: Ask, owner: str) -> Told needs { sql.Db, agent.models.Embeddings, std.sys.Stdio } fails { sql.Error } {
     match ask {
-        .Heard => Told {}
+        .Heard | .ChangeState { .. } => Told {}
         .Remember { fact } => {
             let short = fact.trim().replace("\0", "")
             if short.is_empty() || short.len() > LONGEST_FACT { return Told { problem: "A fact has to be between 1 and $LONGEST_FACT bytes long." } }
@@ -286,6 +286,7 @@ pub fn Caller.introduction(c: Caller) -> str {
         out.push("\n\nThe user has added these documents. Search them when a question may be about their content, and name the document you used:")
         for d in c.documents { out.push("\n- $d") }
     }
+    out.push(c.brought.introduction())
     out
 }
 
