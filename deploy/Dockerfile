@@ -21,6 +21,8 @@ RUN blood pkg fetch && blood build $APP.main --target x86_64-linux-gnu -o /out/s
 
 FROM debian:trixie-slim AS server
 COPY --from=build /out/server /usr/local/bin/server
+COPY apps/assistant/agents /srv/agents
+COPY apps/assistant/skills /srv/skills
 # Without these, the C library keeps the memory of every file that was sent, and a few rounds of big
 # ones end the server.
 ENV MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=262144 MALLOC_TRIM_THRESHOLD_=262144

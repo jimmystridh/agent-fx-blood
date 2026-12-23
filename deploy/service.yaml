@@ -38,9 +38,12 @@ spec:
         - {name: IAP_KEYS_URL, value: 'http://127.0.0.1:8081/iap/iap/verify/public_key-jwk'}
         - {name: GOOGLE_MODELS_URL, value: 'http://127.0.0.1:8081/model/v1/projects/PROJECT_ID/locations/eu'}
         - {name: GEMINI_MODEL, value: gemini-3.8-flash}
+        - {name: EMBEDDINGS_URL, value: 'http://127.0.0.1:8081/model/v1/projects/PROJECT_ID/locations/eu/publishers/google/models/gemini-embedding-2:batchEmbedContents'}
         # The first one answers. The others stand in while it isn't available, or when it refuses.
         - {name: CLAUDE_MODELS, value: 'claude-opus-5-6,claude-opus-5-5'}
         - {name: SONNET_MODELS, value: 'claude-sonnet-5-6,claude-sonnet-5-5'}
+        - {name: AGENTS_DIR, value: /srv/agents}
+        - {name: SKILLS_DIR, value: /srv/skills}
         - {name: DOCS_MCP_URL, value: 'http://127.0.0.1:8081/mcp/learn'}
         - {name: DATABASE_USER, value: blood-agents@PROJECT_ID.iam}
         - {name: DATABASE_NAME, value: agents}

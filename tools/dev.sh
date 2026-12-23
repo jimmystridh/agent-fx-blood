@@ -15,4 +15,6 @@ trap 'kill $gateway' EXIT INT TERM
 echo "open http://localhost:$port (the Google token lasts an hour)"
 DEV_USER=${DEV_USER:-you@example.com} SERVER_PORT=$server GOOGLE_TOKEN=$(gcloud auth print-access-token) \
 GOOGLE_MODELS_URL=http://127.0.0.1:$out/model/v1/projects/$PROJECT/locations/eu DOCS_MCP_URL=http://127.0.0.1:$out/mcp/learn \
+AGENTS_DIR=${AGENTS_DIR:-apps/assistant/agents} SKILLS_DIR=${SKILLS_DIR:-apps/assistant/skills} \
+EMBEDDINGS_URL=http://127.0.0.1:$out/model/v1/projects/$PROJECT/locations/eu/publishers/google/models/gemini-embedding-2:batchEmbedContents \
 DATABASE_HOST=${PGHOST:-127.0.0.1} DATABASE_PORT=${PGPORT:-5432} DATABASE_USER=${PGUSER:-agent} DATABASE_PASSWORD=${PGPASSWORD:-} DATABASE_NAME=${PGDATABASE:-agents} "$PROGRAM" "$@"
