@@ -456,9 +456,10 @@ def a_deployment_in_mid_answer_loses_nothing(database):
 
 def a_short_answer_finishes_during_shutdown(database):
     s = Server(database).ready()
-    _, stream = s.start(s.session(), "say " + "w " * 40)
-    next(stream); s.stop()
-    assert outcome(list(stream))["status"] == "completed"
+    _, stream = s.start(s.session(), "say " + "w " * 15)
+    first = next(e for e in stream if e["type"] == "text.delta"); s.stop()
+    rest = list(stream)
+    assert text([first] + rest).count("w") == 15 and outcome(rest) == {"status": "completed", "error": ""}, rest[-1:]
     assert s.process.wait(9) == 0
 
 def a_killed_workflow_repeats_nothing_that_finished(database):
