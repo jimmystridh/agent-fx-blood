@@ -1,0 +1,38 @@
+namespace agent.server
+
+@derive(Copy)
+pub enum Severity { Info, Warning, Error }
+
+/// What the server says about itself while it runs, for those who look after it. Never what was said
+/// in a conversation.
+pub struct LogEntry { severity: Severity = .Info, message: str, run: str = "", about: Vec<(str, str)> = [], counts: Vec<(str, u64)> = [] }
+
+pub shareable service Log { fn write(entry: LogEntry) }
+
+/// Lines to read in a terminal, or a JSON object a line. Google Cloud and Datadog find the severity,
+/// the time and the run's trace in those by themselves. `project` is the Google Cloud project that has
+/// the traces, or empty.
+pub layer Log.Lines(is_json: bool, project: str): Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn write(entry: LogEntry) { std.sys.Stdio.eprintln(if is_json { json_line(entry, project, std.sys.Clock.wall()) } else { plain_line(entry) }) }
+}
+
+fn plain_line(e: LogEntry) -> str {
+    let more: Vec<str> = []
+    if !e.run.is_empty() { more.push("run ${e.run}") }
+    for (name, value) in e.about { more.push("$name $value") }
+    for (name, value) in e.counts { more.push("$name $value") }
+    if more.is_empty() { e.message.clone() } else { "${e.message} (${std.text.join(more, ", ")})" }
+}
+
+fn json_line(e: LogEntry, project: str, now: std.time.Timestamp) -> str {
+    let severity = match e.severity { .Info => "INFO", .Warning => "WARNING", .Error => "ERROR" }
+    let fields: Vec<str> = ["\"time\":\"${std.time.format_datetime_utc(std.time.utc(now))}\"", "\"severity\":\"$severity\"", "\"message\":${std.json.encode(e.message)}"]
+    if !e.run.is_empty() {
+        fields.push("\"run\":${std.json.encode(e.run)}")
+        fields.push("\"trace_id\":${std.json.encode(e.run)}")
+        if !project.is_empty() { fields.push("\"logging.googleapis.com/trace\":${std.json.encode("projects/$project/traces/${e.run}")}") }
+    }
+    for (name, value) in e.about { fields.push("${std.json.encode(name)}:${std.json.encode(value)}") }
+    for (name, value) in e.counts { fields.push("${std.json.encode(name)}:$value") }
+    "{${std.text.join(fields, ",")}}"
+}

@@ -1,0 +1,13 @@
+namespace agent.server.log_tests
+
+const ENTRY: agent.server.LogEntry = agent.server.LogEntry { severity: .Error, message: "run failed: \"no\"\nreason", run: "ab12", about: [("agent", "Auto")], counts: [("duration_ms", 12)] }
+
+test "log lines are readable in a terminal and by machines" {
+    assert agent.server.plain_line(agent.server.LogEntry { message: "stopped" }) == "stopped"
+    assert agent.server.plain_line(agent.server.LogEntry { message: "run failed", run: "ab12", counts: [("attempt", 2)] }) == "run failed (run ab12, attempt 2)"
+    let line = agent.server.json_line(ENTRY, "p", std.time.parse_rfc3339("2026-12-23T10:11:12.5Z")?)
+    let read = std.json.Value.parse(line)?
+    assert !line.contains("\n") && read.get("severity")?.as_str() == .Some("ERROR") && read.get("message")?.as_str() == .Some("run failed: \"no\"\nreason")
+    assert read.get("logging.googleapis.com/trace")?.as_str() == .Some("projects/p/traces/ab12") && read.get("duration_ms")?.as_u64() == .Some(12) && read.get("agent")?.as_str() == .Some("Auto")
+    assert std.time.parse_rfc3339(read.get("time")?.as_str() ?? "")? == std.time.parse_rfc3339("2026-12-23T10:11:12.5Z")?
+}

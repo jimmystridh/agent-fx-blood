@@ -135,12 +135,12 @@ const SKETCH_BITS: u64 = 768
 const MOST_DIFFERENT: i64 = 322
 
 /// What a question means, or nothing if that can't be found out now. Then only its words count.
-fn meaning_of(question: str) -> str needs { agent.models.Embeddings, std.sys.Stdio } {
+fn meaning_of(question: str) -> str needs { agent.models.Embeddings, Log } {
     if question.trim().is_empty() { return "" }
     let found = try agent.models.Embeddings.embed([question.clone()], .Question, SKETCH_BITS)
     match found {
         .Ok(all) => if all.is_empty() { "" } else { sketch(all[0]) }
-        .Err(e) => { std.sys.Stdio.eprintln("a question's meaning wasn't found: $e"); "" }
+        .Err(e) => { Log.write(LogEntry { severity: .Error, message: "a question's meaning wasn't found: $e" }); "" }
     }
 }
 
@@ -207,7 +207,7 @@ fn listed(found: Vec<Passage>, otherwise: str) -> Told {
 }
 
 /// Does what a worker asked for, in the name of the run's user.
-fn serve_ask(ask: Ask, owner: str) -> Told needs { sql.Db, agent.models.Embeddings, std.sys.Stdio } fails { sql.Error } {
+fn serve_ask(ask: Ask, owner: str) -> Told needs { sql.Db, agent.models.Embeddings, Log } fails { sql.Error } {
     match ask {
         .Heard | .ChangeState { .. } => Told {}
         .Remember { fact } => {

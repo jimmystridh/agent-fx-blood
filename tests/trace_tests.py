@@ -7,7 +7,7 @@ against OpenTelemetry's own types. Needs the same Postgres settings as server_te
 
     uv run tests/trace_tests.py TESTBED_PROGRAM
 """
-import base64, collections, concurrent.futures, http.server, json, os, threading, time
+import base64, collections, concurrent.futures, datetime, http.server, json, os, threading, time
 from google.protobuf.json_format import ParseDict
 from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceRequest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
@@ -114,6 +114,38 @@ def failures_show_what_failed(database):
         assert not receiver.problems, receiver.problems
     finally: s.kill()
 
+def what_was_said_is_shown_if_wanted(database):
+    receiver = Receiver()
+    s = Server(database, TRACES_URL=receiver.url, TRACES_CONTENT="yes").ready()
+    try:
+        order = 'tools [["note_safely", {"path": "/tmp/shown-path", "line": "%s"}]]' % ("å" * 15000)
+        run, _ = asked(s, order); flow, _ = asked(s, "flow sea")
+        until(lambda: all(any(not x.get("parentSpanId") for x in receiver.of(r)) for r in (run, flow)), 15)
+        spans = receiver.of(run); said = lambda span, key: json.loads(attributes(span)[key])
+        [root] = [x for x in spans if not x.get("parentSpanId")]; tool = next(x for x in spans if x["name"].startswith("execute_tool"))
+        [question] = said(root, "gen_ai.input.messages"); [answer] = said(root, "gen_ai.output.messages")
+        assert question["role"] == "user" and question["parts"][0]["type"] == "text" and question["parts"][0]["content"].startswith(order[:60]) and question["parts"][0]["content"].endswith("å […]"), question
+        assert answer == {"role": "assistant", "parts": [{"type": "text", "content": "done"}]}, answer
+        chats = sorted((x for x in spans if x["name"].startswith("chat ")), key=lambda x: int(x["startTimeUnixNano"]))
+        [[call]] = [m["parts"] for m in said(chats[0], "gen_ai.output.messages")]; assert (call["type"], call["name"]) == ("tool_call", "note_safely") and said(chats[1], "gen_ai.output.messages") == [answer]
+        assert "/tmp/shown-path" in attributes(tool)["gen_ai.tool.call.arguments"] and attributes(tool)["gen_ai.tool.call.result"], attributes(tool)
+        assert sum("gen_ai.output.messages" in attributes(x) for x in receiver.of(flow) if x["name"].startswith("chat ")) == sum(x["name"].startswith("chat ") for x in receiver.of(flow)) > 1
+        assert not receiver.problems, receiver.problems
+    finally: s.kill()
+
+def the_log_is_for_machines_if_wanted(database):
+    s = Server(database, LOG_FORMAT="json", GOOGLE_CLOUD_PROJECT="somewhere", TRACES_URL="http://127.0.0.1:1/").ready()
+    try:
+        done, _ = asked(s, 'tools [["whoami", {}]]'); crash, _ = asked(s, 'tools [["crash", {}]]'); refused, _ = asked(s, "status 400")
+        read = lambda: [json.loads(l) for l in s.output().splitlines() if l.startswith("{")]
+        until(lambda: sum("duration_ms" in l for l in read()) == 3 and any("dropped" in l["message"] for l in read()), 15)
+    finally: s.kill()
+    of = lambda run: [l for l in read() if l.get("run") == run]
+    [one] = of(done); assert (one["severity"], one["message"], one["agent"], one["attempt"], one["input_tokens"]) == ("INFO", "run completed", "trouble", 1, 20) and one["logging.googleapis.com/trace"] == f"projects/somewhere/traces/{done}", one
+    assert [(l["severity"], l["message"]) for l in of(crash)] == [("WARNING", "a tool crashed"), ("INFO", "run completed")] and of(crash)[0]["tool"] == "crash", of(crash)
+    [bad] = of(refused); assert bad["severity"] == "ERROR" and bad["message"].startswith("run failed: ") and bad["problem"] == "failed", bad
+    assert all(datetime.datetime.fromisoformat(l["time"]).tzinfo for l in read()) and "whoami" not in "".join(l["message"] for l in read())
+
 def a_workflow_shows_its_steps(database):
     receiver = Receiver()
     s = Server(database, TRACES_URL=receiver.url).ready()
@@ -154,7 +186,7 @@ def a_bad_receiver_harms_nothing(database):
 
 def main():
     mock_model.start(MODEL_PORT)
-    tests = [runs_are_measured, a_run_becomes_one_trace, failures_show_what_failed, a_workflow_shows_its_steps, stopping_sends_the_last_traces, a_bad_receiver_harms_nothing]
+    tests = [what_was_said_is_shown_if_wanted, the_log_is_for_machines_if_wanted, runs_are_measured, a_run_becomes_one_trace, failures_show_what_failed, a_workflow_shows_its_steps, stopping_sends_the_last_traces, a_bad_receiver_harms_nothing]
     def attempt(i):
         database = f"agent_traces_{os.getpid()}_{i}"; psql(f"CREATE DATABASE {database}")
         try: return None, tests[i](database)

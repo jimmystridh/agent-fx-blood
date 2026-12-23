@@ -49,12 +49,14 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Misconfigured }
 pub fn run_app() -> u8 needs { Agents, std.sys.Host, std.tasks.Tasks, http.HostLookup } {
     let args = std.os.args()
     if args.len() > 0 && args[0] == "worker" { return work() }
-    let outcome = try start()
-    if outcome is .Err(Misconfigured { why }) { std.sys.Stdio.eprintln("can't start: $why"); return 1 }
+    provide { Log.Lines(setting("LOG_FORMAT", "text") == "json", setting("GOOGLE_CLOUD_PROJECT", "")) } {
+        let outcome = try start()
+        if outcome is .Err(Misconfigured { why }) { Log.write(LogEntry { severity: .Error, message: "can't start: $why" }); return 1 }
+    }
     0
 }
 
-fn start() needs { Agents, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+fn start() needs { Agents, Log, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     let config = Config.from_env()?
     if setting("TRACES_SIGN_IN", "") == "google" {
         provide { agent.models.Credentials.Google(setting("GOOGLE_TOKEN", "")) } { start_traced(move config)? }
@@ -63,7 +65,7 @@ fn start() needs { Agents, std.sys.Host, std.tasks.Tasks, http.HostLookup } fail
     }
 }
 
-fn start_traced(move config: Config) needs { Agents, agent.models.Credentials, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+fn start_traced(move config: Config) needs { Agents, Log, agent.models.Credentials, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     let url = setting("TRACES_URL", "")
     if url.is_empty() {
         provide { Traces.Off } { start_measured(move config)? }
@@ -72,7 +74,7 @@ fn start_traced(move config: Config) needs { Agents, agent.models.Credentials, s
     }
 }
 
-fn start_measured(move config: Config) needs { Agents, Traces, agent.models.Credentials, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+fn start_measured(move config: Config) needs { Agents, Log, Traces, agent.models.Credentials, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     let url = setting("METRICS_URL", "")
     if url.is_empty() { return start_signed_in(move config)? }
     provide { Traces.Measured(url, otel.resource_from_env()) } { start_signed_in(move config)? }
@@ -80,7 +82,7 @@ fn start_measured(move config: Config) needs { Agents, Traces, agent.models.Cred
 
 /// Documents are also searched by what they mean if there is an embedding model at `EMBEDDINGS_URL`:
 /// one of Google's, or `EMBEDDINGS_MODEL` in OpenAI's format.
-fn start_signed_in(move config: Config) needs { Agents, Traces, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+fn start_signed_in(move config: Config) needs { Agents, Log, Traces, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     let url = setting("EMBEDDINGS_URL", "")
     let model = setting("EMBEDDINGS_MODEL", "")
     if url.is_empty() {
@@ -92,7 +94,7 @@ fn start_signed_in(move config: Config) needs { Agents, Traces, std.sys.Host, st
     }
 }
 
-fn start_learned(move config: Config) needs { Agents, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+fn start_learned(move config: Config) needs { Agents, Log, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     if std.sys.Env.var("DEV_USER") is .Some(email) {
         if on_cloud_run() { fail Misconfigured { why: "DEV_USER turns sign-in off, so it isn't allowed on Cloud Run" } }
         provide { SignIn.Dev(email) } { serve(move config)? }
@@ -107,19 +109,19 @@ const STARTUP_ATTEMPTS: u64 = 30
 
 /// Creates missing tables. The database proxy starts at the same time as this server, so the first
 /// attempts may come too early.
-fn prepare(pool: sql.pg.Pool) needs { std.sys.Host } fails { Misconfigured } {
+fn prepare(pool: sql.pg.Pool) needs { Log, std.sys.Host } fails { Misconfigured } {
     for attempt in 1..=STARTUP_ATTEMPTS {
         provide { sql.pg.Pooled(pool) } {
             let made = try set_up_tables()
             if made is .Ok(_) { return }
-            if made is .Err(e) { std.sys.Stdio.eprintln("database not ready (attempt $attempt): $e") }
+            if made is .Err(e) { Log.write(LogEntry { severity: .Warning, message: "database not ready (attempt $attempt): $e" }) }
         }
         std.sys.Clock.sleep(std.time.millis(1000))
     }
     fail Misconfigured { why: "the database can't be used" }
 }
 
-pub fn serve(move config: Config) needs { Agents, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks } fails { Misconfigured } {
+pub fn serve(move config: Config) needs { Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks } fails { Misconfigured } {
     let program = std.sys.Process.self_path() catch { _ => fail Misconfigured { why: "the program can't find itself" } }
     let pool_config = sql.pg.PoolConfig { pg: config.database, max_size: config.database_connections, acquire_timeout_ms: 10000, test_on_checkout: true }
     let pool = sql.pg.Pool.open(pool_config) catch { e => fail Misconfigured { why: "database settings: $e" } }
@@ -132,10 +134,10 @@ pub fn serve(move config: Config) needs { Agents, SignIn, Traces, agent.models.E
     }
     defer api.release()
     let address = http.ServerConfig { port: config.port, config: http.Config { max_body: LARGEST_UPLOAD_BYTES } }
-    let (server, handle) = http.BoundServer.bind(address) catch { _ => fail Misconfigured { why: "port ${config.port} can't be used" } }
-    let desk = Desk { program, limits: config.limits, handle: move handle, jobs: std.sync.Channel.new(1024), memory: std.sync.Semaphore.new(BYTES_IN_RUNS) }
+    let (server, handle) = http.BoundServer.bind(address) catch { e => fail Misconfigured { why: "port ${config.port} can't be used: ${e.kind.message()}" } }
+    let desk = Desk { program, limits: config.limits, handle: move handle, jobs: std.sync.Channel.new(1024), memory: std.sync.Semaphore.new(BYTES_IN_RUNS), traces_content: setting("TRACES_CONTENT", "no") == "yes" }
     defer desk.release()
-    std.sys.Stdio.eprintln("listening on port ${config.port}")
+    Log.write(LogEntry { message: "listening on port ${config.port}" })
     provide { Hub.Memory } {
         provide { Api(desk.jobs, pool, Agents.list()), http.SseHub.None } {
             scope {
@@ -148,7 +150,7 @@ pub fn serve(move config: Config) needs { Agents, SignIn, Traces, agent.models.E
                 provide { http.WorkerLane.FromPool(api) } {
                     provide { Front, http.Ticker.None, http.PipeLane.None } {
                         let ran: Option<()> = try { server.run_on_signals(term)? }
-                        std.sys.Stdio.eprintln(if ran.is_some() { "no longer listening" } else { "the server failed" })
+                        Log.write(if ran.is_some() { LogEntry { message: "no longer listening" } } else { LogEntry { severity: .Error, message: "the server failed" } })
                     }
                 }
                 std.sync.Channel.close(desk.jobs)
@@ -158,5 +160,5 @@ pub fn serve(move config: Config) needs { Agents, SignIn, Traces, agent.models.E
             }
         }
     }
-    std.sys.Stdio.eprintln("stopped")
+    Log.write(LogEntry { message: "stopped" })
 }

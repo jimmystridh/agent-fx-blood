@@ -10,7 +10,8 @@ const LEASE_MARGIN_MS: u64 = 2000
 
 /// Everything a task needs to run agents on this instance. `memory` has a permit for each byte of
 /// [[BYTES_IN_RUNS]].
-struct Desk { program: str, limits: Limits, handle: http.ServerHandle, jobs: std.sync.Channel<str>, memory: std.sync.Semaphore }
+/// `traces_content` is whether traces also show what was said.
+struct Desk { program: str, limits: Limits, handle: http.ServerHandle, jobs: std.sync.Channel<str>, memory: std.sync.Semaphore, traces_content: bool }
 
 fn Desk.release(move desk: Desk) {
     let Desk { handle, jobs, .. } = move desk
@@ -19,7 +20,7 @@ fn Desk.release(move desk: Desk) {
 }
 
 /// A tool call that has started but not finished.
-struct OpenCall { step: str, id: str, since: u64 }
+struct OpenCall { step: str, id: str, name: str, since: u64 }
 
 /// The one place a run's events are written, by the instance that holds its lease.
 ///
@@ -97,7 +98,7 @@ fn RunLog.has_room_for(mut log: RunLog, heard: [agent.Message], desk: Desk) -> b
 }
 
 /// Answers the worker, unless there is no room for the answer. Then the run has to wait, and hears it later.
-fn RunLog.tell(mut log: RunLog, ask: Ask, desk: Desk) -> Option<Told> needs { sql.Db, Hub, std.sys.Clock, std.sys.Stdio, agent.models.Embeddings } fails { sql.Error } {
+fn RunLog.tell(mut log: RunLog, ask: Ask, desk: Desk) -> Option<Told> needs { sql.Db, Hub, std.sys.Clock, Log, agent.models.Embeddings } fails { sql.Error } {
     if ask is .ChangeState { changes } { return .Some(log.change_state(changes)?) }
     if !(ask is .Heard) { return .Some(insist(log.lease_until, { => try serve_ask(ask, log.owner) })?) }
     let heard = insist(log.lease_until, { => try said_in(log.run) })?
@@ -170,7 +171,7 @@ fn RunLog.record(mut log: RunLog, step: str, event: agent.Event, at: u64) -> boo
             return true
         }
         .ModelAsked { .. } => return true
-        .ToolStarted { id, .. } => log.open.push(OpenCall { step: step.clone(), id: id.clone(), since: now_ms() })
+        .ToolStarted { id, name, .. } => log.open.push(OpenCall { step: step.clone(), id: id.clone(), name: name.clone(), since: now_ms() })
         .ToolFinished { id, .. } => log.open.retain({ c => !(c.id == id && c.step == step) })
         _ => {}
     }
@@ -213,7 +214,7 @@ fn take_lines(mut input: std.bytes.Bytes) -> Option<str> {
 
 /// Follows the worker until its output ends or it has to be stopped.
 fn follow(mut child: std.sys.PipeChild, mut log: RunLog, desk: Desk) -> Ending
-    needs { sql.Db, Hub, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, agent.models.Embeddings } fails { sql.Error }
+    needs { sql.Db, Hub, std.sys.Process, std.sys.Clock, std.sys.Random, Log, agent.models.Embeddings } fails { sql.Error }
 {
     let renewed = now_ms()
     let give_back_at: Option<u64> = .None
@@ -273,7 +274,7 @@ fn hand_over(mut child: std.sys.PipeChild, move job: str) -> bool needs { std.sy
     given.is_ok()
 }
 
-fn supervise(move job: str, mut log: RunLog, desk: Desk) -> Ending needs { sql.Db, Hub, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, agent.models.Embeddings } fails { sql.Error } {
+fn supervise(move job: str, mut log: RunLog, desk: Desk) -> Ending needs { sql.Db, Hub, std.sys.Process, std.sys.Clock, std.sys.Random, Log, agent.models.Embeddings } fails { sql.Error } {
     let command = std.sys.command(desk.program)
     std.sys.arg(mut command, "worker")
     command.stderr = .Inherit
@@ -289,18 +290,18 @@ fn supervise(move job: str, mut log: RunLog, desk: Desk) -> Ending needs { sql.D
 }
 
 /// `held` is what the run has taken of the desk's memory, which may grow.
-fn run_one(run: str, desk: Desk, mut held: u64) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, agent.models.Embeddings } fails { sql.Error } {
+fn run_one(run: str, desk: Desk, mut held: u64) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random, Log, agent.models.Embeddings } fails { sql.Error } {
     let lease_until = now_ms() + LEASE_MS
     let .Some(claimed) = (claim(run) catch { sql.Error.Busy => claim(run)?, _ => ? }) else { return }
     let events = insist(lease_until, { => try events_after(run, 0) })?
     let ids = otel.IdGenerator.from_random() catch { std.os.Errno { .. } => otel.IdGenerator.seeded(wall_ns()) }
-    let log = RunLog { run: run.clone(), owner: claimed.owner.clone(), epoch: claimed.epoch, held, seq: if events.is_empty() { 0 } else { events[events.len() - 1].seq }, began: now_ms(), lease_until, trace: RunTrace.begin(run, claimed, move ids, wall_ns()), state: state_in(events, brought_by(claimed).state) }
+    let log = RunLog { run: run.clone(), owner: claimed.owner.clone(), epoch: claimed.epoch, held, seq: if events.is_empty() { 0 } else { events[events.len() - 1].seq }, began: now_ms(), lease_until, trace: RunTrace.begin(run, claimed, if desk.traces_content { questions_in(events) } else { .None }, move ids, wall_ns()), state: state_in(events, brought_by(claimed).state) }
     let done = try run_claimed(run, claimed, mut log, desk)
     held = log.held
     done?
 }
 
-fn run_claimed(run: str, claimed: Claim, mut log: RunLog, desk: Desk) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, agent.models.Embeddings } fails { sql.Error } {
+fn run_claimed(run: str, claimed: Claim, mut log: RunLog, desk: Desk) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random, Log, agent.models.Embeddings } fails { sql.Error } {
     if claimed.cancel || claimed.takeovers > desk.limits.takeovers {
         if claimed.agent == READER { shelve(claimed.session, claimed.owner, "", "failed")?; return }
         let _ = if claimed.cancel { log.finish("cancelled", "")? } else { log.finish("failed", "The run was interrupted too many times.")? }
@@ -326,6 +327,7 @@ fn run_claimed(run: str, claimed: Claim, mut log: RunLog, desk: Desk) needs { sq
     }
     let problem = match ending { .Completed => "", .Failed { .. } => "failed", .Crashed { .. } => "crashed", .Stuck { .. } => "timeout", .Cancelled => "cancelled", .LostToAnother => "taken_over", .GivenBack => "handed_over" }
     Traces.keep(log.trace.end(problem, wall_ns()))
+    log.report(claimed.agent, problem, ending)
     if claimed.agent == READER && (ending is .Failed { .. } | .Crashed { .. } | .Stuck { .. } | .Cancelled) { shelve(claimed.session, claimed.owner, "", "failed")?; return }
     match ending {
         .Completed => {}
@@ -335,6 +337,22 @@ fn run_claimed(run: str, claimed: Claim, mut log: RunLog, desk: Desk) needs { sq
         .LostToAnother => if run_exists(run)? { Hub.moved(run) } else { Hub.gone(run) }
         .GivenBack => { let _ = log.flush()?; give_back(run, claimed.epoch)?; Hub.moved(run) }
     }
+}
+
+/// Tells those who look after the server how the run went, without anything that was said in it.
+fn RunLog.report(log: RunLog, who: str, problem: str, ending: Ending) needs { Log, std.sys.Clock } {
+    let (severity, message): (Severity, str) = match ending {
+        .Completed => (.Info, "run completed")
+        .Failed { why } | .Crashed { why } => (.Error, "run failed: $why")
+        .Stuck { .. } => (.Error, "run failed: its tools kept taking too long")
+        .Cancelled => (.Info, "run cancelled")
+        .LostToAnother => (.Warning, "run taken over by another instance")
+        .GivenBack => (.Info, "run handed over to another instance")
+    }
+    let about: Vec<(str, str)> = [("agent", who.clone())]
+    if !problem.is_empty() { about.push(("problem", problem.clone())) }
+    let used = log.trace.usage
+    Log.write(LogEntry { severity, message, run: log.run.clone(), about, counts: [("attempt", log.epoch.to_u64()), ("duration_ms", now_ms() - log.began), ("input_tokens", used.input_tokens), ("output_tokens", used.output_tokens)] })
 }
 
 /// How often the [[READER]] may answer before a document counts as too long.
@@ -364,12 +382,13 @@ fn job_for(run: str, claimed: Claim, lease_until: u64) -> str needs { sql.Db, st
 
 /// After a worker died in the middle of tool calls, answers them with an error, so that a new worker
 /// can go on from there. False if another instance has the run now.
-fn RunLog.repair(mut log: RunLog, ending: Ending) -> bool needs { sql.Db, Hub, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+fn RunLog.repair(mut log: RunLog, ending: Ending) -> bool needs { sql.Db, Hub, Log, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let blamed = log.open.clone()
     for c in blamed {
         if ending is .Stuck { why: id } && c.id != id { continue }
         let (what, problem) = if ending is .Stuck { .. } { ("The tool took too long and was stopped.", "timeout") } else { ("The tool crashed.", "crashed") }
-        log.trace.end_tool(c.step, c.id, problem, wall_ns())
+        log.trace.end_tool(c.step, c.id, problem, "", wall_ns())
+        Log.write(LogEntry { severity: .Warning, message: if problem == "timeout" { "a tool took too long" } else { "a tool crashed" }, run: log.run.clone(), about: [("tool", c.name.clone())] })
         if !log.record(c.step, .ToolFinished { id: c.id.clone(), content: "$what It isn't known whether it took effect.", is_error: true }, wall_ns())? { return false }
     }
     log.open.clear()
@@ -385,7 +404,7 @@ const HEAVY_BYTES: u64 = 1000000
 
 /// Leaves the run queued if other runs take up the memory it needs. [[keep_house]] tries
 /// again, or another instance does.
-fn run_if_light_enough(run: str, desk: Desk) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, agent.models.Embeddings } fails { sql.Error } {
+fn run_if_light_enough(run: str, desk: Desk) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random, Log, agent.models.Embeddings } fails { sql.Error } {
     let held = std.num.min(weight_of(run)?, BYTES_IN_RUNS)
     if !desk.memory.try_acquire(held) { return }
     let done = try run_one(run, desk, mut held)
@@ -396,14 +415,14 @@ fn run_if_light_enough(run: str, desk: Desk) needs { sql.Db, Hub, Traces, std.sy
 
 /// Runs queued agents until the job channel closes.
 fn run_queued(desk: Desk, pool: sql.pg.Pool)
-    needs { Hub, Traces, agent.models.Embeddings, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    needs { Hub, Traces, agent.models.Embeddings, std.sys.Process, std.sys.Clock, Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
     provide { sql.pg.Pooled(pool) } {
         while (try desk.jobs.recv()) is .Ok(run) {
             if desk.handle.is_stopping() { continue }
             let done = try run_if_light_enough(run, desk)
             if done is .Err(e) {
-                std.sys.Stdio.eprintln("run $run: database error: $e")
+                Log.write(LogEntry { severity: .Error, message: "database error: $e", run: run.clone() })
                 Hub.moved(run)
             }
             desk.handle.wake()
@@ -431,7 +450,7 @@ const LEARN_AFTER_FAILURE_TICKS: u64 = 120
 /// Finds what documents' passages mean until the job channel closes, apart from everything else since
 /// the model may be slow. Two instances may both do the same passages, which only costs time.
 fn learn_meanings(jobs: std.sync.Channel<str>, pool: sql.pg.Pool)
-    needs { agent.models.Embeddings, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    needs { agent.models.Embeddings, std.sys.Clock, Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
     provide { sql.pg.Pooled(pool) } {
         let wait: u64 = 0
@@ -442,8 +461,8 @@ fn learn_meanings(jobs: std.sync.Channel<str>, pool: sql.pg.Pool)
                 .Ok(.Some) => {}
                 .Ok(.Nothing) => wait = LEARN_EVERY_TICKS
                 .Ok(.NoModel) => return
-                .Ok(.NotNow { why }) => { std.sys.Stdio.eprintln("reading documents for their meaning: $why"); wait = LEARN_AFTER_FAILURE_TICKS }
-                .Err(e) => { std.sys.Stdio.eprintln("reading documents for their meaning: database error: $e"); wait = LEARN_AFTER_FAILURE_TICKS }
+                .Ok(.NotNow { why }) => { Log.write(LogEntry { severity: .Error, message: "reading documents for their meaning: $why" }); wait = LEARN_AFTER_FAILURE_TICKS }
+                .Err(e) => { Log.write(LogEntry { severity: .Error, message: "reading documents for their meaning: database error: $e" }); wait = LEARN_AFTER_FAILURE_TICKS }
             }
         }
     }
@@ -451,7 +470,7 @@ fn learn_meanings(jobs: std.sync.Channel<str>, pool: sql.pg.Pool)
 
 /// Finds runs that wait for an instance, and feeds viewers of runs that other instances have.
 fn keep_house(desk: Desk, pool: sql.pg.Pool)
-    needs { Hub, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    needs { Hub, std.sys.Clock, Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
     provide { sql.pg.Pooled(pool) } {
         let tick: u64 = 0
@@ -464,18 +483,18 @@ fn keep_house(desk: Desk, pool: sql.pg.Pool)
                     for run in claimable(desk.limits.active_runs)? { let _ = desk.jobs.try_send(run.clone()) }
                 }
             }
-            if done is .Err(e) { std.sys.Stdio.eprintln("housekeeping: database error: $e") }
+            if done is .Err(e) { Log.write(LogEntry { severity: .Error, message: "housekeeping: database error: $e" }) }
             if tick % 30 == 29 {
                 Hub.ping()
                 let checked: Result<(), sql.Error> = try { for l in Hub.lagging() { if !run_exists(l.run)? { Hub.gone(l.run) } } }
-                if checked is .Err(e) { std.sys.Stdio.eprintln("housekeeping: database error: $e") }
+                if checked is .Err(e) { Log.write(LogEntry { severity: .Error, message: "housekeeping: database error: $e" }) }
             }
             if tick % FORGET_EVERY_TICKS == 0 {
                 let forgotten: Result<(), sql.Error> = try {
                     let _ = forget_older_than(1, BRIEF)?
                     if desk.limits.keep_days > 0 { let _ = forget_older_than(desk.limits.keep_days)? }
                 }
-                if forgotten is .Err(e) { std.sys.Stdio.eprintln("deleting old conversations: database error: $e") }
+                if forgotten is .Err(e) { Log.write(LogEntry { severity: .Error, message: "deleting old conversations: database error: $e" }) }
             }
             desk.handle.wake()
             tick += 1

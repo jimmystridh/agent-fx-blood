@@ -255,12 +255,12 @@ fn problem(status: u16, code: str, message: str) -> http.Outcome { .Reply(http.R
 
 /// Answers requests that need the database, on the server's small pool of blocking workers.
 layer Api(jobs: std.sync.Channel<str>, pool: sql.pg.Pool, agents: Vec<AgentInfo>): http.WorkerHandler
-    needs { Hub, SignIn, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { Hub, SignIn, Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let caller = SignIn.caller(req.header("x-goog-iap-jwt-assertion")) catch {
             Denied { why } => {
-                std.sys.Stdio.eprintln("sign-in refused: $why")
+                Log.write(LogEntry { severity: .Warning, message: "sign-in refused: $why" })
                 return problem(401, "not_signed_in", "Sign in to use this service.")
             }
         }
@@ -268,7 +268,7 @@ layer Api(jobs: std.sync.Channel<str>, pool: sql.pg.Pool, agents: Vec<AgentInfo>
             let answered = try answer(meta, req, caller, jobs, agents)
             match answered {
                 .Ok(outcome) => return move outcome
-                .Err(e) => std.sys.Stdio.eprintln("request failed: database error: $e")
+                .Err(e) => Log.write(LogEntry { severity: .Error, message: "request failed: database error: $e" })
             }
         }
         problem(503, "unavailable", "The database can't be reached. Try again in a moment.")

@@ -96,7 +96,7 @@ fn new_tally() -> std.sync.Shared<std.sync.Mutex<Tally>> needs { std.sys.Clock }
 /// Measures how long models, tools and whole runs take and how many tokens they use, from the traces
 /// on their way to the layer below. Sent as OTLP JSON to `url`, like [[Traces.Otlp]].
 pub layer Traces.Measured(url: str, resource: otel.Resource): Traces
-    needs { Traces, agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup }
+    needs { Traces, agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, Log, http.HostLookup }
 {
     let tally: std.sync.Shared<std.sync.Mutex<Tally>> = new_tally()
 
@@ -110,6 +110,6 @@ pub layer Traces.Measured(url: str, resource: otel.Resource): Traces
         let due = std.sync.Shared.with_mutex(tally, { mut t => std.mem.replace(mut t, Tally { since: now }) })
         if due.series.is_empty() { return }
         let sent = try send_json(url, due.encode(resource, now), LONGEST_METRICS_SEND_MS)
-        if sent is .Err(Untraced { why }) { std.sys.Stdio.eprintln("metrics: a few seconds of them dropped: $why") }
+        if sent is .Err(Untraced { why }) { Log.write(LogEntry { severity: .Error, message: "metrics: a few seconds of them dropped: $why" }) }
     }
 }
