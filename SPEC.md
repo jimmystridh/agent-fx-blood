@@ -1,13 +1,8 @@
 # agent-fx-blood: a Blood-native agent library
 
-Status: draft 7, 2026-12-23. M0 to M4 are built; GitHub, BigQuery and tracing wait for keys and decisions (section 9). The packages are called `agent`. Checked against Blood 0.0.19 on macOS arm64 and Linux.
+Status: draft 8, 2026-12-23. M0 to M5 are built; GitHub, BigQuery, tracing and metrics wait for keys and decisions (section 9). The packages are called `agent`. Checked against Blood 0.0.19 on macOS arm64 and Linux.
 
-**Changed since draft 4:** all four model APIs, MCP servers, tracing and workflows are built. Four things turned out differently from the plan:
-
-- MCP servers are reached over HTTP through the gateway where a hosted one exists, so the image doesn't have to contain them.
-- Workflow steps are saved as events, so there is no table for them.
-- A tool that crashes or hangs no longer ends the run. The model is told, and a new worker goes on.
-- Tracing is in the server instead of a middleware layer, so traces survive a worker's crash.
+**New since draft 7:** files, web search, shortening long conversations, memory, search in documents, messages during a run, handing over and discussing, A2A, AG-UI and MCP, metrics and evaluation.
 
 ## 1. Goal
 
@@ -18,6 +13,7 @@ A Blood library for running AI agents on a server, used by colleagues as an inte
 - remembers conversations
 - runs multi-step workflows that resume after a failure or a deployment
 - survives a crash in any single tool or agent
+- can be used by other programs over A2A, AG-UI and MCP
 
 **Not goals:** compatibility with Microsoft Agent Framework's Python or .NET API ([what it has and this doesn't](docs/agent-framework.md)), customer-facing production use, loading plugins at runtime, or a human approval step.
 
@@ -265,6 +261,25 @@ How each was tested:
 
 Each worker fetches its own token when it first needs one, and renews it two minutes before it expires.
 
+### 4.10 Files and web search (**built**)
+
+- `Part.File` holds an image, a PDF or a text in base64. Every model layer sends images and PDFs in its provider's format, and texts as text. Events are saved without the contents, which are stored once for each conversation.
+- `Config.web_search` lets the provider search the web while it answers. It works with Gemini and, tested only against a stand-in, with OpenAI's Responses. Gemini uses Web Grounding for Enterprise, which Google says doesn't log customer data. Claude's search on Google Cloud needs the organisation's permission, so it isn't used.
+- The pages come back as `Part.Sources`, with the places in the text that they support. Google requires its search suggestions to be shown as they are. They are HTML from outside, so they get a page of their own in a sandboxed frame.
+
+### 4.11 Long conversations (**built**)
+
+When a conversation has grown beyond `Config.shorten_above` (100,000 tokens, measured from the model's own counts), the model summarises all but its latest part, and the summary is saved as an event. The model sees the summary from then on; the user still sees everything.
+
+### 4.12 Several agents (**built**)
+
+- `agent.team` runs one agent that may hand the conversation over to a colleague, through a tool that `Toolbox.HandOver` adds. The one who took over answers the next question too.
+- `agent.discuss` lets agents take turns, in saved steps, with a function that decides who speaks next.
+
+### 4.13 Evaluation (**built**)
+
+`agent.eval.evaluate` asks an agent a list of questions, each several times, and checks every answer: words it must or mustn't have, tools it must or mustn't use and with what arguments, time and tokens, and anything else through another model as the judge. The judge gives its reason before its decision. The assistant's own cases are in `evals/assistant.json`.
+
 ## 5. Server
 
 ### 5.1 Cloud Run settings
@@ -277,7 +292,7 @@ These are in `deploy/service.yaml`. `deploy/deploy.sh` builds, pushes and deploy
 | Image | `linux/amd64` | Required by Cloud Run |
 | Billing | Instance-based | Runs continue after a browser disconnects, so the CPU must stay on |
 | Instances | 1 to 3 | At least one must be running to pick up interrupted runs. The small database allows 25 connections. |
-| Server container | 1 CPU, 1 GiB | Raise it if an MCP server is ever started as a child process |
+| Server container | 1 CPU, 1 GiB | Eight people sending 9 MB files at once need 453 MB. The image sets three limits for the C library's allocator, without which the same test ran out of memory. Raise it if an MCP server is ever started as a child process. |
 | Gateway and database proxy | 0.2 CPU, 256 MiB each | |
 | Concurrency | 80 requests | More than the 50 active runs, to leave room for reconnects |
 | Request timeout | 20 min | Must be longer than the 15-minute run limit. The default is 5. |
@@ -304,11 +319,19 @@ Access is a list of people or a Google group with the role "IAP-secured Web App 
 | `POST /v1/sessions` | New session ID |
 | `GET /v1/sessions/{id}` | Session with its messages |
 | `GET /v1/sessions/{id}/runs?before=RUN` | Its latest runs with their events, about 4 MB at a time, to show them again. `earlier` says whether there are more, and `before` asks for those before a run. |
-| `DELETE /v1/sessions/{id}` | Delete the conversation at once |
-| `POST /v1/sessions/{id}/runs` with `{agent, input}` | SSE stream of the run |
+| `DELETE /v1/sessions/{id}` | Delete the conversation and its files at once |
+| `POST /v1/sessions/{id}/runs` with `{agent, input, files}` | SSE stream of the run |
+| `GET /v1/files/{id}` | A file that was sent |
+| `POST /v1/runs/{id}/messages` | Say something more while the run goes on. The model reads it before its next turn. 409 if the run is over. |
+| `GET /v1/runs/{id}/suggestions` | Google's search suggestions, as a page for a sandboxed frame |
 | `GET /v1/runs/{id}/events?after=N` | Reconnect to a run, on any instance |
 | `POST /v1/runs/{id}/resume` | Continue a failed or cancelled run, if it is the latest one. SSE stream. |
 | `DELETE /v1/runs/{id}` | Cancel: at once on the instance that has the run, and within 5 seconds through another |
+| `GET /v1/facts`, `DELETE /v1/facts/{id}` | What the user asked it to remember |
+| `GET /v1/documents`, `POST /v1/documents`, `DELETE /v1/documents/{id}` | The user's documents |
+| `POST /a2a/{agent}`, `GET /a2a/{agent}/.well-known/agent-card.json` | A2A (section 5.11) |
+| `POST /ag-ui/{agent}` | AG-UI |
+| `POST /mcp` | MCP |
 | `GET /health` | Liveness |
 
 - A session belongs to one user. Other users get 404.
@@ -362,9 +385,13 @@ On SIGTERM, Cloud Run allows 10 seconds. The server stops taking requests and le
 | Model turns per run | 20 | Run `failed` |
 | Takeovers per run | 3 | Run `failed` |
 | One event line | 1 MiB | Run `failed` |
+| Files of runs in progress, per instance | 32 MB in base64 | Run waits as `queued` |
+| Files in a message, and in a conversation | 5, and 18 MB in base64 | 400 |
+| Facts and documents per user | 100 of 500 bytes, and 200 | Refused |
 | Database connections per instance | 3 | Tasks wait |
 | Unread events per viewer | 4 MiB | Viewer disconnected; it can reconnect |
-| Message from a user | 256 KiB | 413 |
+| Request with files | 14 MB | 413 |
+| Other messages from a user | 256 KiB | 413 |
 
 ### 5.8 Storage
 
@@ -381,7 +408,13 @@ CREATE TABLE events(run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, seq
 
 The Cloud SQL proxy container handles encryption and signs in as the service account, so there is no database password. `body` is text, not `JSONB`, so that events are stored exactly as they were sent. Conversations are deleted 90 days after they were last used (`KEEP_DAYS`; 0 keeps them).
 
-### 5.9 Tracing (**built**, off)
+There are also `said` (messages during a run), `files`, `facts`, `documents`, `passages` and `schema_is`. The last holds a hash of the schema: an instance that starts changes the tables only if the hash differs, since even `ADD COLUMN IF NOT EXISTS` locks a whole table and could stop runs of the instance before it.
+
+Facts and documents are kept until the user deletes them.
+
+**Search in documents** uses Postgres's own text search, on passages of up to 1,400 bytes that carry their heading. Words are matched by their stem in Swedish and English, and long words also by their beginning. There are no embeddings: the embedding models tried weren't available in the EU location. PDFs are read once, by Gemini, when they are added.
+
+### 5.9 Tracing and metrics (**built**, off)
 
 One trace per run, with the run's ID as the trace ID. It has spans for the run, each step, each model call and each tool call, named after OpenTelemetry's conventions for generative AI. The server makes them from the workers' events, so a crashed worker still leaves a complete trace. Token counts and the time to the first words are included. Questions, answers, tool arguments and results are never included.
 
@@ -394,6 +427,8 @@ They are sent as OTLP over HTTP to `TRACES_URL` through the gateway, which has a
 
 A receiver that is slow or down never delays a run: traces that can't be delivered are dropped.
 
+**Metrics** are made from the finished traces and sent to `METRICS_URL`: `gen_ai.client.operation.duration` for models, tools and whole runs, and `gen_ai.client.token.usage`, with the buckets that OpenTelemetry advises. Agent Framework uses the same names. Each request holds only what is new (delta temporality), because Datadog drops running totals without an error. The gateway has a route to Datadog EU.
+
 ### 5.10 Chat page (**built**)
 
 Plain HTML, CSS and JavaScript in `pkg/server/web`, without a build step or anything from other sites. `tools/embed_page.py` puts it into the program.
@@ -403,6 +438,18 @@ Plain HTML, CSS and JavaScript in `pkg/server/web`, without a build step or anyt
 - It follows an answer to its end, unless the reader has scrolled up. Long conversations open at their latest part, with a button for what came before.
 - An old conversation is drawn from its events by the same code as a live one, so both look the same.
 - Answers are Markdown. The page builds elements and text nodes from it and never parses HTML, so nothing a model writes can become markup. Links must be `http`, `https` or `mailto`.
+
+### 5.11 Other protocols (**built**)
+
+Three translators turn a run's events into another protocol's, so all runs share the same workers, storage and sign-in.
+
+| Protocol | What it reaches | Left out |
+|---|---|---|
+| A2A 1.0 (JSON-RPC and SSE) | A run is a task, and a `contextId` is a conversation. A message to a running task is added to it. | Push notifications, listing tasks, files by address |
+| AG-UI 1.0 | A thread is a conversation. The first request may bring what was said before. | Tools and state in the page |
+| MCP, with and without a handshake | Each agent is a tool that takes a question and, to go on, a conversation. Steps and tool calls are reported as progress. | Everything but tools |
+
+A client is let in by the same sign-in as a person. On Cloud Run, a program needs an identity on IAP's allowlist, such as a service account. That hasn't been tried.
 
 ## 6. Failures
 
@@ -425,7 +472,8 @@ Plain HTML, CSS and JavaScript in `pkg/server/web`, without a build step or anyt
 - Tools that change data must check the rights of the user in `Caller`. With no approval step, this is the only check.
 - Tools that fetch a URL chosen by the model must not reach `localhost` or the metadata server. Blood's HTTP client blocks private addresses by default; only the library's own calls turn that off.
 - Keys for GitHub, Datadog, OpenAI and Anthropic are given only to the gateway. Workers use them through it and never see them. Hostile code in a worker could still fetch them as the service account.
-- What MCP tools and web pages return can contain instructions meant for the model. Agents are told to ignore them, but that isn't a guarantee. Don't give an agent that reads outside text a tool that changes data.
+- Facts and documents belong to one user, and only the server reads them, with that user's ID. A worker can ask for its own user's only.
+- What files, MCP tools and web pages say can contain instructions meant for the model. Agents are told to ignore them, but that isn't a guarantee. Don't give an agent that reads outside text a tool that changes data.
 - Google tokens and Entra tokens do enter the Blood process. They last about an hour, and are never logged, saved or put in traces.
 - Maps with keys from users or models use `std.SecureMap`, because the default map can be slowed down with chosen keys.
 
@@ -438,7 +486,8 @@ Plain HTML, CSS and JavaScript in `pkg/server/web`, without a build step or anyt
 - A load test runs 100 concurrent runs in a container with 2 CPUs. It fails if any run is lost, or if the 99th-percentile relay delay passes 100 ms.
 - Browser tests (`tests/page_tests.py`) use the chat page in a real Chrome: hostile Markdown, lost connections, stopping, continuing, reloading and small screens.
 - MCP tests run against servers built with the old and the new official Python SDK, and against one that misbehaves.
-- Trace tests check every trace against OpenTelemetry's own types.
+- Trace tests check every trace and metric against OpenTelemetry's own types.
+- Protocol tests (`tests/protocol_tests.py`) use the official A2A, AG-UI and MCP clients, and Agent Framework's own for each.
 - `tools/test.sh` runs everything. The CI workflow runs it on Linux x86-64.
 
 ## 9. Milestones
@@ -450,6 +499,7 @@ Plain HTML, CSS and JavaScript in `pkg/server/web`, without a build step or anyt
 | M2 **done** | Anthropic, OpenAI Responses, Azure with Entra | The same agent gives a tool-using answer on all four APIs |
 | M3 built, waiting for keys | MCP client and tracing | The GitHub and BigQuery servers work unchanged, and one Datadog trace shows the whole run |
 | M4 **done** | Workflows | A workflow killed halfway resumes without repeating finished steps |
+| M5 **done** | The biggest gaps to Agent Framework | Its own clients can use the agents, and the assistant passes its evaluation |
 
 M1 comes before the other providers because it tests the riskiest assumptions: IAP, Cloud Run and moving runs between instances.
 

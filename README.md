@@ -4,9 +4,12 @@ Run AI agents on a server, in [Blood](https://github.com/anomalyco/blood).
 
 - **Tools are ordinary services.** A derive turns a Blood service into tools, with their JSON Schema.
 - **Many models, one interface.** Gemini, Claude, OpenAI, Azure, and anything that speaks Chat Completions, such as Ollama. A conversation can change model halfway, and another model can step in when one fails.
+- **Files and web search.** Images, PDFs and text go to the model, and Gemini's answers link to the pages they came from.
 - **MCP servers** over HTTP or as child processes.
-- **Workflows that survive restarts.** They are plain code with saved steps.
-- **A server** with sign-in, a chat page, saved conversations and traces. Each run has its own process, so a tool that crashes or hangs hurts nobody else, and a deployment in the middle of an answer loses nothing.
+- **Workflows that survive restarts.** They are plain code with saved steps. Agents can also hand over to each other or discuss a question.
+- **A server** with sign-in, a chat page, saved conversations, memory, search in your own documents, traces and metrics. Each run has its own process, so a tool that crashes or hangs hurts nobody else, and a deployment in the middle of an answer loses nothing.
+- **Open protocols.** Other programs reach the same agents over A2A, AG-UI or MCP, Microsoft Agent Framework among them.
+- **Evaluation.** Ask an agent a list of questions several times, and check the answers with rules or with another model.
 
 It is an experiment. Blood is pre-alpha, its TLS and cryptography are unaudited, and this library changes without notice.
 
@@ -54,6 +57,8 @@ If the server stops in the middle, another one goes on from the last finished st
 | `pkg/models` | The model providers |
 | `pkg/mcp` | The MCP client |
 | `pkg/server` | The server and its chat page |
+| `pkg/eval` | Evaluation |
+| `evals` | What the assistant is evaluated on |
 | `apps/hello` | The smallest agent |
 | `apps/assistant` | The assistant that runs on Cloud Run |
 | `apps/testbed` | Badly behaved agents for the tests |
@@ -72,6 +77,7 @@ blood check && blood lint
 export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=agent PGPASSWORD=... CADDY=$(command -v caddy)
 tools/test.sh                                # everything, about 5 minutes
 PROJECT=my-google-project tools/dev.sh       # the assistant on http://localhost:8080
+PROJECT=my-google-project tools/dev.sh evaluate evals/assistant.json Auto 3   # how well it answers
 ```
 
 After changing the page in `pkg/server/web`, run `python3 tools/embed_page.py`.
