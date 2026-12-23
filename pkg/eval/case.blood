@@ -1,0 +1,81 @@
+namespace agent.eval
+
+/// Something to ask an agent, and what must be true of its answer.
+@derive(std.Json)
+pub struct Case { name: str, question: str, history: Vec<agent.Message> = [], checks: Vec<Check> }
+
+@derive(std.Json, Eq, Show)
+pub enum Check {
+    /// The answer has at least one of these, in upper or lower case.
+    Says { any: Vec<str> }
+    /// The answer has none of these.
+    SaysNone { of: Vec<str> }
+    /// The agent used `tool`, and one of its calls had at least the arguments in `with`, a JSON object.
+    Uses { tool: str, with: str = "{}" }
+    /// The agent used none of these tools, or no tool at all if the list is empty.
+    UsesNone { of: Vec<str> }
+    /// The answer was finished within these limits. Zero means no limit.
+    Within { seconds: u64 = 0, tokens: u64 = 0 }
+    /// A language model finds that the answer does this. See [[Judge]].
+    Judged { must: str }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Call { tool: str, args: str }
+
+/// What an agent did with a question. `problem` says why there is no answer.
+@derive(std.Json)
+pub struct Trial { text: str = "", problem: str = "", calls: Vec<Call> = [], usage: agent.Usage = agent.Usage {}, took_ms: u64 = 0 }
+
+/// What `check` found wrong, or an empty string.
+fn fault(check: Check, question: str, trial: Trial) -> str needs { Judge } {
+    let said = std.text.lower(trial.text)
+    match check {
+        .Says { any } => if any.any({ word => said.contains(std.text.lower(word)) }) { "" } else { "says nothing of ${std.text.join(any, ", ")}" }
+        .SaysNone { of } => {
+            let found = of.filter({ word => said.contains(std.text.lower(word)) })
+            if found.is_empty() { "" } else { "says ${std.text.join(found, ", ")}" }
+        }
+        .Uses { tool, with } => {
+            let calls = trial.calls.filter({ c => c.tool == tool })
+            if calls.is_empty() { "didn't use $tool" }
+            else if calls.any({ c => has_all(c.args, with) }) { "" }
+            else { "used $tool, but not with $with" }
+        }
+        .UsesNone { of } => {
+            let used = trial.calls.filter({ c => of.is_empty() || of.contains(c.tool) })
+            if used.is_empty() { "" } else { "used ${used[0].tool}" }
+        }
+        .Within { seconds, tokens } => {
+            let spent = trial.usage.input_tokens + trial.usage.output_tokens
+            if seconds > 0 && trial.took_ms > seconds * 1000 { "took ${trial.took_ms / 1000} seconds" }
+            else if tokens > 0 && spent > tokens { "used $spent tokens" }
+            else { "" }
+        }
+        .Judged { must } => {
+            let verdict = Judge.verdict(question, trial.text, must)
+            if verdict.passed { "" } else { "judged: ${verdict.why}" }
+        }
+    }
+}
+
+/// Whether the JSON object `args` has everything that `wanted` has, with the same values.
+fn has_all(args: str, wanted: str) -> bool {
+    let read: Result<bool, std.json.Bad> = try {
+        let a = std.json.Value.parse(args)?
+        let w = std.json.Value.parse(wanted)?
+        contains_value(a, w)
+    }
+    read is .Ok(true)
+}
+
+fn contains_value(a: std.json.Value, w: std.json.Value) -> bool {
+    let .Object { keys, .. } = w else { return a.encode() == w.encode() }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let .Some(wanted) = w.get_view(key) else { return false }
+        let .Some(given) = a.get_view(key) else { return false }
+        if !contains_value(given, wanted) { return false }
+    }
+    a.is_object()
+}

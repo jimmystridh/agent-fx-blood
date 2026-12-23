@@ -1,0 +1,68 @@
+namespace agent.eval.eval_tests
+
+@derive(agent.Tools)
+pub shareable service Weather {
+    /// Tells the weather.
+    @agent.tool(safe_to_retry: true)
+    fn weather(city: str, days: u64) -> str fails { agent.ToolError }
+}
+
+layer Weather.Rainy: Weather { fn weather(city: str, days: u64) -> str fails { agent.ToolError } { "Rain in $city" } }
+
+fn case(checks: Vec<agent.eval.Check>) -> agent.eval.Case { agent.eval.Case { name: "rain", question: "Will it rain?", checks: checks.clone() } }
+
+/// Tries `checks` on an agent that looks up the weather in Oslo and then says "Take an Umbrella".
+fn tried(checks: Vec<agent.eval.Check>) -> agent.eval.Report needs { std.sys.Clock, std.tasks.Tasks } {
+    let steps: Vec<agent.ScriptStep> = [.use_tool("1", "weather", r#"{"city":"Oslo","days":2}"#), .say("Take an Umbrella")]
+    provide { agent.eval.Judge.Absent } {
+        agent.eval.evaluate([case(checks)], { c => look_up(c, steps) })
+    }
+}
+
+fn look_up(c: agent.eval.Case, steps: Vec<agent.ScriptStep>) -> agent.eval.Trial needs { std.sys.Clock, std.tasks.Tasks } {
+    provide { agent.Events.Watched, agent.Model.Script(steps.clone()), Weather.Rainy, agent.Toolbox.Empty, Weather.Tools } {
+        agent.eval.Watch.trial(try agent.run(agent.Config { model: "m" }, c.history, c.question))
+    }
+}
+
+test "an answer that does all it must passes" {
+    let r = provide { std.sys.Host, std.tasks.PoolTasks } { tried([.Says { any: ["raincoat", "umbrella"] }, .SaysNone { of: ["sun"] }, .Uses { tool: "weather", with: r#"{"city":"Oslo"}"# }, .UsesNone { of: ["search"] }, .Within { seconds: 5, tokens: 100 }]) }
+    assert r.all_passed() && r.score() == 100
+    assert r.tries[0].trial.calls == [agent.eval.Call { tool: "weather", args: r#"{"city":"Oslo","days":2}"# }]
+}
+
+test "every fault is told" {
+    let r = provide { std.sys.Host, std.tasks.PoolTasks } { tried([.Says { any: ["sun"] }, .SaysNone { of: ["umbrella"] }, .Uses { tool: "weather", with: r#"{"city":"Rome"}"# }, .Uses { tool: "search" }, .UsesNone { of: [] }, .Within { tokens: 5 }, .Judged { must: "be kind" }]) }
+    assert r.tries[0].faults == ["says nothing of sun", "says umbrella", "used weather, but not with {\"city\":\"Rome\"}", "didn't use search", "used weather", "used 30 tokens", "judged: there is no judge"]
+    assert r.table().contains("| rain | 0 of 1 |") && r.table().contains("- rain, try 1: says umbrella")
+}
+
+test "time is measured in milliseconds" {
+    provide { std.sys.Host, agent.Events.Watched } {
+        std.sys.Clock.sleep(std.time.millis(30))
+        let t = agent.eval.Watch.trial(.Err(agent.RunError.CutOff))
+        assert t.took_ms >= 30 && t.took_ms < 3000
+    }
+}
+
+test "a failed run is a fault, and repeats are counted" {
+    let r = provide { std.sys.Host, std.tasks.PoolTasks, agent.eval.Judge.Absent } {
+        agent.eval.evaluate([case([]), case([])], { _c => agent.eval.Trial { problem: "it broke" } }, 3)
+    }
+    assert r.tries.len() == 6 && r.tries[0].faults == ["no answer: it broke"] && !r.all_passed()
+}
+
+test "a model can be the judge" {
+    let replies: Vec<agent.ScriptStep> = [.say(r#"{"why":"It is rude","passed":false}"#), .say(r#"{"why":"It is short","passed":true}"#)]
+    provide { std.sys.Host, std.tasks.PoolTasks, agent.Events.Ignore, agent.Model.Script(replies), agent.eval.Judge.Model(agent.Config { model: "judge" }) } {
+        assert agent.eval.Judge.verdict("Q", "A", "be kind") == agent.eval.Verdict { why: "It is rude", passed: false }
+        assert agent.eval.Judge.verdict("Q", "A", "be short").passed
+        assert agent.Script.requests()[0].messages[0].text() == r#"{"requirement":"be kind","question":"Q","answer":"A"}"#
+        assert !agent.eval.Judge.verdict("Q", "A", "x").passed
+    }
+}
+
+test "cases are read from JSON" {
+    let c = std.json.decode<agent.eval.Case>(r#"{"name":"n","question":"q","checks":[{"Uses":{"tool":"t"}},{"Judged":{"must":"m"}}]}"#)?
+    assert c.checks == [.Uses { tool: "t", with: "{}" }, .Judged { must: "m" }]
+}

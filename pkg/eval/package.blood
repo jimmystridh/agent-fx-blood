@@ -1,0 +1,8 @@
+Package {
+    name: "agent.eval"
+    caps: [.Clock]
+    test_caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "agent", caps: [.Clock] }
+    ]
+}

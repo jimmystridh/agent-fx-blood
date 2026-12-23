@@ -1,0 +1,96 @@
+namespace agent.eval
+
+/// Watches one try, also inside the steps of a workflow.
+pub shareable service Watch {
+    /// All that happened since the layer was provided, with how it ended.
+    fn trial(ended: Result<agent.Outcome, agent.RunError>) -> Trial
+}
+
+struct Seen { began: u64, calls: Vec<Call> = [], usage: agent.Usage = agent.Usage {} }
+
+fn nothing_seen() -> std.sync.Shared<std.sync.Mutex<Seen>> needs { std.sys.Clock } { std.sync.Shared.new_mutex(Seen { began: std.sys.Clock.now() }) }
+
+pub layer agent.Events.Watched: agent.Events, Watch needs { std.sys.Clock } {
+    let seen: std.sync.Shared<std.sync.Mutex<Seen>> = nothing_seen()
+
+    fn emit(step: str, event: agent.Event) {
+        std.sync.Shared.with_mutex(seen, { mut s =>
+            if event is .ToolStarted { name, args, .. } { s.calls.push(Call { tool: name.clone(), args: args.clone() }) }
+            if event is .TokensUsed { usage } { s.usage.add(usage) }
+        })
+    }
+    fn commit() {}
+    fn heard() -> Vec<agent.Message> { [] }
+    fn trial(ended: Result<agent.Outcome, agent.RunError>) -> Trial {
+        let s = std.sync.Shared.with_mutex(seen, { s => s.clone() })
+        let took_ms = std.sys.Clock.now().saturating_sub(s.began) / 1000000
+        match ended {
+            .Ok(outcome) => Trial { text: outcome.text.clone(), calls: s.calls.clone(), usage: s.usage, took_ms }
+            .Err(e) => Trial { problem: std.text.show(e), calls: s.calls.clone(), usage: s.usage, took_ms }
+        }
+    }
+}
+
+/// One try at a case. It passed if there are no `faults`.
+@derive(std.Json)
+pub struct Tried { name: str, attempt: u64, faults: Vec<str>, trial: Trial }
+
+@derive(std.Json)
+pub struct Report { tries: Vec<Tried> }
+
+/// Asks every case `repeats` times, up to four at a time, since a model doesn't always answer
+/// the same. `answer` calls a function that runs the agent, such as
+///
+///     fn answer(c: agent.eval.Case) -> agent.eval.Trial needs { agent.Model, agent.Toolbox, std.sys.Clock, std.tasks.Tasks } {
+///         provide { agent.Events.Watched } { agent.eval.Watch.trial(try agent.run(config, c.history, c.question)) }
+///     }
+pub fn evaluate(cases: [Case], answer: (Case) -> Trial, repeats: u64 = 1) -> Report needs { Judge, std.tasks.Tasks } {
+    let tries: Vec<Tried> = []
+    scope(max_concurrency = 4) {
+        let running = Vec.new_linear<std.tasks.Task<Tried, std.tasks.NoError>>()
+        for i in 0..cases.len { for attempt in 1..=repeats { running.push_linear(fork { try_case(cases[i], attempt, answer) }) } }
+        running.drain_with({ move t => tries.push(std.tasks.Task.join_ok(move t)) })
+    }
+    Report { tries }
+}
+
+fn try_case(case: Case, attempt: u64, answer: (Case) -> Trial) -> Tried needs { Judge } {
+    let trial = answer(case)
+    let faults: Vec<str> = []
+    if trial.problem.is_empty() {
+        for check in case.checks {
+            let found = fault(check, case.question, trial)
+            if !found.is_empty() { faults.push(found) }
+        }
+    } else { faults.push("no answer: ${trial.problem}") }
+    Tried { name: case.name.clone(), attempt, faults, trial }
+}
+
+pub fn Tried.passed(t: Tried) -> bool { t.faults.is_empty() }
+
+pub fn Report.all_passed(r: Report) -> bool { r.tries.all({ t => t.passed() }) }
+
+/// How many tries passed, in percent.
+pub fn Report.score(r: Report) -> u64 { if r.tries.is_empty() { 0 } else { r.tries.filter({ t => t.passed() }).len() * 100 / r.tries.len() } }
+
+/// A Markdown table with a row for each case, and what went wrong below it.
+pub fn Report.table(r: Report) -> str {
+    let out = "| Case | Passed | Slowest | Tokens |\n|---|---|---|---|\n"
+    let wrong = ""
+    let names: Vec<str> = []
+    for t in r.tries { if !names.contains(t.name) { names.push(t.name.clone()) } }
+    for name in names {
+        let mine = r.tries.filter({ t => t.name == name })
+        let slowest: u64 = 0
+        let tokens: u64 = 0
+        for t in mine {
+            slowest = std.num.max(slowest, t.trial.took_ms)
+            tokens += t.trial.usage.input_tokens + t.trial.usage.output_tokens
+            for f in t.faults { wrong.push("- $name, try ${t.attempt}: $f\n") }
+        }
+        out.push("| $name | ${mine.filter({ t => t.passed() }).len()} of ${mine.len()} | ${slowest / 1000}.${slowest % 1000 / 100} s | $tokens |\n")
+    }
+    if !wrong.is_empty() { out.push("\n$wrong") }
+    out.push("\n${r.score()}% passed\n")
+    out
+}
