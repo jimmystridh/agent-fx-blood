@@ -10,7 +10,7 @@ fn kept_path(server: Server) -> str {
         .Address { url } => url.clone()
         .Program { command, args, .. } => "$command ${std.text.join(args, " ")}"
     }
-    let hash = std.hash.blake3(std.bytes.of_str("${server.name}\n$about\n${server.with_prompts} ${server.with_resources}"))
+    let hash = std.hash.blake3(std.bytes.of_str("${server.name}\n$about\n${server.with_prompts} ${server.with_resources}\n${std.json.encode(server.only)}"))
     let name = ""
     for b in hash[0..12] { name.push(std.text.show(b.to_u64() + 256)) }
     "${server.cache_folder}/$name.json"

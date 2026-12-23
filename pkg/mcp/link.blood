@@ -156,6 +156,9 @@ fn ask(mut l: Link, server: Server, a: Ask, limit_ms: u64) -> Answer
     needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.ToolError }
 {
     connect(mut l, server)?
+    let answer = send(mut l, server, a, limit_ms)?
+    if l.ready { return answer }
+    connect(mut l, server)?
     send(mut l, server, a, limit_ms)?
 }
 
@@ -166,7 +169,7 @@ fn send(mut l: Link, server: Server, a: Ask, limit_ms: u64) -> Answer
     if server.reach is .Address { url } {
         let got = post(url, p, a, limit_ms, server.name)?
         // Some servers name a session even when they refuse a request. Only this one starts one.
-        if a.method == "initialize" { l.session = got.session.clone() }
+        if a.method == "initialize" { l.session = got.session.clone() } else if got.session_ended { l.ready = false; l.session = "" }
         return got.answer ?? .Refused { code: 0, message: "The ${server.name} server gave no answer." }
     }
     let taken = l.running.take()

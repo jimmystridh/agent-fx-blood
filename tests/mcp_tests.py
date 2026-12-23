@@ -108,6 +108,10 @@ def an_expired_session_is_replaced():
     with Listening(command, port): first, *_ = run("expired", CALLS[:1], url=url, cache_folder=folder)
     with Listening(command, port): second, *_ = run("expired", CALLS[:1] * 2, url=url, cache_folder=folder)
     assert first == [("5", False)] and second == first * 2, (first, second)
+    asked = [["tried_list_resources", {}], ["tried_add", {"a": 2, "b": 3}]]
+    with Listening(command, port): before, *_ = run("expired_more", asked, url=url, cache_folder=folder, with_resources=True)
+    with Listening(command, port): after, *_ = run("expired_more", asked, url=url, cache_folder=folder, with_resources=True)
+    assert "note://" in before[0][0] and after == before, (before, after)
 
 def noted(path): return [json.loads(l) for l in path.read_text().splitlines()]
 
@@ -165,6 +169,8 @@ def arguments_on_several_lines_reach_a_program():
 def only_the_chosen_tools_are_offered():
     results, tools, *_ = run("chosen", [["tried_huge", {}]], command=odd("stdio", str(FOLDER / "chosen.notes")), only=["mixed"])
     assert set(tools) == {"tried_mixed"} and results == [("unknown tool tried_huge", True)], (tools, results)
+    _, tools, *_ = run("chosen", [], command=odd("stdio", str(FOLDER / "chosen.notes")), only=["huge"])
+    assert set(tools) == {"tried_huge"}, "another choice isn't answered from what was remembered"
 
 def a_missing_server_does_not_stop_the_run():
     for name, server in (("no_program", dict(command=["/does/not/exist"])), ("no_address", dict(url=f"http://127.0.0.1:{free_port()}/"))):
