@@ -7,15 +7,21 @@ const LEGACY: str = "2025-11-25"
 const LEGACY_VERSIONS: Vec<str> = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 const CLIENT: str = "{\"name\":\"blood-agent\",\"version\":\"0.1\"}"
 
-/// A request without its ID. `fields` are the members of `params`.
+/// A request without its ID. `fields` are the members of `params`, and `about` is the name of the tool
+/// or prompt or the address of the resource that it is about.
 @derive(Eq, Show)
-struct Ask { method: str, fields: str = "", tool: str = "", headers: Vec<(str, str)> = [] }
+struct Ask { method: str, fields: str = "", about: str = "", headers: Vec<(str, str)> = [] }
 
 @derive(std.Eq)
 enum Answer { Result { value: std.json.Value }, Refused { code: i64, message: str } }
 
+/// What happens when the model calls it: servers offer more than tools, but models only call tools.
+@derive(std.Json, Eq, Show, Copy)
+enum Kind { Tool, Prompt, ListResources, ReadResource }
+
 @derive(std.Json, Eq, Show)
 struct Tool {
+    kind: Kind = .Tool
     name: str
     offered: str
     description: str
@@ -88,6 +94,67 @@ fn read_tool(v: std.json.Value, server: str) -> Option<Tool> {
     .Some(Tool { offered: offered_name(server, name), name, description: text_at(v, "description"), schema: text, read_only, mirrored })
 }
 
+fn read_prompt(v: std.json.Value, server: str) -> Option<Tool> {
+    let name = text_at(v, "name")
+    if name.is_empty() { return .None }
+    let properties: Vec<str> = []
+    let required: Vec<str> = []
+    if v.get_view("arguments") is .Some(all) {
+        for i in 0..all.len() {
+            if all.at_view(i) is .Some(a) {
+                let argument = a.to_owned()
+                let called = text_at(argument, "name")
+                properties.push("${quoted(called)}:{\"type\":\"string\",\"description\":${quoted(text_at(argument, "description"))}}")
+                if argument.get_view("required") is .Some(r) && (r.as_bool() ?? false) { required.push(called) }
+            }
+        }
+    }
+    .Some(Tool {
+        kind: .Prompt,
+        offered: offered_name(server, name),
+        description: "Returns prepared instructions for a task. ${text_at(v, "description")}".trim(),
+        schema: "{\"type\":\"object\",\"properties\":{${std.text.join(properties, ",")}},\"required\":${std.json.encode(required)}}",
+        read_only: true,
+        name,
+    })
+}
+
+const LIST_RESOURCES: str = "list_resources"
+const READ_RESOURCE: str = "read_resource"
+
+fn resource_tools(server: str) -> Vec<Tool> {
+    let read = offered_name(server, READ_RESOURCE)
+    [
+        Tool {
+            kind: .ListResources,
+            name: LIST_RESOURCES.clone(),
+            offered: offered_name(server, LIST_RESOURCES),
+            description: "Lists the documents and data that $read can read, with their addresses. An address with {braces} is a pattern to fill in.",
+            schema: r#"{"type":"object","properties":{"containing":{"type":"string","description":"List only those with this text in their name, description or address"}},"required":[]}"#,
+            read_only: true,
+        },
+        Tool {
+            kind: .ReadResource,
+            name: READ_RESOURCE.clone(),
+            offered: read,
+            description: "Reads a document or data by its address.",
+            schema: r#"{"type":"object","properties":{"uri":{"type":"string","description":"The address"}},"required":["uri"]}"#,
+            read_only: true,
+        },
+    ]
+}
+
+/// A line about a resource or a pattern for several, if it has `wanted` in it.
+fn resource_line(v: std.json.Value, wanted: str) -> Option<str> {
+    let uri = text_at(v, "uri")
+    if uri.is_empty() { uri = text_at(v, "uriTemplate") }
+    let title = text_at(v, "title")
+    let about = text_at(v, "description")
+    let line = "$uri – ${if title.is_empty() { text_at(v, "name") } else { title }}${if about.is_empty() { "" } else { ": ${on_one_line(about)}" }}"
+    if uri.is_empty() || !std.text.lower(line).contains(std.text.lower(wanted)) { return .None }
+    .Some(line)
+}
+
 const MIRROR_MARK: str = "x-mcp-header"
 
 fn collect_mirrored(schema: std.json.Value, path: Vec<str>, mut found: Vec<Mirrored>) {
@@ -113,29 +180,80 @@ fn header_value(s: str) -> str {
 /// Programs read one message a line. JSON can only have line breaks between its parts, never in text.
 fn on_one_line(json: str) -> str { json.replace("\n", " ").replace("\r", " ") }
 
-fn tool_request(t: Tool, args: str) -> Ask fails { agent.ToolError } {
+fn read_arguments(args: str) -> std.json.Value fails { agent.ToolError } {
     let given = std.json.Value.parse(args) catch { std.json.Bad { .. } => fail agent.ToolError { why: "The arguments are not valid JSON." } }
     if !given.is_object() { fail agent.ToolError { why: "The arguments must be a JSON object." } }
+    given
+}
+
+fn request_for(t: Tool, args: str) -> Ask fails { agent.ToolError } {
+    match t.kind {
+        .Prompt => prompt_request(t, args)?
+        .ReadResource => {
+            let uri = text_at(read_arguments(args)?, "uri")
+            if uri.is_empty() { fail agent.ToolError { why: "The address is missing." } }
+            Ask { method: "resources/read", fields: "\"uri\":${quoted(uri)}", about: uri }
+        }
+        _ => tool_request(t, args)?
+    }
+}
+
+/// Prompts only take text.
+fn prompt_request(t: Tool, args: str) -> Ask fails { agent.ToolError } {
+    let texts: Vec<str> = []
+    if read_arguments(args)? is .Object { keys, values } {
+        for i in 0..keys.len() { if !values[i].is_null() { texts.push("${quoted(keys[i])}:${quoted(values[i].as_str() ?? values[i].encode())}") } }
+    }
+    Ask { method: "prompts/get", fields: "\"name\":${quoted(t.name)},\"arguments\":{${std.text.join(texts, ",")}}", about: t.name.clone() }
+}
+
+fn tool_request(t: Tool, args: str) -> Ask fails { agent.ToolError } {
+    let given = read_arguments(args)?
     let headers: Vec<(str, str)> = []
     for m in t.mirrored {
         let at: Option<std.json.Value> = .Some(given.clone())
         for key in m.path { at = if at is .Some(v) && v.get_view(key) is .Some(next) { .Some(next.to_owned()) } else { .None } }
         if at is .Some(v) && !v.is_null() { headers.push(("Mcp-Param-${m.header}", header_value(v.as_str() ?? v.encode()))) }
     }
-    Ask { method: "tools/call", fields: "\"name\":${quoted(t.name)},\"arguments\":${on_one_line(args)}", tool: t.name.clone(), headers }
+    Ask { method: "tools/call", fields: "\"name\":${quoted(t.name)},\"arguments\":${on_one_line(args)}", about: t.name.clone(), headers }
 }
 
 fn shown_content(c: std.json.Value) -> str {
     match text_at(c, "type") {
         "text" => text_at(c, "text")
         "resource_link" => "[${text_at(c, "name")}](${text_at(c, "uri")})"
-        "resource" => if c.get_view("resource") is .Some(r) {
-            let held = r.to_owned()
-            let text = text_at(held, "text")
-            if text.is_empty() { "[file ${text_at(held, "uri")}, not shown]" } else { text }
-        } else { "" }
+        "resource" => if c.get_view("resource") is .Some(r) { shown_resource(r.to_owned()) } else { "" }
         kind => "[$kind, not shown]"
     }
+}
+
+fn shown_resource(held: std.json.Value) -> str {
+    if held.get_view("text") is .Some(text) { return text.as_str() ?? "" }
+    "[file ${text_at(held, "uri")}, not shown]"
+}
+
+/// A prompt is a conversation to go on with, but mostly just one message.
+fn prompt_text(result: std.json.Value) -> str {
+    let said: Vec<str> = []
+    let texts: Vec<str> = []
+    if result.get_view("messages") is .Some(all) {
+        for i in 0..all.len() {
+            if all.at_view(i) is .Some(m) && m.get_view("content") is .Some(content) {
+                let text = shown_content(content.to_owned())
+                said.push("${if text_at(m.to_owned(), "role") == "assistant" { "Assistant" } else { "User" }}: $text")
+                texts.push(text)
+            }
+        }
+    }
+    std.text.join(if texts.len() == 1 { texts } else { said }, "\n\n")
+}
+
+fn resource_text(result: std.json.Value) -> str {
+    let shown: Vec<str> = []
+    if result.get_view("contents") is .Some(contents) {
+        for i in 0..contents.len() { if contents.at_view(i) is .Some(c) { shown.push(shown_resource(c.to_owned())) } }
+    }
+    std.text.join(shown, "\n")
 }
 
 fn cut(text: str, max_bytes: u64) -> str {
@@ -144,9 +262,18 @@ fn cut(text: str, max_bytes: u64) -> str {
     "${text[0..end]}\n[Cut here: the first $end of ${text.len()} bytes are shown. Ask for less at a time to see the rest.]"
 }
 
-/// What the model gets to read from a tool's result.
-fn result_text(result: std.json.Value, max_bytes: u64) -> str fails { agent.ToolError } {
+/// What the model gets to read from a result.
+fn result_text(kind: Kind, result: std.json.Value, max_bytes: u64) -> str fails { agent.ToolError } {
     if text_at(result, "resultType") == "input_required" { fail agent.ToolError { why: "This tool wants to ask the user something, which isn't supported here." } }
+    let text = match kind {
+        .Prompt => prompt_text(result)
+        .ReadResource => resource_text(result)
+        _ => return tool_text(result, max_bytes)?
+    }
+    if text.is_empty() { "(empty)" } else { cut(text, max_bytes) }
+}
+
+fn tool_text(result: std.json.Value, max_bytes: u64) -> str fails { agent.ToolError } {
     let shown: Vec<str> = []
     if result.get_view("content") is .Some(content) {
         for i in 0..content.len() {

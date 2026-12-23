@@ -12,8 +12,12 @@ pub struct Server {
     /// Comes before the name of each of its tools: `search` on `docs` becomes `docs_search`.
     name: str
     reach: Reach
-    /// The tools to offer, by the server's own names. Offers all of them if empty.
+    /// The tools and prompts to offer, by the server's own names. Offers all of them if empty.
     only: Vec<str> = []
+    /// Offers each of the server's prompts as a tool that returns its text.
+    with_prompts: bool = false
+    /// Offers a tool that lists the server's resources and one that reads them.
+    with_resources: bool = false
     start_ms: u64 = 15000
     call_ms: u64 = 60000
     /// Longer results are cut, and the model is told so.
@@ -42,14 +46,20 @@ pub layer agent.Toolbox.Mcp(server: Server): agent.Toolbox
     fn call(name: str, args: str) -> str fails { agent.ToolError } {
         let tools = std.sync.Shared.with_mutex(link, { mut l => tools_of(mut l, server) })
         let .Some(at) = tools.find_index({ t => t.offered == name }) else { return agent.Toolbox.call(name, args)? }
-        let request = tool_request(tools[at], args)?
+        let kind = tools[at].kind
+        if kind == .ListResources {
+            let wanted = text_at(read_arguments(args)?, "containing")
+            let listed = std.sync.Shared.with_mutex(link, { mut l => try list_resources(mut l, server, wanted) })
+            return cut(listed?, server.max_result_bytes)
+        }
+        let request = request_for(tools[at], args)?
         let answer = match server.reach {
             .Program { .. } => std.sync.Shared.with_mutex(link, { mut l => try ask(mut l, server, request, server.call_ms) })
             // Calls over HTTP may run side by side, so only connecting takes the lock.
             .Address { url } => try call_address(link, server, url, request)
         }
         match answer {
-            .Ok(.Result { value }) => result_text(value, server.max_result_bytes)?
+            .Ok(.Result { value }) => result_text(kind, value, server.max_result_bytes)?
             .Ok(.Refused { message, .. }) => fail agent.ToolError { why: message.clone() }
             .Err(e) => fail e.clone()
         }

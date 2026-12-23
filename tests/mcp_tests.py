@@ -45,8 +45,36 @@ def run(name, calls, **server):
     env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "SECRET": "not for servers", "MODEL_URL": f"http://127.0.0.1:{MODEL_PORT}/", "MCP_SERVER": json.dumps(server)}
     lines, status, errors = work(sys.argv[1], job, env, 80)
     results = [l["Happened"]["event"]["ToolFinished"] for l in lines if isinstance(l, dict) and "ToolFinished" in l.get("Happened", {}).get("event", {})]
+    results.sort(key=lambda r: int(r["id"].rpartition("_")[2]))  # Calls that only read run side by side.
     asked = next((r for r in mock_model.requests if any(m["content"] == marker for m in r["messages"])), {})
     return [(r["content"], r["is_error"]) for r in results], {t["function"]["name"]: t["function"] for t in asked.get("tools", [])}, lines[-1] if lines else status, errors
+
+MORE = [["tried_review", {"code": "a = 1\n", "tone": 3}], ["tried_review", {}], ["tried_list_resources", {}], ["tried_list_resources", {"containing": "ANY"}], ["tried_read_resource", {"uri": "note://first"}],
+        ["tried_read_resource", {"uri": "note://by-name/bob"}], ["tried_read_resource", {"uri": "note://picture"}], ["tried_read_resource", {"uri": "note://nothing"}], ["tried_add", {"a": 1, "b": 1}]]
+def prompts_and_resources_work(name, **server):
+    results, tools, end, err = run(name, MORE, with_prompts=True, with_resources=True, **server)
+    assert end == "Finished" and set(tools) == {f"tried_{n}" for n in ("add", "echo", "broken", "surroundings", "review", "list_resources", "read_resource")}, (end, err, set(tools))
+    assert tools["tried_review"]["parameters"]["required"] == ["code"] and set(tools["tried_review"]["parameters"]["properties"]) == {"code", "tone"} and "Reviews code." in tools["tried_review"]["description"], tools["tried_review"]
+    assert results[0] == ("Review this in a 3 tone: a = 1\n", False) and results[1][1], results
+    lines = results[2][0].split("\n"); assert len(lines) == 3 and "note://first – first: The first note" in lines and "note://by-name/{name} – by_name: Any note" in lines, lines
+    assert results[3][0] == "note://by-name/{name} – by_name: Any note" and results[4] == ("Remember the milk", False) and results[5] == ("A note about bob", False), results
+    assert results[6] == ("[file note://picture, not shown]", False) and results[7][1] and results[8] == ("2", False), results
+def prompts_and_resources_of_a_new_program(): prompts_and_resources_work("more_new", command=sdk(">=2", "stdio"))
+def prompts_and_resources_of_an_old_program(): prompts_and_resources_work("more_old", command=sdk("<2", "stdio"))
+def prompts_and_resources_over_http():
+    for name, version in (("more_new_http", ">=2"), ("more_old_http", "<2")):
+        port = free_port()
+        with Listening(sdk(version, "http", str(port)), port): prompts_and_resources_work(name, url=f"http://127.0.0.1:{port}/mcp")
+def a_server_may_lack_prompts_and_resources():
+    _, tools, end, err = run("lacks", [], command=[sys.executable, "-I", "-c", """
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    known = {"initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "x", "version": "1"}}, "tools/list": {"tools": [{"name": "one", "inputSchema": {"type": "object"}}]}}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"]} | ({"result": known[m["method"]]} if m["method"] in known else {"error": {"code": -32601, "message": "Method not found"}})), flush=True)
+"""], with_prompts=True)
+    assert end == "Finished" and set(tools) == {"tried_one"}, (end, err, set(tools))
 
 CALLS = [["tried_add", {"a": 2, "b": 3}], ["tried_echo", {"text": 'Åsa "✓"\n\\'}], ["tried_broken", {}], ["tried_nothing", {}], ["tried_add", {"a": "x", "b": 1}]]
 def as_the_sdk_does(name, **server):
@@ -143,7 +171,7 @@ def a_missing_server_does_not_stop_the_run():
         _, tools, end, err = run(name, [], **server)
         assert end == "Finished" and not tools and "MCP server tried: could not list its tools" in err, (name, end, err)
 
-TESTS = [new_sdk_as_a_program, old_sdk_as_a_program, new_sdk_over_http, new_sdk_over_http_with_json, old_sdk_over_http_with_sessions, old_sdk_over_http_without_sessions, programs_get_only_the_given_environment, an_expired_session_is_replaced, odd_program, a_program_that_dies_or_hangs_is_started_again, odd_server_over_http, tools_are_remembered_between_runs, a_server_that_was_updated_is_still_understood, arguments_on_several_lines_reach_a_program, only_the_chosen_tools_are_offered, a_missing_server_does_not_stop_the_run]
+TESTS = [prompts_and_resources_of_a_new_program, prompts_and_resources_of_an_old_program, prompts_and_resources_over_http, a_server_may_lack_prompts_and_resources, new_sdk_as_a_program, old_sdk_as_a_program, new_sdk_over_http, new_sdk_over_http_with_json, old_sdk_over_http_with_sessions, old_sdk_over_http_without_sessions, programs_get_only_the_given_environment, an_expired_session_is_replaced, odd_program, a_program_that_dies_or_hangs_is_started_again, odd_server_over_http, tools_are_remembered_between_runs, a_server_that_was_updated_is_still_understood, arguments_on_several_lines_reach_a_program, only_the_chosen_tools_are_offered, a_missing_server_does_not_stop_the_run]
 
 def attempt(test):
     began = time.monotonic()

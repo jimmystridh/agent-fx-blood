@@ -60,7 +60,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         decoded = lambda h: base64.b64decode(v[9:-2]).decode() if (v := self.headers.get(h)) and v.startswith("=?base64?") else v
         bad = lambda code, why: self.send(400, {"jsonrpc": "2.0", "id": m.get("id"), "error": {"code": code, "message": why}})
         if meta.get("io.modelcontextprotocol/protocolVersion") != "2026-07-28": return bad(-32022, "Unsupported protocol version")
-        if self.headers["MCP-Protocol-Version"] != "2026-07-28" or self.headers["Mcp-Method"] != m["method"] or decoded("Mcp-Name") != p.get("name"): return bad(-32020, "Header mismatch")
+        if self.headers["MCP-Protocol-Version"] != "2026-07-28" or self.headers["Mcp-Method"] != m["method"] or decoded("Mcp-Name") != p.get("uri" if m["method"] == "resources/read" else "name"): return bad(-32020, "Header mismatch")
         if "io.modelcontextprotocol/clientCapabilities" not in meta or "text/event-stream" not in self.headers["Accept"]: return bad(-32602, "missing")
         if p.get("name") == "region":
             a = p["arguments"]; n = a.get("deep", {}).get("n")

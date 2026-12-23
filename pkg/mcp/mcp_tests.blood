@@ -46,3 +46,27 @@ test "requests are valid JSON in both versions" {
     let empty = std.json.Value.parse(agent.mcp.encoded(agent.mcp.Ask { method: "tools/list" }, 1, true))?
     assert empty.get("params")?.len() == 1
 }
+
+test "prompts look like tools that take text" {
+    let .Some(p) = agent.mcp.read_prompt(std.json.Value.parse(r#"{"name":"review","description":"Reviews code.","arguments":[{"name":"code","description":"The \"code\"","required":true},{"name":"tone"}]}"#)?, "docs") else { assert false; return }
+    let schema = std.json.Value.parse(p.schema)?
+    assert p.offered == "docs_review" && p.read_only && p.description == "Returns prepared instructions for a task. Reviews code."
+    assert schema.get("required")?.encode() == "[\"code\"]" && schema.get("properties")?.get("code")?.get("description")?.as_str() == .Some("The \"code\"")
+    assert agent.mcp.request_for(p, r#"{"code":"a\nb","tone":3,"other":null}"#)? == agent.mcp.Ask { method: "prompts/get", fields: r#""name":"review","arguments":{"code":"a\nb","tone":"3"}"#, about: "review" }
+}
+
+fn shown(kind: agent.mcp.Kind, json: str) -> str fails { agent.ToolError, std.json.Bad } { agent.mcp.result_text(kind, std.json.Value.parse(json)?, 100)? }
+
+test "prompts and resources are shown as text" {
+    assert shown(.Prompt, r#"{"messages":[{"role":"user","content":{"type":"text","text":"User: do it"}}]}"#)? == "User: do it"
+    assert shown(.Prompt, r#"{"messages":[{"role":"user","content":{"type":"text","text":"a"}},{"role":"assistant","content":{"type":"text","text":"b"}}]}"#)? == "User: a\n\nAssistant: b"
+    assert shown(.Prompt, r#"{"messages":[]}"#)? == "(empty)"
+    assert shown(.ReadResource, r#"{"contents":[{"uri":"a:1","text":"one"},{"uri":"a:2","blob":"AA=="}]}"#)? == "one\n[file a:2, not shown]"
+}
+
+test "resources are listed with their addresses" {
+    let note = std.json.Value.parse(r#"{"uri":"note://1","name":"one","description":"First\nnote"}"#)?
+    assert agent.mcp.resource_line(note, "") == .Some("note://1 – one: First note") && agent.mcp.resource_line(note, "FIRST") is .Some(_) && agent.mcp.resource_line(note, "second") is .None
+    let pattern = std.json.Value.parse(r#"{"uriTemplate":"note://{id}","name":"n","title":"Any note"}"#)?
+    assert agent.mcp.resource_line(pattern, "") == .Some("note://{id} – Any note")
+}

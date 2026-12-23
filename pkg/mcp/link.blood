@@ -119,7 +119,7 @@ fn post(url: str, p: Passage, a: Ask, limit_ms: u64, name: str) -> Posted
             if !p.session.is_empty() { request = request.with_header("Mcp-Session-Id", p.session)? }
             if p.modern {
                 request = request.with_header("Mcp-Method", a.method)?
-                if !a.tool.is_empty() { request = request.with_header("Mcp-Name", header_value(a.tool))? }
+                if !a.about.is_empty() { request = request.with_header("Mcp-Name", header_value(a.about))? }
                 for (header, value) in a.headers { request = request.with_header(header, value)? }
             }
             request = request.with_json_body(body).with_timeout(http.ClientTimeout { headers_ms: limit_ms, idle_ms: limit_ms, total_ms: limit_ms })

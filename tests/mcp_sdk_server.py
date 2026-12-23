@@ -33,4 +33,22 @@ def surroundings() -> str:
     """Names the environment variables it can see."""
     return ",".join(sorted(k for k in os.environ if k not in ("LC_CTYPE", "__CF_USER_TEXT_ENCODING")))
 
+@server.prompt()
+def review(code: str, tone: str = "kind") -> str:
+    """Reviews code."""
+    return f"Review this in a {tone} tone: {code}"
+
+@server.resource("note://first")
+def first() -> str:
+    """The first note"""
+    return "Remember the milk"
+
+@server.resource("note://by-name/{name}")
+def by_name(name: str) -> str:
+    """Any note"""
+    return f"A note about {name}"
+
+@server.resource("note://picture", mime_type="image/png")
+def picture() -> bytes: return b"\x89PNG"
+
 server.run("stdio" if how == "stdio" else "streamable-http", **(http if new else {}))

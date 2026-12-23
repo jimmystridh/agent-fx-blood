@@ -10,7 +10,7 @@ fn kept_path(server: Server) -> str {
         .Address { url } => url.clone()
         .Program { command, args, .. } => "$command ${std.text.join(args, " ")}"
     }
-    let hash = std.hash.blake3(std.bytes.of_str("${server.name}\n$about"))
+    let hash = std.hash.blake3(std.bytes.of_str("${server.name}\n$about\n${server.with_prompts} ${server.with_resources}"))
     let name = ""
     for b in hash[0..12] { name.push(std.text.show(b.to_u64() + 256)) }
     "${server.cache_folder}/$name.json"
@@ -64,24 +64,56 @@ fn tools_of(mut l: Link, server: Server) -> Vec<Tool>
 fn list(mut l: Link, server: Server) -> Vec<Tool>
     needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.ToolError }
 {
+    let has_more = server.with_prompts || server.with_resources
+    let found: Vec<Tool> = []
+    for t in listed(mut l, server, "tools/list", "tools", has_more)? { if read_tool(t, server.name) is .Some(tool) { found.push(tool.clone()) } }
+    if server.with_prompts {
+        for p in listed(mut l, server, "prompts/list", "prompts", true)? { if read_prompt(p, server.name) is .Some(tool) { found.push(tool.clone()) } }
+    }
     let tools: Vec<Tool> = []
+    for tool in found {
+        let wanted = server.only.is_empty() || server.only.contains(tool.name)
+        if wanted && !tools.any({ known => known.offered == tool.offered }) { tools.push(tool.clone()) }
+    }
+    if server.with_resources {
+        for tool in resource_tools(server.name) { if !tools.any({ known => known.offered == tool.offered }) { tools.push(tool.clone()) } }
+    }
+    tools
+}
+
+const NO_SUCH_METHOD: i64 = -32601
+
+/// Everything on the pages of a list. A server that doesn't have such a list has an empty one if
+/// `may_lack` it.
+fn listed(mut l: Link, server: Server, method: str, key: str, may_lack: bool) -> Vec<std.json.Value>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.ToolError }
+{
+    let all: Vec<std.json.Value> = []
     let cursor = ""
     for _ in 0..MOST_PAGES {
         let fields = if cursor.is_empty() { "" } else { "\"cursor\":${quoted(cursor)}" }
-        let page = match ask(mut l, server, Ask { method: "tools/list", fields }, server.start_ms)? {
+        let page = match ask(mut l, server, Ask { method: method.clone(), fields }, server.start_ms)? {
             .Result { value } => value.clone()
-            .Refused { message, .. } => fail agent.ToolError { why: message.clone() }
-        }
-        if page.get_view("tools") is .Some(listed) {
-            for i in 0..listed.len() {
-                if listed.at_view(i) is .Some(t) && read_tool(t.to_owned(), server.name) is .Some(tool) {
-                    let wanted = server.only.is_empty() || server.only.contains(tool.name)
-                    if wanted && !tools.any({ known => known.offered == tool.offered }) { tools.push(tool.clone()) }
-                }
+            .Refused { code, message } => {
+                if may_lack && code == NO_SUCH_METHOD { return [] }
+                fail agent.ToolError { why: message.clone() }
             }
+        }
+        if page.get_view(key) is .Some(items) {
+            for i in 0..items.len() { if items.at_view(i) is .Some(item) { all.push(item.to_owned()) } }
         }
         cursor = text_at(page, "nextCursor")
         if cursor.is_empty() { break }
     }
-    tools
+    all
+}
+
+fn list_resources(mut l: Link, server: Server, wanted: str) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.ToolError }
+{
+    let lines: Vec<str> = []
+    for r in listed(mut l, server, "resources/list", "resources", true)? { if resource_line(r, wanted) is .Some(line) { lines.push(line.clone()) } }
+    for r in listed(mut l, server, "resources/templates/list", "resourceTemplates", true)? { if resource_line(r, wanted) is .Some(line) { lines.push(line.clone()) } }
+    if lines.is_empty() { return if wanted.is_empty() { "The server has nothing to read." } else { "Nothing has \"$wanted\" in it." } }
+    std.text.join(lines, "\n")
 }
