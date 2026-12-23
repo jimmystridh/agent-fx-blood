@@ -15,7 +15,7 @@
 # needs none of these. The signed x-goog-iap-jwt-assertion is what identifies the user.
 http://:{$PORT:8080} {
 	request_body {
-		max_size 256KB
+		max_size 15MB
 	}
 	reverse_proxy 127.0.0.1:{$SERVER_PORT:8090} {
 		flush_interval -1
@@ -95,6 +95,14 @@ http://127.0.0.1:{$EGRESS_PORT:8081} {
 			header_up Host {upstream_hostport}
 			header_up Dd-Api-Key {$DD_API_KEY}
 			header_up Compute_stats true
+		}
+	}
+	# Metrics, used only when the server is given METRICS_URL.
+	handle /metrics/datadog {
+		rewrite * /v1/metrics
+		reverse_proxy https://otlp.datadoghq.eu {
+			header_up Host {upstream_hostport}
+			header_up Dd-Api-Key {$DD_API_KEY}
 		}
 	}
 	handle_path /iap/* {

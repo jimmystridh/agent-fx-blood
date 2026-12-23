@@ -37,7 +37,7 @@ spec:
         - {name: IAP_AUDIENCE, value: /projects/PROJECT_NUMBER/locations/REGION/services/blood-agents}
         - {name: IAP_KEYS_URL, value: 'http://127.0.0.1:8081/iap/iap/verify/public_key-jwk'}
         - {name: GOOGLE_MODELS_URL, value: 'http://127.0.0.1:8081/model/v1/projects/PROJECT_ID/locations/eu'}
-        - {name: GEMINI_MODEL, value: google/gemini-3.8-flash}
+        - {name: GEMINI_MODEL, value: gemini-3.8-flash}
         # The first one answers. The others stand in while it isn't available, or when it refuses.
         - {name: CLAUDE_MODELS, value: 'claude-opus-5-6,claude-opus-5-5'}
         - {name: SONNET_MODELS, value: 'claude-sonnet-5-6,claude-sonnet-5-5'}
