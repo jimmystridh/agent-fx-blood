@@ -1,8 +1,8 @@
 # agent-fx-blood: a Blood-native agent library
 
-Status: draft 8, 2026-12-23. M0 to M5 are built; GitHub, BigQuery, tracing and metrics wait for keys and decisions (section 9). The packages are called `agent`. Checked against Blood 0.0.19 on macOS arm64 and Linux.
+Status: draft 9, 2026-12-23. M0 to M6 are built; GitHub, BigQuery, tracing and metrics wait for keys and decisions (section 9). The packages are called `agent`. Checked against Blood 0.0.19 on macOS arm64 and Linux.
 
-**New since draft 7:** files, web search, shortening long conversations, memory, search in documents, messages during a run, handing over and discussing, A2A, AG-UI and MCP, metrics and evaluation.
+**New since draft 8:** graphs, a manager agent, starting over from a step, agents as tools, limits per tool, tools and state of the program that asks, OpenAI's API, agents and skills in files, recordings, visible thoughts, running code, search by meaning, MCP prompts and resources, logs.
 
 ## 1. Goal
 
@@ -13,7 +13,7 @@ A Blood library for running AI agents on a server, used by colleagues as an inte
 - remembers conversations
 - runs multi-step workflows that resume after a failure or a deployment
 - survives a crash in any single tool or agent
-- can be used by other programs over A2A, AG-UI and MCP
+- can be used by other programs over A2A, AG-UI, MCP and OpenAI's API
 
 **Not goals:** compatibility with Microsoft Agent Framework's Python or .NET API ([what it has and this doesn't](docs/agent-framework.md)), customer-facing production use, loading plugins at runtime, or a human approval step.
 
@@ -23,7 +23,7 @@ A Blood library for running AI agents on a server, used by colleagues as an inte
 |---|---|---|
 | D1 | Each run gets its own worker process | A Blood trap (such as an out-of-bounds index) ends the whole process, even from a forked task. A process is the only boundary that contains it. |
 | D2 | Tools are Blood services, turned into tools by `@derive(agent.Tools)` | Blood has no trait objects and can't store closures. Services can do I/O, hold state and be replaced in tests. |
-| D3 | Workflows are ordinary code with saved steps, not a graph of message types | A graph needs a fixed message enum. Saved steps need only `std.Json` on each result, and give resume for free. |
+| D3 | Workflows are ordinary code with saved steps. Graphs are built on top of that, and their messages are text. | Typed messages in a graph would need one fixed enum for all of them. Saved steps need only `std.Json` on each result, and give resume for free. |
 | D4 | All network traffic, in and out, goes through a Caddy container next to the server (the gateway) | Out: Blood's TLS is unaudited and labelled not for production. In: Blood's HTTP server accepts 32 headers of 8 KB in total, and Cloud Run answered 431 to signed-in browsers. The gateway drops headers the server doesn't need. |
 | D5 | Identity-Aware Proxy (IAP) signs users in with their Google accounts and an allowlist, and the server checks IAP's signed token on every request | Nothing to build for sign-in. Google says apps must verify the token, in case IAP is switched off or bypassed. |
 | D6 | All state is in Postgres (Cloud SQL) | Cloud Run's disk is memory that disappears with the instance, and requests can reach any instance. |
@@ -58,6 +58,8 @@ Containers in an instance reach each other on `localhost`. The server listens on
 | `agent` | messages, `Model`, `Toolbox`, the tools derive, the loop, workflow steps, test doubles | `std` only |
 | `agent.models` | `OpenAiChat`, `OpenAiResponses`, `ClaudeOnGoogle`, `Claude`; tokens from Google or Entra, or keys added by the gateway | `agent`, `http` |
 | `agent.mcp` | MCP client over HTTP and stdio | `agent`, `http` |
+| `agent.files` | Agents and skills in files | `agent`, `yaml` |
+| `agent.eval` | Evaluation | `agent` |
 | `agent.server` | HTTP API, chat page, IAP check, workers, leases, tracing | all of the above, `sql.pg`, `tls` (signature check only), `otel` |
 
 `agent` has no network access, so the core can be tested without any host services.
@@ -75,6 +77,12 @@ pub enum Part {
     ToolResult { id: str, content: str, is_error: bool }
     /// Provider data that must be sent back unchanged, such as signed reasoning.
     Opaque { provider: str, json: str }
+    File { id: str, name: str, media_type: str, data: str }
+    Sources { links: Vec<Link>, marks: Vec<Mark>, suggestions: str }
+    /// A summary of what the model was thinking.
+    Thought { text: str }
+    /// Code that the provider ran for the model, and what it printed.
+    Code { language: str, code: str, output: str, failed: bool }
 }
 pub enum Role { user, assistant, tool }
 pub struct Message { role: Role, parts: Vec<Part> }
@@ -94,6 +102,8 @@ pub enum ModelError {
 ```
 
 A provider layer emits `Event.TextDelta` while text arrives, then returns the whole reply. A callback parameter didn't work: in a shared service, Blood refuses closures that capture anything, so middleware couldn't wrap one. `text_sent` tells the retry layer whether the user has already seen part of the answer.
+
+`agent.models.Embeddings` turns texts into vectors, with Google's models or any server in OpenAI's format.
 
 ### 4.3 Tools (**built**)
 
@@ -134,15 +144,20 @@ It calls the model, runs the requested tools, and repeats until there are no too
 
 When a user continues a run, it gets a new budget of turns.
 
+The toolbox is asked for its tools before every turn, so a layer can add or remove some while the run goes on. `Toolbox.AtMost` does that once a tool has been used often enough.
+
+**Tools of the program that asks:** `Toolbox.OfCaller(tools)` offers tools that only the caller can run. When the model calls one, the other calls of that turn are run, and the run ends with `Stop.LeftToCaller` and an event `ToolLeft` for each call that is left. The conversation goes on when a message with the results is added. If the user says something else instead, the model is told that the call was never done.
+
 `ask_for<T>` (section 4.7) asks for an answer that follows the JSON Schema of `T`, in the format of whichever provider is in use.
 
 ### 4.5 Middleware (**built**)
 
-Middleware is a forwarding layer over `Model` or `Toolbox`, with no separate API. v0.1 ships three layers:
+Middleware is a forwarding layer over `Model`, `Toolbox` or the server's `Agents`, with no separate API. A layer over `Agents` surrounds whole runs and can refuse one with `NotAllowed`; `apps/testbed` has an example. These come with the library:
 
 - `Model.Retry(policy)` asks again after temporary failures.
 - `Model.Fallback(models)` asks the next model when one is missing, blocked or overloaded, or refuses. The rest of the run stays with the model that answered. All must share one API.
-- `Toolbox.Allow(names)` offers only some of the tools.
+- `Toolbox.Allow(names)` and `Toolbox.Without(names)` offer only some of the tools.
+- `Toolbox.AtMost(name, calls)` limits how often a tool can be used in a run.
 
 Neither of the first two asks again once text has reached the user, so nobody sees an answer twice.
 
@@ -190,7 +205,25 @@ provide { agent.Steps.Of(progress), agent.Toolbox.Empty, agent.Model.ClaudeOnGoo
 - After changing what a step does, change its name, or resumed runs will reuse the old result. This matters on every deployment, because runs can resume on the new version.
 - The last part, `agent.resume`, is the answer in the conversation, and is streamed to the user. What happens in steps is sent as `step.*` events.
 - Each part can use its own model and tools. In `Research`, Claude plans and writes, and Gemini looks things up.
-- A handoff is a `match` on an enum of agents inside a loop with a maximum count.
+
+**Graphs** are for workflows that are easier to draw than to write:
+
+```blood
+let review = agent.Graph { start: "write", edges: [
+    agent.Edge { from: "write", to: "check" },
+    agent.Edge { from: "check", to: "write", when: "again" },
+    agent.Edge { from: "check", to: "publish", when: "good" },
+] }
+provide { MyNodes.Live } { agent.run_graph(review, question)? }
+```
+
+- `Nodes.visit` does the work of a node and returns a text, and a choice that decides which edges to follow. It is one service, since Blood can't store functions in a graph.
+- Nodes on separate branches run side by side. A node in `joins` waits for all that lead to it.
+- Every visit is a saved step, also when the graph goes in circles. `most_visits` stops one that never ends.
+- `Graph.chain` and `Graph.side_by_side` build the common ones. A node can run another graph with a `prefix`.
+- `problem` finds mistakes, such as an edge to nowhere, and `mermaid` draws the graph as text.
+
+**Starting over:** a run can be continued from any of its finished steps instead of from where it ended. That step and everything that began or was said after it are deleted.
 
 ### 4.8 MCP client (**built**)
 
@@ -202,6 +235,8 @@ provide { agent.Steps.Of(progress), agent.Toolbox.Empty, agent.Model.ClaudeOnGoo
 - Tools that the server marks as read-only count as `safe_to_retry`.
 - The list of tools is kept for an hour in a file, so most runs start without asking the server.
 - If a server can't be reached, the run goes on without its tools.
+- With `with_prompts`, each of the server's prompts becomes a tool that returns its text. With `with_resources`, one tool lists the resources and another reads them. Both are off by default, because they take up room in every request.
+- Sampling is left out: MCP deprecated it in version `2026-07-28`.
 - Results over 50,000 bytes are cut, and the model is told. The model reads every result again in each later turn, so this limit decides most of what a question costs. `Research` uses 12,000.
 - A child process gets only the environment it is given, and is stopped with the run.
 
@@ -275,10 +310,16 @@ When the text of a conversation has grown beyond `Config.shorten_above` (100,000
 
 - `agent.team` runs one agent that may hand the conversation over to a colleague, through a tool that `Toolbox.HandOver` adds. The one who took over answers the next question too.
 - `agent.discuss` lets agents take turns, in saved steps, with a function that decides who speaks next.
+- `agent.manage` gives a question to a manager. It makes a plan, hands out tasks to colleagues, up to four at a time, looks at the results after each round, and makes a new plan if it gets stuck. `Project team` in `apps/assistant` uses it.
+- `Toolbox.Agent(name, about, config)` offers an agent as a tool to another. What it does is saved and shown as a step.
 
 ### 4.13 Evaluation (**built**)
 
 `agent.eval.evaluate` asks an agent a list of questions, with files or earlier messages if a case has them, each several times, and checks every answer: words it must or mustn't have, tools it must or mustn't use and with what arguments, time and tokens, and anything else through another model as the judge. The judge gives its reason before its decision. The assistant's own cases are in `evals/assistant.json`.
+
+### 4.14 Agents and skills in files (**built**)
+
+`agent.files` reads agents in Agent Framework's YAML format and skills in the format of [Agent Skills](https://agentskills.io). [docs/files.md](docs/files.md) describes both. What can't be followed is refused, never ignored.
 
 ## 5. Server
 
@@ -325,13 +366,15 @@ Access is a list of people or a Google group with the role "IAP-secured Web App 
 | `POST /v1/runs/{id}/messages` | Say something more while the run goes on. The model reads it before its next turn. 409 if the run is over. |
 | `GET /v1/runs/{id}/suggestions` | Google's search suggestions, as a page for a sandboxed frame |
 | `GET /v1/runs/{id}/events?after=N` | Reconnect to a run, on any instance |
-| `POST /v1/runs/{id}/resume` | Continue a failed or cancelled run, if it is the latest one. SSE stream. |
+| `POST /v1/runs/{id}/resume` | Continue a failed or cancelled run, if it is the latest one. With `{"from_step": NAME}`, start any finished run over from that step. SSE stream. |
 | `DELETE /v1/runs/{id}` | Cancel: at once on the instance that has the run, and within 5 seconds through another |
 | `GET /v1/facts`, `DELETE /v1/facts/{id}` | What the user asked it to remember |
 | `GET /v1/documents`, `POST /v1/documents`, `DELETE /v1/documents/{id}` | The user's documents |
 | `POST /a2a/{agent}`, `GET /a2a/{agent}/.well-known/agent-card.json` | A2A (section 5.11) |
 | `POST /ag-ui/{agent}` | AG-UI |
 | `POST /mcp` | MCP |
+| `GET /v1/models`, `POST /v1/chat/completions` | OpenAI's Chat Completions |
+| `POST /v1/responses`, `GET /v1/responses/{id}`, `POST /v1/responses/{id}/cancel` | OpenAI's Responses |
 | `GET /health` | Liveness |
 
 - A session belongs to one user. Other users get 404.
@@ -342,6 +385,8 @@ Access is a list of people or a Google group with the role "IAP-secured Web App 
 ### 5.4 Events
 
 `message`, `run.started`, `turn.restarted`, `text.delta`, `text.saved`, `tool.started`, `tool.finished`, `usage`, `run.finished`, and `run.stopped` for an ending that was undone by continuing. Steps send `step.started`, `step.finished` and `step.failed`, and what happens inside one is sent as `step.message`, `step.tool.started` and so on, with the step's name. Workers send the same events to the server as JSON lines.
+
+`thought.delta` is a piece of the model's reasoning, `tool.left` a call that the program that asked has to do, and `state` what an AG-UI page shows after the agent has changed it.
 
 - Every event is saved before it is forwarded, except text. Text is forwarded at once without an ID, and saved in batches every 500 ms.
 - `text.saved` carries the ID of a saved batch. After a lost connection, the client drops text that never got an ID and asks for everything after the last ID.
@@ -416,11 +461,13 @@ There are also `said` (messages during a run), `files`, `facts`, `documents`, `p
 
 Facts and documents are kept until the user deletes them.
 
-**Search in documents** uses Postgres's own text search, on passages of up to 1,400 bytes that carry their heading. Words are matched by their stem in Swedish and English, and long words also by their beginning. There are no embeddings: the embedding models tried weren't available in the EU location. PDFs are read once, by Gemini, when they are added.
+**Search in documents** uses Postgres's own text search, on passages of up to 1,400 bytes that carry their heading. Words are matched by their stem in Swedish and English, and long words also by their beginning. PDFs are read once, by Gemini, when they are added.
 
-### 5.9 Tracing and metrics (**built**, off)
+If `EMBEDDINGS_URL` is set, passages are also found by what they mean, in any language. A background task turns each passage into 768 bits, one for the sign of each number of its embedding, and a question finds those that differ in the fewest bits. That needs no extension and 96 bytes a passage. The results of both searches are merged by rank. If the embedding model is away, the search goes on by words alone.
 
-One trace per run, with the run's ID as the trace ID. It has spans for the run, each step, each model call and each tool call, named after OpenTelemetry's conventions for generative AI. The server makes them from the workers' events, so a crashed worker still leaves a complete trace. Token counts and the time to the first words are included. Questions, answers, tool arguments and results are never included.
+### 5.9 Traces, metrics and logs (**built**; traces and metrics are off)
+
+One trace per run, with the run's ID as the trace ID. It has spans for the run, each step, each model call and each tool call, named after OpenTelemetry's conventions for generative AI. The server makes them from the workers' events, so a crashed worker still leaves a complete trace. Token counts and the time to the first words are included. Questions, answers, tool arguments and results are included only with `TRACES_CONTENT=yes`, each cut at 20,000 bytes, and without files or the agent's instructions. Leave it off where colleagues expect their conversations to be private.
 
 They are sent as OTLP over HTTP to `TRACES_URL` through the gateway, which has a route for each of:
 
@@ -432,6 +479,8 @@ They are sent as OTLP over HTTP to `TRACES_URL` through the gateway, which has a
 A receiver that is slow or down never delays a run: traces that can't be delivered are dropped.
 
 **Metrics** are made from the finished traces and sent to `METRICS_URL`: `gen_ai.client.operation.duration` for models, tools and whole runs, and `gen_ai.client.token.usage`, with the buckets that OpenTelemetry advises. Agent Framework uses the same names. Each request holds only what is new (delta temporality), because Datadog drops running totals without an error. The gateway has a route to Datadog EU.
+
+**Logs** go to standard error, as text or, with `LOG_FORMAT=json`, as one JSON object a line with the severity, the time, the run and its trace. Every run leaves a line with its agent, result, duration and tokens, and a tool that crashed or hung is named. The reason why a run failed is in it, but nothing else of what was said.
 
 ### 5.10 Chat page (**built**)
 
@@ -445,13 +494,16 @@ Plain HTML, CSS and JavaScript in `pkg/server/web`, without a build step or anyt
 
 ### 5.11 Other protocols (**built**)
 
-Three translators turn a run's events into another protocol's, so all runs share the same workers, storage and sign-in.
+Four translators turn a run's events into another protocol's, so all runs share the same workers, storage and sign-in.
 
 | Protocol | What it reaches | Left out |
 |---|---|---|
 | A2A 1.0 (JSON-RPC and SSE) | A run is a task, and a `contextId` is a conversation. A message to a running task is added to it. | Push notifications, listing tasks, files by address |
-| AG-UI 1.0 | A thread is a conversation. The first request may bring what was said before. | Tools and state in the page |
+| AG-UI 1.0 | A thread is a conversation. The first request may bring what was said before. The page may bring tools, which it runs itself, and a state, which the agent changes with the tool `change_state`. | Changes to the state in pieces (`STATE_DELTA`) |
 | MCP, with and without a handshake | Each agent is a tool that takes a question and, to go on, a conversation. Steps and tool calls are reported as progress. | Everything but tools |
+| OpenAI's Chat Completions and Responses | Each agent is a model. Instructions, tools of the type `function` and a `json_schema` for the answer are passed on to the agent. | Settings of a bare model, such as the temperature, are ignored. More than one answer, a forced tool and files by address are refused. |
+
+Clients of Chat Completions, and some of AG-UI, send the whole conversation each time. The ID of a call that is left to them names the run that waits for the result, so the run's own conversation goes on, with everything the model needs back. Conversations from Chat Completions, or from Responses with `store: false`, are deleted after a day.
 
 A client is let in by the same sign-in as a person. On Cloud Run, a program needs an identity on IAP's allowlist, such as a service account. That hasn't been tried.
 
@@ -491,7 +543,7 @@ A client is let in by the same sign-in as a person. On Cloud Run, a program need
 - Browser tests (`tests/page_tests.py`) use the chat page in a real Chrome: hostile Markdown, lost connections, stopping, continuing, reloading and small screens.
 - MCP tests run against servers built with the old and the new official Python SDK, and against one that misbehaves.
 - Trace tests check every trace and metric against OpenTelemetry's own types.
-- Protocol tests (`tests/protocol_tests.py`) use the official A2A, AG-UI and MCP clients, and Agent Framework's own for each.
+- Protocol tests (`tests/protocol_tests.py`) use the official A2A, AG-UI, MCP and OpenAI clients, and Agent Framework's own for each.
 - `tools/test.sh` runs everything. The CI workflow runs it on Linux x86-64.
 
 ## 9. Milestones
@@ -504,6 +556,7 @@ A client is let in by the same sign-in as a person. On Cloud Run, a program need
 | M3 built, waiting for keys | MCP client and tracing | The GitHub and BigQuery servers work unchanged, and one Datadog trace shows the whole run |
 | M4 **done** | Workflows | A workflow killed halfway resumes without repeating finished steps |
 | M5 **done** | The biggest gaps to Agent Framework | Its own clients can use the agents, and the assistant passes its evaluation |
+| M6 **done** | Most of what was still missing | All but 25 of the 93 features in the comparison with Agent Framework are there in full |
 
 M1 comes before the other providers because it tests the riskiest assumptions: IAP, Cloud Run and moving runs between instances.
 

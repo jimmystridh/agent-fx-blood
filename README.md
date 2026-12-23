@@ -4,16 +4,17 @@ Run AI agents on a server, in [Blood](https://github.com/anomalyco/blood).
 
 - **Tools are ordinary services.** A derive turns a Blood service into tools, with their JSON Schema.
 - **Many models, one interface.** Gemini, Claude, OpenAI, Azure, and anything that speaks Chat Completions, such as Ollama. A conversation can change model halfway, and another model can step in when one fails.
-- **Files and web search.** Images, PDFs and text go to the model, and Gemini's answers link to the pages they came from.
-- **MCP servers** over HTTP or as child processes.
-- **Workflows that survive restarts.** They are plain code with saved steps. Agents can also hand over to each other or discuss a question.
-- **A server** with sign-in, a chat page, saved conversations, memory, search in your own documents, traces and metrics. Each run has its own process, so a tool that crashes or hangs hurts nobody else, and a deployment in the middle of an answer loses nothing.
-- **Open protocols.** Other programs reach the same agents over A2A, AG-UI or MCP, Microsoft Agent Framework among them.
+- **Files, web search and code.** Images, PDFs, recordings and text go to the model. Gemini's answers link to the pages they came from, and it can calculate and draw charts with Python.
+- **MCP servers** over HTTP or as child processes, with their tools, prompts and resources.
+- **Workflows that survive restarts.** They are plain code with saved steps, or graphs. Agents can hand over to each other, discuss a question, or work for a manager that plans.
+- **Agents and skills in files.** An agent without code of its own is [a YAML file](docs/files.md).
+- **A server** with sign-in, a chat page, saved conversations, memory, search in your own documents by words and by meaning, traces, metrics and logs. Each run has its own process, so a tool that crashes or hangs hurts nobody else, and a deployment in the middle of an answer loses nothing.
+- **Open protocols.** Other programs reach the same agents over A2A, AG-UI, MCP or OpenAI's API, Microsoft Agent Framework among them. They can bring tools of their own.
 - **Evaluation.** Ask an agent a list of questions several times, and check the answers with rules or with another model.
 
 It is an experiment. Blood is pre-alpha, its TLS and cryptography are unaudited, and this library changes without notice.
 
-The idea came from Microsoft Agent Framework, which does far more: [what it has and this doesn't](docs/agent-framework.md). The two projects have no connection.
+The idea came from Microsoft Agent Framework, which is far larger: [what it has and this doesn't](docs/agent-framework.md). The two projects have no connection.
 
 ## A first agent
 
@@ -58,6 +59,7 @@ If the server stops in the middle, another one goes on from the last finished st
 | `pkg/mcp` | The MCP client |
 | `pkg/server` | The server and its chat page |
 | `pkg/eval` | Evaluation |
+| `pkg/files` | Agents and skills in files |
 | `evals` | What the assistant is evaluated on |
 | `apps/hello` | The smallest agent |
 | `apps/assistant` | The assistant that runs on Cloud Run |
