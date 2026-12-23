@@ -178,7 +178,7 @@ fn Shelf.read() -> Shelf needs { std.sys.Env, std.sys.Fs } fails { agent.files.B
 
 /// Whose models an agent in a file may use. Without one it gets Google's.
 const PROVIDERS: Vec<str> = ["", "Google", "Anthropic"]
-const BUILT_IN: Vec<str> = ["Auto", "Gemini", "Claude", "Claude Sonnet", "Second opinion", "Research", "GPT", "GPT on Azure", agent.server.READER]
+const BUILT_IN: Vec<str> = ["Auto", "Gemini", "Claude", "Claude Sonnet", "Second opinion", "Project team", "Research", "GPT", "GPT on Azure", agent.server.READER]
 
 const FOR_CLAUDE: str = "for questions that take real thought: weighing options, reviewing or writing code or long texts, tricky reasoning"
 const FOR_GEMINI: str = "for quick questions, for anything that has to be looked up on the web, for charts, and for listening to recordings"
@@ -203,6 +203,7 @@ layer Colleagues(at: Providers, tools: ToolServers, local_token: str, shelf: She
             all.push(agent.server.AgentInfo { name: "Claude", about: "Opus, for harder questions" })
             all.push(agent.server.AgentInfo { name: "Claude Sonnet", about: "Everyday questions that need more thought" })
             all.push(agent.server.AgentInfo { name: "Second opinion", about: "Gemini and Claude discuss the question before you get an answer. Takes a minute or two." })
+            all.push(agent.server.AgentInfo { name: "Project team", about: "A manager plans the work for a researcher, an analyst and a critic. Takes several minutes." })
             all.push(agent.server.AgentInfo { name: "Research", about: "Splits a question up, looks it up and writes a summary. Takes a few minutes." })
             for a in shelf.agents { all.push(agent.server.AgentInfo { name: a.name.clone(), about: a.about.clone() }) }
         }
@@ -218,6 +219,7 @@ layer Colleagues(at: Providers, tools: ToolServers, local_token: str, shelf: She
             "Claude" => claude(d, at.claude, progress)?
             "Claude Sonnet" => claude(d, at.sonnet, progress)?
             "Second opinion" => provide { agent.models.Credentials.Google(local_token) } { second_opinion(d, progress)? }
+            "Project team" => provide { agent.models.Credentials.Google(local_token) } { project(d, progress)? }
             "Research" => provide { agent.models.Credentials.Google(local_token) } { research(d, progress)? }
             who if who == agent.server.READER => provide { agent.models.Credentials.Google(local_token), agent.Model.Gemini(at.gemini_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Toolbox.Empty } { read_out(at.gemini, progress)? }
             "GPT" => provide { agent.models.Credentials.AddedByProxy, agent.Model.OpenAiResponses(at.openai), agent.Toolbox.Empty } { answer(config("openai", at.openai_model), d, progress)? }
