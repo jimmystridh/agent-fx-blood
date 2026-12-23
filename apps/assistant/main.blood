@@ -79,7 +79,7 @@ fn answer(config: agent.Config, d: Desk, progress: agent.Progress, colleagues: V
 }
 
 /// Only Gemini searches the web: Google doesn't let Claude do it unless the organisation allows that.
-const DRAWING: str = " When the user wants a chart or diagram, draw it with matplotlib and show it: they see the picture above your answer, so never draw with text characters."
+const DRAWING: str = " When the user wants a chart or diagram, draw it with matplotlib and show it: they see the picture beside your answer, so never draw with text characters. They see every picture that your code makes, so draw each chart once and leave small flaws alone. Each piece of code starts from nothing and has to import what it uses. Use horizontal bars when the labels are names."
 
 fn gemini_config(model: str, instructions: str = INSTRUCTIONS) -> agent.Config {
     let c = config("gcp.vertex_ai", model, "$instructions$DRAWING")
