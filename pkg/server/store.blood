@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, owner TEXT NOT NULL, n
 CREATE INDEX IF NOT EXISTS documents_of_owner ON documents(owner);
 CREATE TABLE IF NOT EXISTS passages(document TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, n BIGINT NOT NULL, body TEXT NOT NULL, words TSVECTOR NOT NULL, PRIMARY KEY(document, n));
 CREATE INDEX IF NOT EXISTS words_of_passages ON passages USING GIN(words);
+ALTER TABLE passages ADD COLUMN IF NOT EXISTS meaning BIT(768);
+CREATE INDEX IF NOT EXISTS passages_to_learn ON passages(document, n) WHERE meaning IS NULL;
 CREATE TABLE IF NOT EXISTS schema_is(version TEXT NOT NULL);
 """
 

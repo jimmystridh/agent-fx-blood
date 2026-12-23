@@ -34,7 +34,7 @@ enum Ask {
     Heard
     Remember { fact: str }
     Forget { id: i64 }
-    Search { words: str }
+    Search { question: str, words: str }
     Read { document: str, from: i64 }
 }
 

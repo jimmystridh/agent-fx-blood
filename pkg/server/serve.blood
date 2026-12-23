@@ -78,7 +78,21 @@ fn start_measured(move config: Config) needs { Agents, Traces, agent.models.Cred
     provide { Traces.Measured(url, otel.resource_from_env()) } { start_signed_in(move config)? }
 }
 
+/// Documents are also searched by what they mean if there is an embedding model at `EMBEDDINGS_URL`:
+/// one of Google's, or `EMBEDDINGS_MODEL` in OpenAI's format.
 fn start_signed_in(move config: Config) needs { Agents, Traces, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+    let url = setting("EMBEDDINGS_URL", "")
+    let model = setting("EMBEDDINGS_MODEL", "")
+    if url.is_empty() {
+        provide { agent.models.Embeddings.None } { start_learned(move config)? }
+    } else if model.is_empty() {
+        provide { agent.models.Credentials.Google(setting("GOOGLE_TOKEN", "")), agent.models.Embeddings.Google(url) } { start_learned(move config)? }
+    } else {
+        provide { agent.models.Credentials.AddedByProxy, agent.models.Embeddings.OpenAi(url, model) } { start_learned(move config)? }
+    }
+}
+
+fn start_learned(move config: Config) needs { Agents, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     if std.sys.Env.var("DEV_USER") is .Some(email) {
         if on_cloud_run() { fail Misconfigured { why: "DEV_USER turns sign-in off, so it isn't allowed on Cloud Run" } }
         provide { SignIn.Dev(email) } { serve(move config)? }
@@ -105,7 +119,7 @@ fn prepare(pool: sql.pg.Pool) needs { std.sys.Host } fails { Misconfigured } {
     fail Misconfigured { why: "the database can't be used" }
 }
 
-pub fn serve(move config: Config) needs { Agents, SignIn, Traces, std.sys.Host, std.tasks.Tasks } fails { Misconfigured } {
+pub fn serve(move config: Config) needs { Agents, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks } fails { Misconfigured } {
     let program = std.sys.Process.self_path() catch { _ => fail Misconfigured { why: "the program can't find itself" } }
     let pool_config = sql.pg.PoolConfig { pg: config.database, max_size: config.database_connections, acquire_timeout_ms: 10000, test_on_checkout: true }
     let pool = sql.pg.Pool.open(pool_config) catch { e => fail Misconfigured { why: "database settings: $e" } }
@@ -128,6 +142,7 @@ pub fn serve(move config: Config) needs { Agents, SignIn, Traces, std.sys.Host, 
                 let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
                 crew.push_linear(fork { keep_house(desk, pool) })
                 crew.push_linear(fork { send_traces(desk.jobs) })
+                crew.push_linear(fork { learn_meanings(desk.jobs, pool) })
                 crew.push_linear(fork { api.run() })
                 for _ in 0..desk.limits.active_runs { crew.push_linear(fork { run_queued(desk, pool) }) }
                 provide { http.WorkerLane.FromPool(api) } {

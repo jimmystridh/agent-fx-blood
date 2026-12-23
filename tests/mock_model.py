@@ -6,8 +6,20 @@ It also serves the public keys for the test sign-in tokens.
 letters at a time. "big N" streams N KiB of text. "tools JSON" asks for the listed tool calls, then says "done"; as an object with
 "say" and "calls" it says something before the calls. "flow JSON" answers with the JSON if the answer has to follow a schema, and otherwise repeats
 its instructions. "status N" fails with that HTTP status. "cut" ends the stream early.
+
+It is an embedding model too, in Google's format and in OpenAI's: texts mean the same if they are about
+the same of `SUBJECTS`. It can't read a text with "indigestible", and is out of order while `embedding_status` says so.
 """
-import base64, http.server, json, pathlib, sys, threading, time
+import base64, http.server, json, pathlib, random, sys, threading, time
+
+SUBJECTS = {"stay": ["hotell", "accommodation"], "food": ["mat", "eat"], "dogs": ["hund", "puppy"]}
+embedded = []
+embedding_status = 200
+
+def embedding(text, size):
+    numbers = lambda seed: [random.Random(f"{seed} {i}").uniform(-1, 1) for i in range(size)]
+    about = [name for name, words in SUBJECTS.items() if any(w in text.lower() for w in words)] or [text]
+    return [sum(ns) for ns in zip(*[numbers(a) for a in about], [n / 4 for n in numbers(text)])]
 
 requests = []
 key_fetches = []
@@ -28,8 +40,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         data = f"data: {json.dumps(event)}\n\n".encode()
         self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data)); self.wfile.flush()
 
+    def embed(self, request):
+        google = "requests" in request
+        texts = [r["content"]["parts"][0]["text"] for r in request["requests"]] if google else request["input"]
+        embedded.append(texts)
+        status = 400 if any("indigestible" in t for t in texts) else embedding_status
+        all = [embedding(t.rpartition(": ")[2] if google else t, request["requests"][i]["outputDimensionality"] if google else request["dimensions"]) for i, t in enumerate(texts)]
+        answer = {"error": {"message": "mock failure"}} if status != 200 else {"embeddings": [{"values": v} for v in all]} if google else {"data": [{"index": i, "embedding": v} for i, v in reversed(list(enumerate(all)))]}
+        body = json.dumps(answer).encode()
+        self.send_response(status); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if "embed" in self.path.lower(): return self.embed(request)
         requests.append(request)
         messages = request["messages"]
         last_user = max(i for i, m in enumerate(messages) if m["role"] == "user")

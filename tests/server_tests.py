@@ -743,7 +743,7 @@ def starting_leaves_the_tables_alone(database):
 
 def documents_can_be_searched(s, database):
     def found(s, words):
-        es = s.ask("tools " + json.dumps([["search_documents", {"words": words}]]))
+        es = s.ask("tools " + json.dumps([["search_documents", {"question": "", "words": words}]]))
         assert results(es), json.dumps(es)[-900:]
         return results(es)[0]
     add = lambda name, kind, data: s.call("POST", "/v1/documents", sent(name, kind, data))
@@ -787,6 +787,29 @@ def documents_can_be_searched(s, database):
     for d in s.call("GET", "/v1/documents")[1]["documents"]: assert s.call("DELETE", f"/v1/documents/{d['id']}")[0] == 204
     assert found(s, "walruses")["is_error"]
 
+def documents_are_found_by_what_they_mean(database):
+    def found(s, question, words=""): return results(s.ask("tools " + json.dumps([["search_documents", {"question": question, "words": words}]])))[0]
+    unlearned = lambda: psql("SELECT count(*) FROM passages WHERE meaning IS NULL", database)
+    guide = "# Hotell\n\nHögst 1500 kronor.\n\n# Mat\n\nLunch ingår.\n\n# Kod\n\nThis is indigestible."
+    before = Server(database).ready()
+    assert before.call("POST", "/v1/documents", sent("Guide.md", "text/markdown", guide.encode()))[0] == 201
+    assert found(before, "What may accommodation cost?", "accommodation")["is_error"] and unlearned() == "3"
+    before.kill()
+    s = Server(database, EMBEDDINGS_URL=f"http://127.0.0.1:{MODEL_PORT}/m:batchEmbedContents", GOOGLE_TOKEN="t").ready()
+    try:
+        until(lambda: unlearned() == "0")
+        assert any(t.startswith("title: Guide.md | text: # Hotell") for texts in mock_model.embedded for t in texts), mock_model.embedded
+        assert found(s, "What may accommodation cost?")["content"].count("[Guide.md") == 1 and "1500" in found(s, "What may accommodation cost?")["content"]
+        assert found(s, "Who won in 1994?")["is_error"] and "indigestible" in found(s, "", "indigestible")["content"]
+        both = found(s, "May I bring a puppy? When do we eat?", "kronor")["content"]
+        assert "1500" in both, both
+        mock_model.embedding_status = 503
+        assert "1500" in found(s, "What may accommodation cost?", "kronor")["content"] and "meaning wasn't found" in s.output()
+    finally: mock_model.embedding_status = 200; s.kill()
+    other = Server(database, EMBEDDINGS_URL=f"http://127.0.0.1:{MODEL_PORT}/v1/embeddings", EMBEDDINGS_MODEL="m").ready()
+    try: assert "Lunch" in found(other, "When do we eat?")["content"]
+    finally: other.kill()
+
 def long_conversations_are_shortened_once(s):
     session = s.session()
     for i in range(3): s.ask(f"say answer{i} " + "word " * 25, session, agent="brief")
@@ -814,7 +837,7 @@ SHARED = [thoughts_code_and_pictures_are_shown_and_saved, recordings_reach_the_m
           a_crashing_tool_is_reported_to_the_model, a_tool_that_always_crashes_ends_the_run, a_workflow_keeps_its_steps_apart, a_failed_run_can_be_continued, an_impossible_position_is_harmless, long_answers_arrive_whole_even_when_read_slowly, a_long_conversation_comes_in_parts,
           a_running_answer_is_only_told_once, a_worker_waits_until_its_tool_call_is_saved, conversations_are_listed_and_deleted, a_tool_that_prints_fails_the_run, model_errors_reach_the_user, a_run_can_be_cancelled, one_run_at_a_time, bad_requests_are_refused,
           unusual_text_survives, closed_browsers_are_forgotten, many_runs_at_once, a_failed_run_does_not_break_the_conversation, others_cannot_see_it]
-OWN = [another_server_can_show_a_run, heavy_runs_take_turns, starting_leaves_the_tables_alone, a_killed_server_loses_nothing, a_lost_database_connection_does_not_stop_a_run, viewers_of_a_deleted_conversation_are_let_go, a_deployment_in_mid_answer_loses_nothing, a_short_answer_finishes_during_shutdown, a_run_that_takes_too_long_is_stopped, a_killed_workflow_repeats_nothing_that_finished,
+OWN = [documents_are_found_by_what_they_mean, another_server_can_show_a_run, heavy_runs_take_turns, starting_leaves_the_tables_alone, a_killed_server_loses_nothing, a_lost_database_connection_does_not_stop_a_run, viewers_of_a_deleted_conversation_are_let_go, a_deployment_in_mid_answer_loses_nothing, a_short_answer_finishes_during_shutdown, a_run_that_takes_too_long_is_stopped, a_killed_workflow_repeats_nothing_that_finished,
        a_tool_that_takes_too_long_is_reported_to_the_model, old_conversations_are_deleted,
        runs_wait_for_a_free_place, sign_in_cannot_be_switched_off_on_cloud_run, requests_without_a_token_are_refused, iap_tokens_are_checked]
 

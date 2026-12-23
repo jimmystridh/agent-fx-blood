@@ -121,14 +121,75 @@ struct Passage { name: str, n: i64, body: str, last: i64 }
 
 fn shown(p: Passage) -> str { "[${p.name}, passage ${p.n} of ${p.last}]\n${p.body}" }
 
-/// The passages that match most of the words, best first. Words that say nothing are left out.
+/// One bit for each of an embedding's numbers, for whether it's above zero. That finds the same
+/// passages as the numbers do, in a hundredth of the room, and Postgres can compare it by itself.
+fn sketch(numbers: Vec<f64>) -> str {
+    let bits = ""
+    for n in numbers { bits.push(if n > 0.0 { "1" } else { "0" }) }
+    bits
+}
+
+const SKETCH_BITS: u64 = 768
+/// Of the bits, how many may differ. Answers to a question differ in up to 300 and texts about
+/// something else in 335 or more, as measured with `gemini-embedding-2` in Swedish and English.
+const MOST_DIFFERENT: i64 = 322
+
+/// What a question means, or nothing if that can't be found out now. Then only its words count.
+fn meaning_of(question: str) -> str needs { agent.models.Embeddings, std.sys.Stdio } {
+    if question.trim().is_empty() { return "" }
+    let found = try agent.models.Embeddings.embed([question.clone()], .Question, SKETCH_BITS)
+    match found {
+        .Ok(all) => if all.is_empty() { "" } else { sketch(all[0]) }
+        .Err(e) => { std.sys.Stdio.eprintln("a question's meaning wasn't found: $e"); "" }
+    }
+}
+
+@derive(sql.Row)
+struct Unlearned { document: str, n: i64, name: str, body: str }
+
+const LEARNED_AT_ONCE: i64 = 40
+
+@derive(std.Eq, std.Show)
+enum Learned { Some, Nothing, NoModel, NotNow { why: str } }
+
+/// Finds the meaning of the next passages that don't have one. They can be found by their words
+/// until then. This also catches up with documents that were added before there was a model.
+fn learn_some() -> Learned needs { sql.Db, agent.models.Embeddings } fails { sql.Error } {
+    let next = sql.query_as<Unlearned>("SELECT p.document, p.n, d.name, p.body FROM passages p JOIN documents d ON d.id = p.document WHERE p.meaning IS NULL AND p.document = (SELECT document FROM passages WHERE meaning IS NULL LIMIT 1) ORDER BY p.n LIMIT ?", [sql.int(LEARNED_AT_ONCE)])?
+    if next.is_empty() { return .Nothing }
+    let texts: Vec<str> = []
+    for p in next { texts.push(p.body.clone()) }
+    let whole = try agent.models.Embeddings.embed(texts, .Passage { title: next[0].name.clone() }, SKETCH_BITS)
+    if whole is .Ok(all) {
+        if all.is_empty() { return .NoModel }
+        for i in 0..next.len() { keep_meaning(next[i], sketch(all[i]))? }
+        return .Some
+    }
+    if !(whole is .Err(.BadRequest)) { return .NotNow { why: std.text.show(whole) } }
+    for p in next {
+        let alone = try agent.models.Embeddings.embed([p.body.clone()], .Passage { title: p.name.clone() }, SKETCH_BITS)
+        match alone {
+            .Ok(one) => keep_meaning(p, sketch(one[0]))?
+            .Err(.BadRequest) => keep_meaning(p, std.text.repeat("0", SKETCH_BITS))?
+            .Err(e) => return .NotNow { why: std.text.show(e) }
+        }
+    }
+    .Some
+}
+
+fn keep_meaning(p: Unlearned, bits: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE passages SET meaning = ?::text::bit(768) WHERE document = ? AND n = ? AND body = ?", [sql.text(bits), sql.text(p.document), sql.int(p.n), sql.text(p.body)])?
+}
+
+/// The passages that match most of the words or come closest to the meaning, best first. A place in
+/// either order counts the same, since the two measures can't be compared.
 ///
-/// Long words also match by their beginning, since stemming misses many Swedish forms: `hotell` and
-/// `hotellet` have different stems.
-fn search_passages(owner: str, words: str) -> Vec<Passage> needs { sql.Db } fails { sql.Error } {
+/// Words that say nothing are left out. Long words also match by their beginning, since stemming
+/// misses many Swedish forms: `hotell` and `hotellet` have different stems.
+fn search_passages(owner: str, words: str, meaning: str) -> Vec<Passage> needs { sql.Db } fails { sql.Error } {
     sql.query_as<Passage>(
-        "WITH w AS (SELECT DISTINCT word FROM regexp_split_to_table(lower(?), '[^[:alnum:]]+') AS word WHERE word <> '' AND to_tsvector('swedish', word) <> '' AND to_tsvector('english', word) <> ''), q AS (SELECT to_tsquery('simple', string_agg(term, ' | ')) AS any_word FROM (SELECT quote_literal(unnest(tsvector_to_array(to_tsvector('swedish', word) || to_tsvector('english', word)))) AS term FROM w UNION SELECT quote_literal(left(word, greatest(5, length(word) - 3))) || ':*' FROM w WHERE length(word) > 5) terms) SELECT d.name, p.n, p.body, (SELECT max(n) FROM passages WHERE document = d.id) AS last FROM q, documents d JOIN passages p ON p.document = d.id WHERE d.owner = ? AND p.words @@ q.any_word ORDER BY ts_rank(p.words, q.any_word, 1) DESC, d.name, p.n LIMIT ?",
-        [sql.text(words), sql.text(owner), sql.int(MOST_FOUND)],
+        "WITH w AS (SELECT DISTINCT word FROM regexp_split_to_table(lower(?), '[^[:alnum:]]+') AS word WHERE word <> '' AND to_tsvector('swedish', word) <> '' AND to_tsvector('english', word) <> ''), q AS (SELECT to_tsquery('simple', string_agg(term, ' | ')) AS any_word FROM (SELECT quote_literal(unnest(tsvector_to_array(to_tsvector('swedish', word) || to_tsvector('english', word)))) AS term FROM w UNION SELECT quote_literal(left(word, greatest(5, length(word) - 3))) || ':*' FROM w WHERE length(word) > 5) terms), theirs AS (SELECT p.document, p.n, p.words, bit_count(p.meaning # NULLIF(?, '')::text::bit(768)) AS apart FROM documents d JOIN passages p ON p.document = d.id WHERE d.owner = ?), by_words AS (SELECT document, n, row_number() OVER (ORDER BY ts_rank(words, any_word, 1) DESC, document, n) AS place FROM theirs, q WHERE words @@ any_word ORDER BY place LIMIT 40), by_meaning AS (SELECT document, n, row_number() OVER (ORDER BY apart, document, n) AS place FROM theirs WHERE apart <= ? ORDER BY place LIMIT 40) SELECT d.name, p.n, p.body, (SELECT max(n) FROM passages WHERE document = d.id) AS last FROM by_words w FULL JOIN by_meaning m USING (document, n) JOIN passages p USING (document, n) JOIN documents d ON d.id = p.document ORDER BY coalesce(1.0 / (60 + w.place), 0) + coalesce(1.0 / (60 + m.place), 0) DESC, d.name, p.n LIMIT ?",
+        [sql.text(words), sql.text(meaning), sql.text(owner), sql.int(MOST_DIFFERENT), sql.int(MOST_FOUND)],
     )?
 }
 
@@ -146,7 +207,7 @@ fn listed(found: Vec<Passage>, otherwise: str) -> Told {
 }
 
 /// Does what a worker asked for, in the name of the run's user.
-fn serve_ask(ask: Ask, owner: str) -> Told needs { sql.Db } fails { sql.Error } {
+fn serve_ask(ask: Ask, owner: str) -> Told needs { sql.Db, agent.models.Embeddings, std.sys.Stdio } fails { sql.Error } {
     match ask {
         .Heard => Told {}
         .Remember { fact } => {
@@ -155,7 +216,7 @@ fn serve_ask(ask: Ask, owner: str) -> Told needs { sql.Db } fails { sql.Error } 
             if keep_fact(owner, short)? { Told { text: "Remembered." } } else { Told { problem: "There is no room for more. Something has to be forgotten first." } }
         }
         .Forget { id } => if forget_fact(owner, id)? { Told { text: "Forgotten." } } else { Told { problem: "There is no fact with that number." } }
-        .Search { words } => listed(search_passages(owner, words)?, "Nothing in the documents matches. Try other words, or words in the documents' language.")
+        .Search { question, words } => listed(search_passages(owner, words, meaning_of(question))?, "Nothing in the documents matches. Try other words, or words in the documents' language.")
         .Read { document, from } => listed(read_passages(owner, document, from)?, "There is no such document, or nothing from that passage on.")
     }
 }
@@ -177,10 +238,11 @@ pub shareable service Memory {
 /// The documents that the user has added.
 @derive(agent.Tools)
 pub shareable service Documents {
-    /// Searches the user's own documents and returns the passages that match best. Give several
-    /// single words that a passage about the subject would contain, in the documents' language.
+    /// Searches the user's own documents and returns the passages that match best, by meaning and by
+    /// words. `question` is what you want to know, as a whole question. `words` are several single
+    /// words that a passage about it would contain, in the documents' language.
     @agent.tool(safe_to_retry: true)
-    fn search_documents(words: str) -> str fails { agent.ToolError }
+    fn search_documents(question: str, words: str) -> str fails { agent.ToolError }
 
     /// Reads one of the user's documents, some passages at a time, from the one with this number.
     @agent.tool(safe_to_retry: true)
@@ -202,7 +264,7 @@ pub layer Memory.OnServer: Memory needs { Server } {
 }
 
 pub layer Documents.OnServer: Documents needs { Server } {
-    fn search_documents(words: str) -> str fails { agent.ToolError } { asked(.Search { words: words.clone() })? }
+    fn search_documents(question: str, words: str) -> str fails { agent.ToolError } { asked(.Search { question: question.clone(), words: words.clone() })? }
     fn read_document(name: str, from_passage: i64) -> str fails { agent.ToolError } { asked(.Read { document: name.clone(), from: from_passage })? }
 }
 

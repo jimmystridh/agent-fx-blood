@@ -97,7 +97,7 @@ fn RunLog.has_room_for(mut log: RunLog, heard: [agent.Message], desk: Desk) -> b
 }
 
 /// Answers the worker, unless there is no room for the answer. Then the run has to wait, and hears it later.
-fn RunLog.tell(mut log: RunLog, ask: Ask, desk: Desk) -> Option<Told> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn RunLog.tell(mut log: RunLog, ask: Ask, desk: Desk) -> Option<Told> needs { sql.Db, std.sys.Clock, std.sys.Stdio, agent.models.Embeddings } fails { sql.Error } {
     if !(ask is .Heard) { return .Some(insist(log.lease_until, { => try serve_ask(ask, log.owner) })?) }
     let heard = insist(log.lease_until, { => try said_in(log.run) })?
     let messages: Vec<agent.Message> = []
@@ -199,7 +199,7 @@ fn take_lines(mut input: std.bytes.Bytes) -> Option<str> {
 
 /// Follows the worker until its output ends or it has to be stopped.
 fn follow(mut child: std.sys.PipeChild, mut log: RunLog, desk: Desk) -> Ending
-    needs { sql.Db, Hub, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error }
+    needs { sql.Db, Hub, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, agent.models.Embeddings } fails { sql.Error }
 {
     let renewed = now_ms()
     let give_back_at: Option<u64> = .None
@@ -259,7 +259,7 @@ fn hand_over(mut child: std.sys.PipeChild, move job: str) -> bool needs { std.sy
     given.is_ok()
 }
 
-fn supervise(move job: str, mut log: RunLog, desk: Desk) -> Ending needs { sql.Db, Hub, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+fn supervise(move job: str, mut log: RunLog, desk: Desk) -> Ending needs { sql.Db, Hub, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, agent.models.Embeddings } fails { sql.Error } {
     let command = std.sys.command(desk.program)
     std.sys.arg(mut command, "worker")
     command.stderr = .Inherit
@@ -275,7 +275,7 @@ fn supervise(move job: str, mut log: RunLog, desk: Desk) -> Ending needs { sql.D
 }
 
 /// `held` is what the run has taken of the desk's memory, which may grow.
-fn run_one(run: str, desk: Desk, mut held: u64) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+fn run_one(run: str, desk: Desk, mut held: u64) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, agent.models.Embeddings } fails { sql.Error } {
     let lease_until = now_ms() + LEASE_MS
     let .Some(claimed) = (claim(run) catch { sql.Error.Busy => claim(run)?, _ => ? }) else { return }
     let events = insist(lease_until, { => try events_after(run, 0) })?
@@ -286,7 +286,7 @@ fn run_one(run: str, desk: Desk, mut held: u64) needs { sql.Db, Hub, Traces, std
     done?
 }
 
-fn run_claimed(run: str, claimed: Claim, mut log: RunLog, desk: Desk) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+fn run_claimed(run: str, claimed: Claim, mut log: RunLog, desk: Desk) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, agent.models.Embeddings } fails { sql.Error } {
     if claimed.cancel || claimed.takeovers > desk.limits.takeovers {
         if claimed.agent == READER { shelve(claimed.session, claimed.owner, "", "failed")?; return }
         let _ = if claimed.cancel { log.finish("cancelled", "")? } else { log.finish("failed", "The run was interrupted too many times.")? }
@@ -366,7 +366,7 @@ const HEAVY_BYTES: u64 = 1000000
 
 /// Leaves the run queued if other runs take up the memory it needs. [[keep_house]] tries
 /// again, or another instance does.
-fn run_if_light_enough(run: str, desk: Desk) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+fn run_if_light_enough(run: str, desk: Desk) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, agent.models.Embeddings } fails { sql.Error } {
     let held = std.num.min(weight_of(run)?, BYTES_IN_RUNS)
     if !desk.memory.try_acquire(held) { return }
     let done = try run_one(run, desk, mut held)
@@ -377,7 +377,7 @@ fn run_if_light_enough(run: str, desk: Desk) needs { sql.Db, Hub, Traces, std.sy
 
 /// Runs queued agents until the job channel closes.
 fn run_queued(desk: Desk, pool: sql.pg.Pool)
-    needs { Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    needs { Hub, Traces, agent.models.Embeddings, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
 {
     provide { sql.pg.Pooled(pool) } {
         while (try desk.jobs.recv()) is .Ok(run) {
@@ -403,6 +403,30 @@ fn send_traces(jobs: std.sync.Channel<str>) needs { Traces, std.sys.Clock } {
         std.sys.Clock.sleep(std.time.millis(TICK_MS))
         waited += TICK_MS
         if waited >= TRACES_EVERY_MS { Traces.send(); waited = 0 }
+    }
+}
+
+const LEARN_EVERY_TICKS: u64 = 4
+const LEARN_AFTER_FAILURE_TICKS: u64 = 120
+
+/// Finds what documents' passages mean until the job channel closes, apart from everything else since
+/// the model may be slow. Two instances may both do the same passages, which only costs time.
+fn learn_meanings(jobs: std.sync.Channel<str>, pool: sql.pg.Pool)
+    needs { agent.models.Embeddings, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } {
+        let wait: u64 = 0
+        while !jobs.is_closed() {
+            if wait > 0 { wait -= 1; std.sys.Clock.sleep(std.time.millis(TICK_MS)); continue }
+            let learned = try learn_some()
+            match learned {
+                .Ok(.Some) => {}
+                .Ok(.Nothing) => wait = LEARN_EVERY_TICKS
+                .Ok(.NoModel) => return
+                .Ok(.NotNow { why }) => { std.sys.Stdio.eprintln("reading documents for their meaning: $why"); wait = LEARN_AFTER_FAILURE_TICKS }
+                .Err(e) => { std.sys.Stdio.eprintln("reading documents for their meaning: database error: $e"); wait = LEARN_AFTER_FAILURE_TICKS }
+            }
+        }
     }
 }
 

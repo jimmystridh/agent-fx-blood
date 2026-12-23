@@ -1,0 +1,84 @@
+namespace agent.models
+
+/// Some models place a question near the texts that answer it, if they are told which is which.
+@derive(std.Eq, std.Show)
+pub enum TextUse { Question, Passage { title: str } }
+
+/// Turns texts into numbers. The closer two texts are in meaning, also across languages, the more
+/// their numbers point the same way.
+pub shareable service Embeddings {
+    /// As many numbers as asked for, for each text, or no answer at all if there is no model.
+    fn embed(texts: Vec<str>, purpose: TextUse, dimensions: u64) -> Vec<Vec<f64>> fails { agent.ModelError }
+}
+
+pub layer Embeddings.None: Embeddings { fn embed(_: Vec<str>, _: TextUse, _: u64) -> Vec<Vec<f64>> fails { agent.ModelError } { [] } }
+
+@derive(std.Json)
+struct GoogleVector { values: Vec<f64> }
+@derive(std.Json)
+struct GoogleVectors { embeddings: Vec<GoogleVector> }
+
+/// Gemini's embedding models. `url` ends with `MODEL:batchEmbedContents`.
+pub layer Embeddings.Google(url: str): Embeddings needs { Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    fn embed(texts: Vec<str>, purpose: TextUse, dimensions: u64) -> Vec<Vec<f64>> fails { agent.ModelError } {
+        let body = answer(Call { url: url.clone(), body: google_texts(texts, purpose, dimensions) })?
+        let read = std.json.decode<GoogleVectors>(body) catch { _ => fail UNREADABLE }
+        let all: Vec<Vec<f64>> = []
+        for e in read.embeddings { all.push(e.values.clone()) }
+        complete(all, texts, dimensions)?
+    }
+}
+
+@derive(std.Json)
+struct OpenAiVector { index: u64, embedding: Vec<f64> }
+@derive(std.Json)
+struct OpenAiVectors { data: Vec<OpenAiVector> }
+
+/// OpenAI's embeddings API, which many other servers have too. `url` ends with `/embeddings`.
+pub layer Embeddings.OpenAi(url: str, model: str): Embeddings needs { Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    fn embed(texts: Vec<str>, _: TextUse, dimensions: u64) -> Vec<Vec<f64>> fails { agent.ModelError } {
+        let body = answer(Call { url: url.clone(), body: "{\"model\":${quoted(model)},\"dimensions\":$dimensions,\"input\":${std.json.encode(texts)}}" })?
+        let read = std.json.decode<OpenAiVectors>(body) catch { _ => fail UNREADABLE }
+        read.data.sort_by({ a, b => a.index.cmp(b.index) })
+        let all: Vec<Vec<f64>> = []
+        for e in read.data { all.push(e.embedding.clone()) }
+        complete(all, texts, dimensions)?
+    }
+}
+
+const UNREADABLE: agent.ModelError = .Transport { why: "the embedding model's answer can't be read" }
+
+fn complete(all: Vec<Vec<f64>>, texts: Vec<str>, dimensions: u64) -> Vec<Vec<f64>> fails { agent.ModelError } {
+    if all.len() != texts.len() || all.any({ v => v.len() != dimensions }) { fail UNREADABLE }
+    all.clone()
+}
+
+/// The wording that Google recommends. Without it, a question often ends up nearer to other
+/// questions than to its answer.
+fn google_texts(texts: Vec<str>, purpose: TextUse, dimensions: u64) -> str {
+    let all: Vec<str> = []
+    for text in texts {
+        let whole = match purpose { .Question => "task: search result | query: $text", .Passage { title } => "title: ${title.replace("|", " ")} | text: $text" }
+        all.push("{\"content\":{\"parts\":[{\"text\":${quoted(whole)}}]},\"outputDimensionality\":$dimensions}")
+    }
+    "{\"requests\":[${std.text.join(all, ",")}]}"
+}
+
+const LONGEST_ANSWER_MS: u64 = 8000
+
+/// The whole answer to a request that is answered at once.
+fn answer(call: Call) -> str needs { Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { agent.ModelError } {
+    let request = authorized(call)?.with_timeout(http.ClientTimeout { headers_ms: LONGEST_ANSWER_MS, idle_ms: LONGEST_ANSWER_MS, total_ms: LONGEST_ANSWER_MS })
+    let failure: Option<agent.ModelError> = .None
+    let body = provide { http.TlsNone } {
+        try {
+            let s = http.HttpStream.open(request, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+            defer http.HttpStream.close(move s)
+            let whole = s.read_all_text()?
+            if !s.is_ok() { failure = .Some(error_for(s.status(), s.header("Retry-After"), whole)) }
+            whole
+        } catch { error => fail .Transport { why: std.text.show(error) } }
+    }
+    if failure is .Some(error) { fail error.clone() }
+    body
+}
