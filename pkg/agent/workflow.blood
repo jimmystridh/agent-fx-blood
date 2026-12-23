@@ -58,13 +58,13 @@ pub fn ask(step: str, config: Config, input: str) -> str needs { Model, Toolbox,
     text
 }
 
-/// Like [[ask]], but the answer is a value instead of text. Every field of `T` must be required.
+/// Like [[ask]], but the answer is a value instead of text.
 /// The model gets a second chance if its answer can't be read as a `T`.
 pub fn ask_for<T: std.Json + Schema>(step: str, config: Config, input: str) -> T needs { Model, Toolbox, Events, Steps, std.tasks.Tasks } fails { RunError } {
     let before = Steps.begin(step)?
     if before.result is .Some(saved) { return decoded<T>(step, saved)? }
     errdefer Events.emit("", .StepFailed { step: step.clone() })
-    let schema = agent.internal.schema<T>()
+    let schema = agent.internal.answer_schema<T>()
     while before.added.len() > 1 && is_unusable<T>(before.added[before.added.len() - 1]) { let _ = before.added.pop() ?? Message.user("") }
     let text = work_in(step, config, input, before, .Some(schema.clone()))?
     let value = decoded<T>(step, text) catch {

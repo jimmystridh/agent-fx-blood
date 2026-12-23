@@ -1,5 +1,7 @@
 namespace agent.models
 
+fn temperature_field(r: agent.Request) -> str { if r.temperature is .Some(t) { ",\"temperature\":${std.text.show(t)}" } else { "" } }
+
 const LONGEST_REPLY_MS: u64 = 600000
 const LONGEST_SILENCE_MS: u64 = 120000
 

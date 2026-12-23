@@ -68,7 +68,7 @@ test "schemas describe nested, optional, list and enum parameters" {
         assert agent.Toolbox.specs().len() == 4
         let current = spec("current")?
         assert current.description == "Current temperature in a place."
-        assert current.schema == r#"{"type":"object","properties":{"place":{"type":"object","properties":{"city":{"type":"string","description":"City name, \"Oslo\" for example."},"country":{"type":"string"}},"required":["city"],"additionalProperties":false},"unit":{"type":"string","enum":["celsius","fahrenheit"]}},"required":["place"],"additionalProperties":false}"#
+        assert current.schema == r#"{"type":"object","properties":{"place":{"type":"object","properties":{"city":{"type":"string","description":"City name, \"Oslo\" for example."},"country":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["city"],"additionalProperties":false},"unit":{"type":"string","enum":["celsius","fahrenheit"]}},"required":["place"],"additionalProperties":false}"#
         assert spec("average")?.schema == r#"{"type":"object","properties":{"readings":{"type":"array","items":{"type":"number"}}},"required":["readings"],"additionalProperties":false}"#
         assert spec("places")?.schema == r#"{"type":"object","properties":{"limit":{"type":"integer"}},"required":["limit"],"additionalProperties":false}"#
     }

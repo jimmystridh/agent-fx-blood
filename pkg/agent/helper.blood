@@ -1,0 +1,42 @@
+namespace agent
+
+/// Lets the agent of a tool call report what it used, but not what it says: that is for the agent
+/// that asked, and becomes the result of the call.
+layer Events.OfHelper: Events needs { Events } {
+    fn emit(step: str, event: Event) {
+        if event is .ModelAsked { .. } | .TokensUsed { .. } { Events.emit("", event) }
+    }
+    fn commit() { Events.commit() }
+    fn heard() -> Vec<Message> { [] }
+}
+
+@derive(std.Json)
+struct HelperQuestion { question: str }
+
+/// Offers another agent as a tool. It works with the toolboxes and the model below this layer, and
+/// sees only the question it is asked. An interrupted call is asked again only if all its tools are
+/// safe to retry.
+pub layer Toolbox.Agent(name: str, about: str, config: Config): Toolbox needs { Toolbox, Model, Events, std.tasks.Tasks } {
+    fn specs() -> Vec<ToolSpec> {
+        let all = Toolbox.specs()
+        let safe = all.all({ s => s.safe_to_retry })
+        all.push(ToolSpec {
+            name: name.clone()
+            description: about.clone()
+            schema: "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\",\"description\":\"Everything it needs to know, since it doesn't see this conversation.\"}},\"required\":[\"question\"],\"additionalProperties\":false}"
+            safe_to_retry: safe
+        })
+        all
+    }
+    fn call(asked: str, args: str) -> str fails { ToolError } {
+        if asked != name { return Toolbox.call(asked, args)? }
+        let q = std.json.decode<HelperQuestion>(args) catch { std.json.Bad { .. } => fail ToolError { why: "write your question as text" } }
+        provide { Events.OfHelper } {
+            let outcome = try run(config, [], q.question)
+            match outcome {
+                .Ok(o) => o.text.clone()
+                .Err(_) => fail ToolError { why: "$name couldn't answer. Try something else." }
+            }
+        }
+    }
+}

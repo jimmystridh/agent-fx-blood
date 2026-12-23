@@ -26,7 +26,7 @@ impl Schema for u16 { fn json_schema() -> str { INTEGER.clone() } }
 impl Schema for u32 { fn json_schema() -> str { INTEGER.clone() } }
 impl Schema for u64 { fn json_schema() -> str { INTEGER.clone() } }
 impl<T: Schema> Schema for Vec<T> { fn json_schema() -> str { "{\"type\":\"array\",\"items\":${T.json_schema()}}" } }
-impl<T: Schema> Schema for Option<T> { fn json_schema() -> str { T.json_schema() } }
+impl<T: Schema> Schema for Option<T> { fn json_schema() -> str { "{\"anyOf\":[${T.json_schema()},{\"type\":\"null\"}]}" } }
 
 pub struct agent.internal.Params { props: Vec<str>, required: Vec<str> }
 
@@ -42,6 +42,38 @@ pub fn agent.internal.with_param(move params: agent.internal.Params, name: str, 
 
 pub fn agent.internal.object_schema(move params: agent.internal.Params) -> str {
     "{\"type\":\"object\",\"properties\":{${std.text.join(params.props, ",")}},\"required\":[${std.text.join(params.required, ",")}],\"additionalProperties\":false}"
+}
+
+/// `schema` with every property required, as providers want it for answers. One that may be left out
+/// can be null instead.
+fn for_answers(schema: std.json.Value) -> str {
+    match schema {
+        .List { .. } => {
+            let items: Vec<str> = []
+            for i in 0..schema.len() { if schema.at_view(i) is .Some(item) { items.push(for_answers(item.to_owned())) } }
+            "[${std.text.join(items, ",")}]"
+        }
+        .Object { keys, .. } => {
+            let properties = if schema.get_view("properties") is .Some(p) && p.is_object() { p.to_owned() } else { std.json.Value.Null }
+            let all: Vec<str> = []
+            if properties is .Object { keys: names, .. } { for i in 0..names.len() { all.push(std.json.encode(names[i].clone())) } }
+            let fields: Vec<str> = []
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let .Some(value) = schema.get_view(key) else { continue }
+                if key == "required" && properties.is_object() { fields.push("\"required\":[${std.text.join(all, ",")}]"); continue }
+                fields.push("${std.json.encode(key)}:${for_answers(value.to_owned())}")
+            }
+            "{${std.text.join(fields, ",")}}"
+        }
+        _ => schema.encode()
+    }
+}
+
+pub fn agent.internal.answer_schema<T: Schema>() -> str {
+    let schema = T.json_schema()
+    let read = try std.json.Value.parse(schema)
+    if read is .Ok(v) { for_answers(v) } else { schema }
 }
 
 const DEEPEST_NESTING: u64 = 8

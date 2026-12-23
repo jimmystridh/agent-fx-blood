@@ -91,11 +91,17 @@ fn claude_body(r: agent.Request, host_fields: str) -> str {
     }
     let system = if r.system.is_empty() { "" } else { ",\"system\":${quoted(r.system)}" }
     let tool_list = if tools.is_empty() { "" } else { ",\"tools\":[${std.text.join(tools, ",")}]" }
+    let choice = match r.tool_choice {
+        .Auto => ""
+        .Never => ",\"tool_choice\":{\"type\":\"none\"}"
+        .Always => ",\"tool_choice\":{\"type\":\"any\"}"
+        .Only { tool } => ",\"tool_choice\":{\"type\":\"tool\",\"name\":${quoted(tool)}}"
+    }
     let output: Vec<str> = []
     if r.effort is .Some(e) { output.push("\"effort\":\"${e.name()}\"") }
     if r.answer is .Some(schema) { output.push("\"format\":{\"type\":\"json_schema\",\"schema\":$schema}") }
     let output_config = if output.is_empty() { "" } else { ",\"output_config\":{${std.text.join(output, ",")}}" }
-    "{$host_fields,\"stream\":true,\"max_tokens\":${r.max_output_tokens},\"cache_control\":{\"type\":\"ephemeral\"},\"thinking\":{\"type\":\"adaptive\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}$system$tool_list$output_config,\"messages\":[${std.text.join(messages, ",")}]}"
+    "{$host_fields,\"stream\":true,\"max_tokens\":${r.max_output_tokens},\"cache_control\":{\"type\":\"ephemeral\"},\"thinking\":{\"type\":\"adaptive\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}$system$tool_list${if tools.is_empty() { "" } else { choice }}${temperature_field(r)}$output_config,\"messages\":[${std.text.join(messages, ",")}]}"
 }
 
 /// One content block under construction. `start` is the block as it was announced.

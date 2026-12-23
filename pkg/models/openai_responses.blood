@@ -62,7 +62,7 @@ fn responses_body(r: agent.Request) -> str {
     let tool_list = if tools.is_empty() { "" } else { ",\"tools\":[${std.text.join(tools, ",")}]" }
     let effort = if r.effort is .Some(e) { ",\"reasoning\":{\"effort\":\"${e.name()}\"}" } else { "" }
     let format = if r.answer is .Some(schema) { ",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"answer\",\"strict\":true,\"schema\":$schema}}" } else { "" }
-    "{\"model\":${quoted(r.model)},\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"],\"max_output_tokens\":${r.max_output_tokens}$system$tool_list$effort$format,\"input\":[${std.text.join(input, ",")}]}"
+    "{\"model\":${quoted(r.model)},\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"],\"max_output_tokens\":${r.max_output_tokens}$system$tool_list${choice_field(r, { t => "{\"type\":\"function\",\"name\":${quoted(t)}}" })}${temperature_field(r)}$effort$format,\"input\":[${std.text.join(input, ",")}]}"
 }
 
 struct ResponseReply { items: Vec<str> = [], links: Vec<agent.Link> = [], marks: Vec<agent.Mark> = [], parts: Vec<agent.Part> = [], text_sent: bool = false, refusal: str = "", status: str = "", cut_by: str = "", usage: agent.Usage = agent.Usage {} }

@@ -4,6 +4,16 @@ namespace agent
 @derive(Eq, Show, std.Name, Copy)
 pub enum Effort { low, medium, high }
 
+/// Whether the model has to use a tool, or may not.
+@derive(Eq, Show)
+pub enum ToolChoice {
+    Auto
+    Never
+    /// At least one. Newer Claude models refuse this and `Only`.
+    Always
+    Only { tool: str }
+}
+
 @derive(Eq, Show)
 pub struct Request {
     model: str
@@ -15,6 +25,9 @@ pub struct Request {
     max_output_tokens: u64
     /// The provider's own default if not set.
     effort: Option<Effort> = .None
+    /// How freely the model picks its words, from 0. Newer Claude and OpenAI models refuse it.
+    temperature: Option<f64> = .None
+    tool_choice: ToolChoice = .Auto
     /// JSON Schema that the final answer must follow, if it isn't meant to be read as text.
     answer: Option<str> = .None
     /// Whether the provider may search the web. A layer that can't offer it fails the request.
