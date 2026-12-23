@@ -40,7 +40,7 @@ test "an agent file becomes an agent" {
             assert a.config.temperature == .Some(0.2) && a.config.top_p == .Some(0.9) && a.config.max_output_tokens == 5000
             assert a.config.tool_choice is .Always
             assert a.config.web_search && a.config.run_code && a.tools == ["look_up"]
-            assert a.servers == [agent.files.McpServer { name: "learn", url: "https://example.com/mcp", only: ["docs_search"] }]
+            assert a.servers == [agent.files.McpServer { name: "learn", url: "https://example.com/mcp", only: ["docs_search"], approval: .Never }]
             let schema = std.json.Value.parse(a.config.answer_schema)?
             assert schema.get("required")?.encode() == "[\"text\",\"changes\"]"
             assert schema.get("properties")?.get("text")?.encode() == "{\"type\":\"string\",\"description\":\"The \\\"new\\\" text\"}"
@@ -57,6 +57,20 @@ test "what is required can be said as in JSON Schema" {
         let properties = std.json.Value.parse(a.config.answer_schema)?.get("properties")?
         assert properties.get("n")?.encode() == "{\"type\":\"number\"}"
         assert properties.get("o")?.get("anyOf")?.at(0)?.get("properties")?.encode() == "{\"p\":{\"type\":\"string\"}}"
+    }
+}
+
+fn approval_of(mode: str) -> agent.Approval needs { std.sys.Env } fails { agent.files.BadFile } {
+    agent.files.parse_agent("kind: Prompt\nname: A\ntools: [{kind: mcp, url: u$mode}]", "a.yaml")?.servers[0].approval.clone()
+}
+
+test "a file says which of a server's tools need approval" {
+    provide { std.sys.Host } {
+        assert approval_of("")? == .UnlessReadOnly
+        assert approval_of(", approvalMode: always")? == .Always && approval_of(", approvalMode: {kind: always}")? == .Always
+        assert approval_of(", approvalMode: never")? == .Never
+        let some = approval_of(", approvalMode: {kind: specify, alwaysRequireApprovalTools: [a], neverRequireApprovalTools: [b]}")?
+        assert some.covers("a", true) && !some.covers("b", false) && some.covers("c", false) && !some.covers("c", true)
     }
 }
 
@@ -78,7 +92,9 @@ test "a file that asks for more than there is gets refused" {
             assert problem("kind: Prompt\nname: A\nmodel: {id: =Env.OTHER}") == "id: OTHER isn't set"
             assert problem("kind: Prompt\nname: A\nmodel: {id: =Concat(1)}").contains("only expressions like")
             assert problem("kind: Prompt\nname: A\ntools: [{kind: file_search}]").contains("file_search")
-            assert problem("kind: Prompt\nname: A\ntools: [{kind: mcp, url: u, approvalMode: {kind: always}}]").contains("approvalMode has to be never")
+            assert problem("kind: Prompt\nname: A\ntools: [{kind: mcp, url: u, approvalMode: sometimes}]") == "approvalMode can't be \"sometimes\""
+            assert problem("kind: Prompt\nname: A\ntools: [{kind: mcp, url: u, approvalMode: {kind: never, alwaysRequireApprovalTools: [a]}}]").contains("of the kind specify")
+            assert problem("kind: Prompt\nname: A\ntools: [{kind: mcp, url: u, approvalMode: {kind: specify, alwaysRequiresApprovalTools: [a]}}]").contains("isn't supported")
             assert problem("kind: Prompt\nname: [\n").starts_with("line ")
             assert problem("kind: Prompt\nname: A\nmodel: gemini").contains("of the model has to be a list of settings")
             assert problem("kind: Prompt\nname: A\nmodel: {options: warm}").contains("options has to be a list of settings")

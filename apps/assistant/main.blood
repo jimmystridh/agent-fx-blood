@@ -11,8 +11,8 @@ fn ToolServers.from_env() -> ToolServers needs { std.sys.Env } {
 
 /// An MCP server at `url`, left out if that is empty. The model reads every result again in each of
 /// its later turns, so `max_result_bytes` decides most of what a question costs.
-fn ToolServers.server(_at: ToolServers, name: str, url: str, only: Vec<str> = [], max_result_bytes: u64 = 50000) -> agent.mcp.Server {
-    agent.mcp.Server { name: name.clone(), reach: .Address { url: url.clone() }, only: only.clone(), max_result_bytes }
+fn ToolServers.server(_at: ToolServers, name: str, url: str, only: Vec<str> = [], max_result_bytes: u64 = 50000, approval: agent.Approval = .UnlessReadOnly) -> agent.mcp.Server {
+    agent.mcp.Server { name: name.clone(), reach: .Address { url: url.clone() }, only: only.clone(), max_result_bytes, approval: approval.clone() }
 }
 
 const GITHUB_TOOLS: Vec<str> = ["search_code", "search_repositories", "search_issues", "search_pull_requests", "get_file_contents", "issue_read", "pull_request_read", "list_commits"]
@@ -159,7 +159,7 @@ const MOST_SERVERS: u64 = 3
 
 /// The file's MCP server number `i`, or one that is switched off.
 fn Desk.server_of(d: Desk, file: agent.files.AgentFile, i: u64) -> agent.mcp.Server {
-    if i < file.servers.len() { d.tools.server(file.servers[i].name, file.servers[i].url, file.servers[i].only) } else { d.tools.server("none", "") }
+    if i < file.servers.len() { d.tools.server(file.servers[i].name, file.servers[i].url, file.servers[i].only, 50000, file.servers[i].approval) } else { d.tools.server("none", "") }
 }
 
 /// What is kept in files: the folders are named by `AGENTS_DIR` and `SKILLS_DIR`.

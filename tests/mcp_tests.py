@@ -84,7 +84,7 @@ def as_the_sdk_does(name, **server):
     assert tools["tried_add"]["parameters"]["required"] == ["a", "b"]
     assert results[0] == ("5", False) and results[1] == ('Åsa "✓"\n\\', False), results
     assert results[2][1] and "broke" in results[2][0] or "broken" in results[2][0], results
-    assert results[3] == ("unknown tool tried_nothing", True) and results[4][1], results
+    assert results[3] == ("There is no tool named tried_nothing.", True) and results[4][1], results
 
 def new_sdk_as_a_program(): as_the_sdk_does("new_program", command=sdk(">=2", "stdio"))
 def old_sdk_as_a_program(): as_the_sdk_does("old_program", command=sdk("<2", "stdio"))
@@ -168,16 +168,24 @@ def arguments_on_several_lines_reach_a_program():
 
 def only_the_chosen_tools_are_offered():
     results, tools, *_ = run("chosen", [["tried_huge", {}]], command=odd("stdio", str(FOLDER / "chosen.notes")), only=["mixed"])
-    assert set(tools) == {"tried_mixed"} and results == [("unknown tool tried_huge", True)], (tools, results)
+    assert set(tools) == {"tried_mixed"} and results == [("There is no tool named tried_huge.", True)], (tools, results)
     _, tools, *_ = run("chosen", [], command=odd("stdio", str(FOLDER / "chosen.notes")), only=["huge"])
     assert set(tools) == {"tried_huge"}, "another choice isn't answered from what was remembered"
+
+def tools_that_change_something_need_approval():
+    """`add` is marked as one that only reads."""
+    for how in ({"asks_first": True}, {}):
+        job = [["tried_add", {"a": 1, "b": 1}], ["tried_echo", {"text": "hi"}]]
+        results, tools, end, err = run("approval", job, command=sdk(">=2", "stdio"), **how)
+        assert end == "Finished" and len(results) == 2 and results[0] == ("2", False) and not results[1][1], (end, results, err)
+        assert ["asked to approve" in tools[n]["description"] for n in ("tried_add", "tried_echo")] == [False, bool(how)], tools
 
 def a_missing_server_does_not_stop_the_run():
     for name, server in (("no_program", dict(command=["/does/not/exist"])), ("no_address", dict(url=f"http://127.0.0.1:{free_port()}/"))):
         _, tools, end, err = run(name, [], **server)
         assert end == "Finished" and not tools and "MCP server tried: could not list its tools" in err, (name, end, err)
 
-TESTS = [prompts_and_resources_of_a_new_program, prompts_and_resources_of_an_old_program, prompts_and_resources_over_http, a_server_may_lack_prompts_and_resources, new_sdk_as_a_program, old_sdk_as_a_program, new_sdk_over_http, new_sdk_over_http_with_json, old_sdk_over_http_with_sessions, old_sdk_over_http_without_sessions, programs_get_only_the_given_environment, an_expired_session_is_replaced, odd_program, a_program_that_dies_or_hangs_is_started_again, odd_server_over_http, tools_are_remembered_between_runs, a_server_that_was_updated_is_still_understood, arguments_on_several_lines_reach_a_program, only_the_chosen_tools_are_offered, a_missing_server_does_not_stop_the_run]
+TESTS = [prompts_and_resources_of_a_new_program, prompts_and_resources_of_an_old_program, prompts_and_resources_over_http, a_server_may_lack_prompts_and_resources, new_sdk_as_a_program, old_sdk_as_a_program, new_sdk_over_http, new_sdk_over_http_with_json, old_sdk_over_http_with_sessions, old_sdk_over_http_without_sessions, programs_get_only_the_given_environment, an_expired_session_is_replaced, odd_program, a_program_that_dies_or_hangs_is_started_again, odd_server_over_http, tools_are_remembered_between_runs, a_server_that_was_updated_is_still_understood, arguments_on_several_lines_reach_a_program, only_the_chosen_tools_are_offered, tools_that_change_something_need_approval, a_missing_server_does_not_stop_the_run]
 
 def attempt(test):
     began = time.monotonic()

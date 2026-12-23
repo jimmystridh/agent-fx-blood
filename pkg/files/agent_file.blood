@@ -2,7 +2,7 @@ namespace agent.files
 
 /// An MCP server that an agent's file asks for. `only` are the tools it may use, or all if empty.
 @derive(std.Eq, std.Show)
-pub struct McpServer { name: str, url: str, only: Vec<str> = [] }
+pub struct McpServer { name: str, url: str, only: Vec<str> = [], approval: agent.Approval = .UnlessReadOnly }
 
 /// An agent as its file describes it. The program decides which model layer `provider` and `api`
 /// stand for, and which MCP servers may be reached. It gives the agent the `tools`, which are names
@@ -80,14 +80,26 @@ fn Reader.read_tool(r: Reader, id: yaml.NodeId, mut file: AgentFile) needs { std
         "code_interpreter" => { r.only(id, " of code_interpreter", ["kind", "name", "description"])?; file.config.run_code = true }
         "mcp" => {
             r.only(id, " of an MCP server", ["kind", "name", "description", "serverName", "serverDescription", "url", "allowedTools", "approvalMode"])?
-            if r.doc.get(id, "approvalMode") is .Some(mode) {
-                let how = if r.doc.kind(mode) is .Map { r.text(mode, "kind")? } else { r.text(id, "approvalMode")? }
-                if how != .Some("never") { fail r.bad("approvalMode has to be never, since nobody is asked before a tool runs") }
-            }
             let .Some(url) = r.text(id, "url")? else { fail r.bad("an MCP server has no url") }
-            file.servers.push(McpServer { name: r.text(id, "name")? ?? r.text(id, "serverName")? ?? "tools", url, only: r.texts(id, "allowedTools")? })
+            file.servers.push(McpServer { name: r.text(id, "name")? ?? r.text(id, "serverName")? ?? "tools", url, only: r.texts(id, "allowedTools")?, approval: r.approval(id)? })
         }
         other => fail r.bad("tools of the kind \"$other\" aren't supported")
+    }
+}
+
+fn Reader.approval(r: Reader, server: yaml.NodeId) -> agent.Approval needs { std.sys.Env } fails { BadFile } {
+    let .Some(mode) = r.doc.get(server, "approvalMode") else { return .UnlessReadOnly }
+    let is_map = r.doc.kind(mode) is .Map
+    if is_map { r.only(mode, " of approvalMode", ["kind", "alwaysRequireApprovalTools", "neverRequireApprovalTools"])? }
+    let how = if is_map { r.text(mode, "kind")? } else { r.text(server, "approvalMode")? }
+    if is_map && how != .Some("specify") && (r.doc.get(mode, "alwaysRequireApprovalTools").is_some() || r.doc.get(mode, "neverRequireApprovalTools").is_some()) {
+        fail r.bad("approvalMode has to be of the kind specify to name tools")
+    }
+    match how ?? "" {
+        "always" => agent.Approval.Always
+        "never" => agent.Approval.Never
+        "specify" if is_map => agent.Approval.Listed { always: r.texts(mode, "alwaysRequireApprovalTools")?, never: r.texts(mode, "neverRequireApprovalTools")? }
+        other => fail r.bad("approvalMode can't be \"$other\"")
     }
 }
 

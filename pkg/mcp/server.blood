@@ -14,6 +14,9 @@ pub struct Server {
     reach: Reach
     /// The tools and prompts to offer, by the server's own names. Offers all of them if empty.
     only: Vec<str> = []
+    /// Which of its tools a person has to approve, by the server's own names. What only reads is what
+    /// the server says only reads, so choose `Always` for one that you don't trust.
+    approval: agent.Approval = .UnlessReadOnly
     /// Offers each of the server's prompts as a tool that returns its text.
     with_prompts: bool = false
     /// Offers a tool that lists the server's resources and one that reads them.
@@ -38,7 +41,7 @@ pub layer agent.Toolbox.Mcp(server: Server): agent.Toolbox
     fn specs() -> Vec<agent.ToolSpec> {
         let specs = agent.Toolbox.specs()
         for t in std.sync.Shared.with_mutex(link, { mut l => tools_of(mut l, server) }) {
-            specs.push(agent.ToolSpec { name: t.offered.clone(), description: t.description.clone(), schema: t.schema.clone(), safe_to_retry: t.read_only })
+            specs.push(agent.ToolSpec { name: t.offered.clone(), description: t.description.clone(), schema: t.schema.clone(), safe_to_retry: t.read_only, needs_approval: server.approval.covers(t.name, t.read_only) })
         }
         specs
     }
