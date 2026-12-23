@@ -20,7 +20,8 @@ enum Line {
     /// `step` is empty for the conversation itself. `at` is the time in nanoseconds since 1970.
     Happened { step: str, event: agent.Event, at: u64 }
     Finished
-    Failed { why: str }
+    /// `why` is for the user and may repeat what was said. `kind` is for the log and never does.
+    Failed { why: str, kind: str }
     /// Waits for a line on standard input that says everything so far is saved.
     Committing
     /// Waits for a line on standard input with what it asked for, as [[Told]].
@@ -114,13 +115,37 @@ fn read_line() -> str needs { std.sys.Stdio } {
 
 /// Runs one agent for the server, which reads the events from standard output.
 fn work() -> u8 needs { Agents, std.sys.Stdio } {
-    let job = std.json.decode<Job>(read_line()) catch { std.json.Bad { .. } => { say(.Failed { why: "the worker got no usable job" }); return 1 } }
+    let job = std.json.decode<Job>(read_line()) catch { std.json.Bad { .. } => { say(.Failed { why: "the worker got no usable job", kind: "no usable job" }); return 1 } }
     let outcome = try Agents.run(job.agent, job.caller, job.history, job.progress)
     match outcome {
         .Ok(_) => say(.Finished)
-        .Err(e) => say(.Failed { why: explain(e) })
+        .Err(e) => say(.Failed { why: explain(e), kind: kind_of_error(e) })
     }
     0
+}
+
+fn kind_of_error(e: agent.RunError) -> str {
+    match e {
+        .Model { error } => match error {
+            .RateLimited { .. } => "too many requests to the model"
+            .Overloaded => "the model is overloaded"
+            .Timeout => "the model took too long"
+            .ContextTooLong => "too long for the model"
+            .Refused { .. } => "the model refused"
+            .Transport { .. } => "no connection to the model"
+            .Auth => "the provider didn't accept the credentials"
+            .UnknownModel => "unknown model"
+            .BadRequest { .. } => "the provider rejected the request"
+        }
+        .TooManyTurns { .. } => "too many turns"
+        .CutOff => "an answer was cut off"
+        .DuplicateTool { name } => "two tools called $name"
+        .UnknownAgent { .. } => "unknown agent"
+        .RepeatedStep { .. } => "a repeated step"
+        .NotAllowed { .. } => "not allowed"
+        .BadGraph { .. } => "a wrong graph"
+        .Unusable { .. } => "an unusable answer"
+    }
 }
 
 fn explain(e: agent.RunError) -> str {

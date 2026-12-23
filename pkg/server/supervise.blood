@@ -28,7 +28,7 @@ struct OpenCall { step: str, id: str, name: str, since: u64 }
 /// `held` is what the run has taken of the desk's `memory`.
 struct RunLog { run: str, owner: str, epoch: i64, held: u64, seq: i64, waiting: Vec<i64> = [], began: u64, lease_until: u64, trace: RunTrace, state: str = "", open: Vec<OpenCall> = [], text: str = "", text_since: u64 = 0 }
 
-enum Ending { Completed, Failed { why: str }, Crashed { why: str }, Stuck { why: str }, Cancelled, LostToAnother, GivenBack }
+enum Ending { Completed, Failed { why: str, kind: str = "" }, Crashed { why: str }, Stuck { why: str }, Cancelled, LostToAnother, GivenBack }
 
 @derive(std.Json)
 struct StartedBody { id: str, name: str, args: str }
@@ -230,7 +230,7 @@ fn follow(mut child: std.sys.PipeChild, mut log: RunLog, desk: Desk) -> Ending
             match line {
                 .Happened { step, event, at } => if !log.record(step, event, at)? { return .LostToAnother }
                 .Finished => ending = .Some(.Completed)
-                .Failed { why } => ending = .Some(.Failed { why: why.clone() })
+                .Failed { why, kind } => ending = .Some(.Failed { why: why.clone(), kind: kind.clone() })
                 .Committing => {
                     if !log.flush()? { return .LostToAnother }
                     let _ = try child.write_all("saved\n")
@@ -331,7 +331,7 @@ fn run_claimed(run: str, claimed: Claim, mut log: RunLog, desk: Desk) needs { sq
     if claimed.agent == READER && (ending is .Failed { .. } | .Crashed { .. } | .Stuck { .. } | .Cancelled) { shelve(claimed.session, claimed.owner, "", "failed")?; return }
     match ending {
         .Completed => {}
-        .Failed { why } | .Crashed { why } => { let _ = log.finish("failed", why)? }
+        .Failed { why, .. } | .Crashed { why } => { let _ = log.finish("failed", why)? }
         .Stuck { .. } => { let _ = log.finish("failed", "Its tools kept taking too long.")? }
         .Cancelled => { let _ = log.finish("cancelled", "")? }
         .LostToAnother => if run_exists(run)? { Hub.moved(run) } else { Hub.gone(run) }
@@ -343,7 +343,8 @@ fn run_claimed(run: str, claimed: Claim, mut log: RunLog, desk: Desk) needs { sq
 fn RunLog.report(log: RunLog, who: str, problem: str, ending: Ending) needs { Log, std.sys.Clock } {
     let (severity, message): (Severity, str) = match ending {
         .Completed => (.Info, "run completed")
-        .Failed { why } | .Crashed { why } => (.Error, "run failed: $why")
+        .Failed { why, kind } => (.Error, "run failed: ${if kind.is_empty() { why } else { kind }}")
+        .Crashed { why } => (.Error, "run failed: $why")
         .Stuck { .. } => (.Error, "run failed: its tools kept taking too long")
         .Cancelled => (.Info, "run cancelled")
         .LostToAnother => (.Warning, "run taken over by another instance")

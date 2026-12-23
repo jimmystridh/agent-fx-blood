@@ -37,6 +37,7 @@ def psql(sql, database="postgres"):
 class Server:
     def __init__(self, database, user="ada@example.com", **extra):
         self.port = server_port = free_port()
+        self.database = database
         self.gateway = None
         self.log = open(FOLDER / f"server-{self.port}.log", "w+")
         settings = {"SERVER_PORT": server_port, "DATABASE_HOST": os.environ["PGHOST"], "DATABASE_PORT": os.environ["PGPORT"], "DATABASE_USER": os.environ["PGUSER"],
@@ -222,6 +223,8 @@ def a_layer_around_the_agents_can_refuse(s):
     before = len(mock_model.requests); es = s.ask("say forbidden")
     assert outcome(es) == {"status": "failed", "error": "We don't talk about that."} and not any("say forbidden" in json.dumps(r) for r in mock_model.requests[before:]), es
     assert outcome(s.ask("say unmentionable")) == {"status": "failed", "error": "The answer isn't fit to be kept."}
+    until(lambda: "run failed: not allowed" in s.output())
+    assert "We don't talk" not in s.output() and "fit to be kept" not in s.output(), "the log has nothing of what was said"
 
 def a_failed_run_can_be_continued(s):
     session = s.session(); note = FOLDER / f"{uuid.uuid4()}"
@@ -432,7 +435,7 @@ def another_server_can_show_a_run(database):
 def a_killed_server_loses_nothing(database):
     first, second = Server(database).ready(), Server(database).ready()
     note, safe = FOLDER / f"{uuid.uuid4()}", FOLDER / f"{uuid.uuid4()}"
-    calls = [["note_safely", {"path": str(safe), "line": "a", "wait_ms": 0}], ["note", {"path": str(note), "line": "b", "wait_ms": 1500}], ["note_safely", {"path": str(safe), "line": "c", "wait_ms": 0}]]
+    calls = [["note_safely", {"path": str(safe), "line": "a", "wait_ms": 0}], ["note", {"path": str(note), "line": "b", "wait_ms": 8000}], ["note_safely", {"path": str(safe), "line": "c", "wait_ms": 0}]]
     try:
         run, stream = first.start(first.session(), "tools " + json.dumps(calls))
         seen = []
