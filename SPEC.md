@@ -144,7 +144,7 @@ It calls the model, runs the requested tools, and repeats until there are no too
 
 When a user continues a run, it gets a new budget of turns.
 
-The toolbox is asked for its tools before every turn, so a layer can add or remove some while the run goes on. `Toolbox.AtMost` does that once a tool has been used often enough.
+The toolbox is asked for its tools before every turn, so a layer can add or remove some while the run goes on.
 
 **Tools of the program that asks:** `Toolbox.OfCaller(tools)` offers tools that only the caller can run. When the model calls one, the other calls of that turn are run, and the run ends with `Stop.LeftToCaller` and an event `ToolLeft` for each call that is left. The conversation goes on when a message with the results is added. If the user says something else instead, the model is told that the call was never done.
 
@@ -157,7 +157,7 @@ Middleware is a forwarding layer over `Model`, `Toolbox` or the server's `Agents
 - `Model.Retry(policy)` asks again after temporary failures.
 - `Model.Fallback(models)` asks the next model when one is missing, blocked or overloaded, or refuses. The rest of the run stays with the model that answered. All must share one API.
 - `Toolbox.Allow(names)` and `Toolbox.Without(names)` offer only some of the tools.
-- `Toolbox.AtMost(name, calls)` limits how often a tool can be used in a run.
+- `Toolbox.AtMost(name, calls)` limits how often a tool can be used in a run. The tool stays in the list, and further calls get an error that tells the model to do without it. Tools of the program that asks aren't counted.
 
 Neither of the first two asks again once text has reached the user, so nobody sees an answer twice.
 
@@ -218,10 +218,10 @@ provide { MyNodes.Live } { agent.run_graph(review, question)? }
 ```
 
 - `Nodes.visit` does the work of a node and returns a text, and a choice that decides which edges to follow. It is one service, since Blood can't store functions in a graph.
-- Nodes on separate branches run side by side. A node in `joins` waits for all that lead to it.
+- Nodes on separate branches run side by side. A node in `joins` waits for all that lead to it. If one of them never sends it anything, the run fails and says which node waited.
 - Every visit is a saved step, also when the graph goes in circles. `most_visits` stops one that never ends.
 - `Graph.chain` and `Graph.side_by_side` build the common ones. A node can run another graph with a `prefix`.
-- `problem` finds mistakes, such as an edge to nowhere, and `mermaid` draws the graph as text.
+- `problem` finds mistakes, such as a node that nothing leads to, and `mermaid` draws the graph as text. A misspelt name in `to` is a node of its own, so it's up to `visit` to refuse names it doesn't know.
 
 **Starting over:** a run can be continued from any of its finished steps instead of from where it ended. That step and everything that began or was said after it are deleted.
 
@@ -256,7 +256,8 @@ Each server acts as itself, not as the user. Everyone on the allowlist can there
 
 | Layer | Notes |
 |---|---|
-| `Model.OpenAiChat(url)` | Chat Completions, for Gemini, Ollama, vLLM and others. |
+| `Model.Gemini(url)` | Gemini's own API, for web search, running code and recordings. |
+| `Model.OpenAiChat(url)` | Chat Completions, for Ollama, vLLM and others. |
 | `Model.OpenAiResponses(url)` | OpenAI or Azure. We keep the history, so storage at the provider is off, and every output item goes back exactly as it came. |
 | `Model.ClaudeOnGoogle(models_url)` | Claude through Google Cloud, with the same Google token as Gemini. |
 | `Model.Claude(url)` | Claude on Anthropic's own API. The gateway adds the key. |
@@ -274,11 +275,10 @@ How each was tested:
 | OpenAI Responses | yes | no key |
 | Azure with Entra, including the token exchange | yes | no app registration |
 
-**Gemini** is used through Google Cloud's OpenAI-compatible endpoint in the EU (`aiplatform.eu.rep.googleapis.com`, location `eu`), as `google/gemini-3.8-flash`:
+**Gemini** is used through its own API (`streamGenerateContent`) on Google Cloud's endpoint in the EU (`aiplatform.eu.rep.googleapis.com`, location `eu`), as `gemini-3.8-flash`:
 
 - It signs in with the service account's own token from Google's metadata server, so there is no API key.
-- Tool calls carry a signature in `extra_content.google.thought_signature`. It is kept as `Opaque` and sent back. Without it, the next request fails with 400.
-- Output tokens are counted as total minus prompt tokens, because the total includes reasoning.
+- Tool calls carry a signature in `thoughtSignature`. It is kept as `Opaque` and sent back. Without it, the next request fails with 400. Calls that another model made are sent with the value that Google has for calls without one.
 
 **Claude** is used through the same EU endpoint. The assistant asks for `claude-opus-5-6` and `claude-sonnet-5-6`, and falls back to `claude-opus-5-5` and `claude-sonnet-5-5`:
 
@@ -310,8 +310,8 @@ When the text of a conversation has grown beyond `Config.shorten_above` (100,000
 
 - `agent.team` runs one agent that may hand the conversation over to a colleague, through a tool that `Toolbox.HandOver` adds. The one who took over answers the next question too.
 - `agent.discuss` lets agents take turns, in saved steps, with a function that decides who speaks next.
-- `agent.manage` gives a question to a manager. It makes a plan, hands out tasks to colleagues, up to four at a time, looks at the results after each round, and makes a new plan if it gets stuck. `Project team` in `apps/assistant` uses it.
-- `Toolbox.Agent(name, about, config)` offers an agent as a tool to another. What it does is saved and shown as a step.
+- `agent.manage` gives a question to a manager. It makes a plan, hands out tasks to colleagues, up to four at a time, looks at the results after each round, and makes a new plan if it gets stuck. With a `prefix`, one run can have several managers. `Project team` in `apps/assistant` uses it.
+- `Toolbox.Agent(name, about, config)` offers an agent as a tool to another. Its answer is the result of the call. What it does on the way isn't saved or shown, only which models it asked and how much they used. An interrupted call starts again if all its tools are safe to retry.
 
 ### 4.13 Evaluation (**built**)
 
@@ -439,7 +439,9 @@ On SIGTERM, Cloud Run allows 10 seconds. The server stops taking requests and le
 | Unread events per viewer | 4 MiB | Viewer disconnected; it can reconnect |
 | Request with files | 14 MB | 413 |
 | Request over A2A, AG-UI or MCP | 100,000 JSON values, since each takes about 60 bytes of memory | 413 |
-| Conversation that an AG-UI client brings along | 1 MiB of text | 413 |
+| Conversation that another program brings along | 1 MiB of text, and 2,000 messages. All of it is checked before any of it is saved. | 413 |
+| Tools, state, instructions and metadata that another program brings along | 256 KiB together | 400 |
+| Other programs' IDs for conversations, runs and requests | 500 bytes | 400 |
 | Other messages from a user | 256 KiB | 413 |
 
 ### 5.8 Storage
@@ -463,7 +465,7 @@ Facts and documents are kept until the user deletes them.
 
 **Search in documents** uses Postgres's own text search, on passages of up to 1,400 bytes that carry their heading. Words are matched by their stem in Swedish and English, and long words also by their beginning. PDFs are read once, by Gemini, when they are added.
 
-If `EMBEDDINGS_URL` is set, passages are also found by what they mean, in any language. A background task turns each passage into 768 bits, one for the sign of each number of its embedding, and a question finds those that differ in the fewest bits. That needs no extension and 96 bytes a passage. The results of both searches are merged by rank. If the embedding model is away, the search goes on by words alone.
+If `EMBEDDINGS_URL` is set, passages are also found by what they mean, in any language. A background task turns each passage into 768 bits, one for the sign of each number of its embedding, and a question finds those that differ in the fewest bits. That needs no extension and 96 bytes a passage. The results of both searches are merged by rank. With 430,000 passages, the most that one user can have, a search takes 0.2 s on a laptop. If the embedding model is away, the search goes on by words alone.
 
 ### 5.9 Traces, metrics and logs (**built**; traces and metrics are off)
 
@@ -480,7 +482,7 @@ A receiver that is slow or down never delays a run: traces that can't be deliver
 
 **Metrics** are made from the finished traces and sent to `METRICS_URL`: `gen_ai.client.operation.duration` for models, tools and whole runs, and `gen_ai.client.token.usage`, with the buckets that OpenTelemetry advises. Agent Framework uses the same names. Each request holds only what is new (delta temporality), because Datadog drops running totals without an error. The gateway has a route to Datadog EU.
 
-**Logs** go to standard error, as text or, with `LOG_FORMAT=json`, as one JSON object a line with the severity, the time, the run and its trace. Every run leaves a line with its agent, result, duration and tokens, and a tool that crashed or hung is named. The reason why a run failed is in it, but nothing else of what was said.
+**Logs** go to standard error, as text or, with `LOG_FORMAT=json`, as one JSON object a line with the severity, the time, the run and its trace. Every run leaves a line with its agent, result, duration and tokens, and a tool that crashed or hung is named. If a run failed, the kind of failure is in it. The reason that the user sees isn't, since it can repeat what was said.
 
 ### 5.10 Chat page (**built**)
 
@@ -503,7 +505,7 @@ Four translators turn a run's events into another protocol's, so all runs share 
 | MCP, with and without a handshake | Each agent is a tool that takes a question and, to go on, a conversation. Steps and tool calls are reported as progress. | Everything but tools |
 | OpenAI's Chat Completions and Responses | Each agent is a model. Instructions, tools of the type `function` and a `json_schema` for the answer are passed on to the agent. | Settings of a bare model, such as the temperature, are ignored. More than one answer, a forced tool and files by address are refused. |
 
-Clients of Chat Completions, and some of AG-UI, send the whole conversation each time. The ID of a call that is left to them names the run that waits for the result, so the run's own conversation goes on, with everything the model needs back. Conversations from Chat Completions, or from Responses with `store: false`, are deleted after a day.
+Clients of Chat Completions, and some of AG-UI, send the whole conversation each time. The ID of a call that is left to them names the run that waits for the result, so the run's own conversation goes on, with everything the model needs back. Results and a new question can come in one request. After an answer that failed, the same request can be sent again. Conversations from Chat Completions, or from Responses with `store: false`, are deleted after a day.
 
 A client is let in by the same sign-in as a person. On Cloud Run, a program needs an identity on IAP's allowlist, such as a service account. That hasn't been tried.
 
@@ -583,7 +585,9 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 
 | Claim | Result |
 |---|---|
-| All suites | 69 unit, 41 server, 5 trace, 16 MCP, 4 provider and 14 page tests pass on macOS arm64. Those before draft 7 also passed in a clean Ubuntu 24.04 on arm64. The type check is clean. Lint only has advice about failures that are ignored on purpose. |
+| All suites | 152 unit, 64 server, 27 page, 20 MCP, 16 protocol, 8 trace and 4 provider tests pass on macOS arm64. CI runs them on Linux x86-64. The type check is clean. Lint only has advice, such as about failures that are ignored on purpose. |
+| Hostile and very large requests on Linux, in 1 GiB | All refused or answered, and the server never stopped. Memory peaked at 543 MB, with eight answers about 9 MB of files each at once. |
+| Two versions on one database | Conversations move between them both ways, and the old one's runs go on in the new one |
 | The four model APIs | Gemini and Claude on Google Cloud with real models. OpenAI Responses, Claude's own API and Azure only against stand-ins that check requests with the providers' published types. |
 | `Research` killed halfway, with real models | Server and workers killed with `kill -9`. Taken over after 18 s, and no finished step was repeated. |
 | Database away for 6 s | The answer pauses and completes. Nothing restarts. |
@@ -608,6 +612,7 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 ## 12. Running it
 
 - **Deploy:** copy `deploy/settings.example.env` to `deploy/settings.env`, fill it in, and run `deploy/deploy.sh`. It needs Docker and a `gcloud` login.
+- **Going back:** a new version only adds to the tables, and works next to the one before it during a deployment. But conversations with thoughts or code in them, which draft 9 brought, can't be continued by versions before it. If something is wrong, deploy a correction rather than the old version.
 - **Needed in the project first:** a Cloud SQL Postgres instance, an image repository and a service account, all named `blood-agents`, and IAP. There are no secrets.
 - **Give someone access:** add them, or a Google group, with this command. Use `group:` for a group.
 

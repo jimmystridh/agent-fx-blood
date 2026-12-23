@@ -19,7 +19,7 @@ The Agent Framework columns give the stage of each feature, read from its source
 | Retrying failed model calls | sample | – | ✅ | `Model.Retry`. In Agent Framework, middleware or the provider's SDK can do this. |
 | Other models when one fails | – | routing, experimental | ✅ | `Model.Fallback`. No routing by content. |
 | Run options | released | released | ✅ | Temperature, tool choice, effort, output limit and turn limit. Newer Claude models don't take a temperature. |
-| Agent as a tool of another | released | released | ✅ | `Toolbox.Agent`. Its steps are shown and saved. |
+| Agent as a tool of another | released | released | ✅ | `Toolbox.Agent`. Its answer is saved, but not its steps. |
 | Adding messages during a run | released | released | ✅ | The model reads them before its next turn |
 | Harness: to-do lists, modes, file tools, sub-agents, loops | mixed | mixed | 🟡 | Sub-agents, skills, and a manager that keeps a plan. No to-do lists, modes or file tools. |
 | Agents defined in YAML | experimental | preview | ✅ | [The same format](files.md), without what this library can't follow. That is refused, not ignored. |
