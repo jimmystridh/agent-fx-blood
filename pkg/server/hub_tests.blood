@@ -3,7 +3,7 @@ namespace agent.server.hub_tests
 fn text(seq: i64, bytes: u64) -> agent.server.Saved {
     let long = std.bytes.Bytes.new()
     for _ in 0..bytes { long.push_byte('x') }
-    agent.server.Saved { seq, kind: "text.delta", body: "{\"text\":\"${long.to_str() ?? ""}\"}" }
+    agent.server.Saved { seq, before: seq - 1, kind: "text.delta", body: "{\"text\":\"${long.to_str() ?? ""}\"}" }
 }
 
 test "a slow viewer gets everything, a little at a time" {
@@ -62,5 +62,19 @@ test "viewers of a deleted conversation hear that it's over" {
         assert agent.server.Hub.drain(1, mut page) is .Done && page.is_empty()
         assert agent.server.Hub.drain(2, mut client) is .Done && client.to_str()?.contains("The conversation was deleted.")
         assert agent.server.Hub.drain(3, mut other) is .Wait
+    }
+}
+
+test "a gap in the numbers holds nobody up, and nobody skips what they haven't seen" {
+    provide { agent.server.Hub.Memory } {
+        agent.server.Hub.join(1, "r", 2, agent.server.Listener {}, "")
+        agent.server.Hub.join(2, "r", 1, agent.server.Listener {}, "")
+        agent.server.Hub.saved("r", agent.server.Saved { seq: 9, before: 2, kind: "turn.restarted", body: "{}" }, false)
+        let up_to_date = std.bytes.Bytes.new()
+        let behind = std.bytes.Bytes.new()
+        let _ = agent.server.Hub.drain(1, mut up_to_date)
+        let _ = agent.server.Hub.drain(2, mut behind)
+        assert (up_to_date.to_str() ?? "").contains("id: 9")
+        assert behind.is_empty()
     }
 }

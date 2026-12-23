@@ -43,7 +43,7 @@ const LEASE_MS: u64 = 20000
 const MOST_QUEUED: i64 = 1000
 
 @derive(sql.Row, std.Eq, std.Show)
-struct Saved { seq: i64, kind: str, body: str }
+struct Saved { seq: i64, before: i64, kind: str, body: str }
 
 @derive(sql.Row)
 struct Claim { epoch: i64, takeovers: i64, cancel: bool, session: str, agent: str, owner: str, owner_email: str }
@@ -177,7 +177,7 @@ fn request_cancel(run: str, owner: str) -> bool needs { sql.Db } fails { sql.Err
 }
 
 fn events_after(run: str, seq: i64) -> Vec<Saved> needs { sql.Db } fails { sql.Error } {
-    sql.query_as<Saved>("SELECT seq, kind, body FROM events WHERE run = ? AND seq > ? ORDER BY seq", [sql.text(run), sql.int(seq)])?
+    sql.query_as<Saved>("SELECT seq, coalesce(lag(seq) OVER (ORDER BY seq), ?) AS before, kind, body FROM events WHERE run = ? AND seq > ? ORDER BY seq", [sql.int(seq), sql.text(run), sql.int(seq)])?
 }
 
 /// The run's status, if it belongs to `owner`.
@@ -373,6 +373,19 @@ fn resume_run(run: str, owner: str) -> Option<i64> needs { sql.Db } fails { sql.
     sql.scalar_opt<i64>(
         "WITH again AS (UPDATE runs r SET status = 'queued', cancel = false, takeovers = 0 FROM sessions s WHERE r.id = ? AND s.id = r.session AND s.owner = ? AND r.status IN ('failed', 'cancelled') AND NOT EXISTS (SELECT 1 FROM runs later WHERE later.session = r.session AND later.created_at > r.created_at) RETURNING r.id), undone AS (UPDATE events SET kind = 'run.stopped' WHERE run IN (SELECT id FROM again) AND kind = 'run.finished') SELECT (SELECT max(seq) FROM events WHERE run = again.id) FROM again",
         [sql.text(run), sql.text(owner)],
+    )?
+}
+
+/// Queues the latest run of a conversation once more, from the beginning of one of its steps: that
+/// step and everything that began or was said after it are forgotten. Steps that had begun before and
+/// were still going on then go on from where they were. Returns the ID of its last event.
+///
+/// The events that follow get higher numbers than the forgotten ones had, for the sake of everyone
+/// who is still looking at the run.
+fn restart_run(run: str, owner: str, step: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<i64>(
+        "WITH here AS (SELECT min(seq) FILTER (WHERE kind LIKE 'step.%' AND body::json->>'step' = ?) AS first, max(seq) AS last FROM events WHERE run = ?), again AS (UPDATE runs r SET status = 'queued', cancel = false, takeovers = 0 FROM sessions s, here WHERE here.first IS NOT NULL AND r.id = ? AND s.id = r.session AND s.owner = ? AND r.status IN ('failed', 'cancelled', 'completed') AND NOT EXISTS (SELECT 1 FROM runs later WHERE later.session = r.session AND later.created_at > r.created_at) RETURNING r.id), gone AS (DELETE FROM events e USING again, here WHERE e.run = again.id AND e.seq >= here.first), stopped AS (INSERT INTO events(run, seq, kind, body) SELECT again.id, here.last + 1, 'run.stopped', '{}' FROM again, here) SELECT here.last + 1 FROM again, here",
+        [sql.text(step), sql.text(run), sql.text(run), sql.text(owner)],
     )?
 }
 

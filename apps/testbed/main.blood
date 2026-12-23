@@ -66,6 +66,29 @@ fn flow(history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome 
     }
 }
 
+/// Asks two at the same time and has the outcome checked until the checker says it's good.
+fn drawn() -> agent.Graph {
+    let g = agent.Graph.side_by_side("begin", ["left", "right"], "check")
+    g.edges.push(agent.Edge { from: "check", to: "begin", when: "again" })
+    g.edges.push(agent.Edge { from: "check", to: "end", when: "good" })
+    g
+}
+
+layer agent.Nodes.Drawn: agent.Nodes needs { agent.Model, agent.Toolbox, agent.Events, agent.Steps, std.tasks.Tasks } {
+    fn visit(v: agent.Visit) -> agent.Sent fails { agent.RunError } {
+        let input = std.text.join(v.inputs, " ")
+        let said = agent.ask(v.step, agent.Config { model: "mock" }, "say $input ${v.node}")?.trim()
+        agent.Sent { text: said, choice: if v.node == "check" && v.step.ends_with("/1") { "again" } else { "good" } }
+    }
+}
+
+fn graph(history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome needs { agent.Model, agent.Toolbox, agent.Events, std.tasks.Tasks } fails { agent.RunError } {
+    provide { agent.Steps.Of(progress), agent.Nodes.Drawn } {
+        let out = agent.run_graph(drawn(), progress.question())?
+        agent.resume(agent.Config { model: "mock", system: out[0].text.clone() }, history, progress)?
+    }
+}
+
 const RED_DOT: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
 
 /// Thinks aloud, runs code and draws, which no stand-in for a provider does. "huge" gets a picture
@@ -127,7 +150,7 @@ fn Tried.server(t: Tried) -> agent.mcp.Server {
 layer TestAgents(providers_url: str, tried: str): agent.server.Agents
     needs { agent.Model, agent.Events, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, http.HostLookup }
 {
-    fn list() -> Vec<agent.server.AgentInfo> { [agent.server.AgentInfo { name: "trouble", about: "Uses tools that go wrong" }, agent.server.AgentInfo { name: "artist", about: "Thinks aloud and draws" }, agent.server.AgentInfo { name: "flow", about: "Plans, looks things up and sums up" }, agent.server.AgentInfo { name: "brief", about: "Shortens what was said before" }] }
+    fn list() -> Vec<agent.server.AgentInfo> { [agent.server.AgentInfo { name: "trouble", about: "Uses tools that go wrong" }, agent.server.AgentInfo { name: "artist", about: "Thinks aloud and draws" }, agent.server.AgentInfo { name: "flow", about: "Plans, looks things up and sums up" }, agent.server.AgentInfo { name: "graph", about: "Goes in a circle once" }, agent.server.AgentInfo { name: "brief", about: "Shortens what was said before" }] }
     fn run(name: str, caller: agent.server.Caller, history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome fails { agent.RunError } {
         if name == "mcp" {
             let server = std.json.decode<Tried>(tried) catch { std.json.Bad { .. } => fail .UnknownAgent { name: "mcp without MCP_SERVER" } }
@@ -138,6 +161,7 @@ layer TestAgents(providers_url: str, tried: str): agent.server.Agents
         provide { Trouble.Live(caller), agent.server.Memory.OnServer, agent.server.Documents.OnServer, agent.Toolbox.Empty, Trouble.Tools, agent.server.Memory.Tools, agent.server.Documents.Tools } {
             if PROVIDERS.contains(name) { return on_provider(name, providers_url, history, progress)? }
             if name == "flow" { return flow(history, progress)? }
+            if name == "graph" { return graph(history, progress)? }
             if name == "brief" { return agent.resume(agent.Config { model: "mock", shorten_above: 60 }, history, progress)? }
             if name != "trouble" { fail .UnknownAgent { name: name.clone() } }
             agent.resume(agent.Config { model: "mock", system: caller.introduction() }, history, progress)?

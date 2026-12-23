@@ -232,6 +232,31 @@ def a_failed_run_can_be_continued(s):
     old, _ = s.start(session, "status 400"); until(lambda: outcome(list(s.follow(old)))); s.ask("say hi", session)
     assert s.call("POST", f"/v1/runs/{old}/resume", {})[0] == 409
 
+def an_answer_can_start_over_from_a_step(s):
+    session = s.session(); mark = uuid.uuid4().hex; asked = lambda: sum(mark in json.dumps(r) for r in mock_model.requests)
+    run, stream = s.start(session, f'flow {{"questions": ["say {mark}", "say {mark}"]}}', agent="flow"); first = list(stream)
+    assert outcome(first)["status"] == "completed", first[-1]
+    restart = lambda step: s.open("POST", f"/v1/runs/{run}/resume", {"from_step": step})
+    before = asked(); again = list(events(restart("gather")))
+    assert outcome(again)["status"] == "completed" and asked() == before + 1 and saved_ids(again)[0] > saved_ids(first)[-1], again
+    whole = list(s.follow(run)); steps = [e["data"]["step"] for e in whole if e["type"] == "step.finished"]
+    assert sorted(steps) == ["gather", "look/1", "look/2", "plan"] and kinds(whole).count("run.finished") == 1 and text(whole) == text(first), whole
+    before = asked(); again = list(events(restart("plan")))
+    assert outcome(again)["status"] == "completed" and asked() == before + 4 and saved_ids(again) == sorted(set(saved_ids(again))), again
+    assert s.call("POST", f"/v1/runs/{run}/resume", {"from_step": "nothing"})[0] == 409 and s.call("POST", f"/v1/runs/{run}/resume", {})[0] == 409
+    s.ask("say later", session)
+    assert s.call("POST", f"/v1/runs/{run}/resume", {"from_step": "plan"})[0] == 409
+
+def a_graph_goes_in_circles_and_starts_over(s):
+    session = s.session(); steps = lambda es: sorted(e["data"]["step"] for e in es if e["type"] == "step.finished")
+    mark = uuid.uuid4().hex; asked = lambda: sum(mark in json.dumps(r) for r in mock_model.requests)
+    run, stream = s.start(session, mark, agent="graph"); first = list(stream)
+    assert outcome(first)["status"] == "completed", first[-1]
+    assert steps(first) == ["begin/1", "begin/2", "check/1", "check/2", "end/1", "left/1", "left/2", "right/1", "right/2"], steps(first)
+    before = asked(); again = list(events(s.open("POST", f"/v1/runs/{run}/resume", {"from_step": "check/2"})))
+    assert outcome(again)["status"] == "completed" and steps(again) == ["check/2", "end/1"] and asked() == before + 3, again
+    assert steps(s.follow(run)) == steps(first)
+
 def an_impossible_position_is_harmless(s):
     run, stream = s.start(s.session(), "say " + "w " * 40)
     farthest = 2 ** 63 - 1
@@ -540,7 +565,7 @@ def iap_tokens_are_checked(database):
     me = lambda token: s.call("GET", "/v1/me", headers={"x-goog-iap-jwt-assertion": token})
     try:
         with concurrent.futures.ThreadPoolExecutor(8) as pool: answers = list(pool.map(me, tokens["good"][1:]))
-        assert me(tokens["good"][0]) == (200, {"email": "ada@example.com", "agents": [{"name": "trouble", "about": "Uses tools that go wrong"}, {"name": "artist", "about": "Thinks aloud and draws"}, {"name": "flow", "about": "Plans, looks things up and sums up"}, {"name": "brief", "about": "Shortens what was said before"}]})
+        assert me(tokens["good"][0]) == (200, {"email": "ada@example.com", "agents": [{"name": "trouble", "about": "Uses tools that go wrong"}, {"name": "artist", "about": "Thinks aloud and draws"}, {"name": "flow", "about": "Plans, looks things up and sums up"}, {"name": "graph", "about": "Goes in a circle once"}, {"name": "brief", "about": "Shortens what was said before"}]})
         assert all(status == 200 for status, _ in answers), answers
         wrongly = [name for name, token in tokens["bad"].items() if me(token)[0] != 401]
         assert not wrongly, wrongly
@@ -831,7 +856,7 @@ def search_suggestions_get_a_page_of_their_own(s, database):
     assert reply.status == 200 and ".chip" in page and "sandbox" in reply.headers["Content-Security-Policy"] and "script-src" not in reply.headers["Content-Security-Policy"]
     assert "chip" not in json.dumps([e["data"] for e in s.follow(run)])
 
-SHARED = [thoughts_code_and_pictures_are_shown_and_saved, recordings_reach_the_model, files_go_along_with_the_steps_of_a_workflow, files_without_an_answer_take_no_room, large_files_go_along_with_steps_and_during_a_run, oversized_requests_are_refused, a_program_hears_that_its_conversation_was_deleted, files_reach_the_model_and_nobody_else, unusable_files_are_refused, a_file_that_got_no_answer_is_left_out_later, words_during_a_run_are_answered_in_it, words_nobody_read_are_dropped_with_the_run, no_words_are_lost_at_the_end_of_a_run, facts_are_remembered_until_forgotten,
+SHARED = [an_answer_can_start_over_from_a_step, a_graph_goes_in_circles_and_starts_over, thoughts_code_and_pictures_are_shown_and_saved, recordings_reach_the_model, files_go_along_with_the_steps_of_a_workflow, files_without_an_answer_take_no_room, large_files_go_along_with_steps_and_during_a_run, oversized_requests_are_refused, a_program_hears_that_its_conversation_was_deleted, files_reach_the_model_and_nobody_else, unusable_files_are_refused, a_file_that_got_no_answer_is_left_out_later, words_during_a_run_are_answered_in_it, words_nobody_read_are_dropped_with_the_run, no_words_are_lost_at_the_end_of_a_run, facts_are_remembered_until_forgotten,
           documents_can_be_searched, long_conversations_are_shortened_once, search_suggestions_get_a_page_of_their_own,
           streams_text_as_it_is_written, replays_a_finished_run, reconnects_without_losing_or_repeating_text, remembers_the_conversation, uses_tools_as_the_signed_in_user, only_harmless_tools_run_side_by_side,
           a_crashing_tool_is_reported_to_the_model, a_tool_that_always_crashes_ends_the_run, a_workflow_keeps_its_steps_apart, a_failed_run_can_be_continued, an_impossible_position_is_harmless, long_answers_arrive_whole_even_when_read_slowly, a_long_conversation_comes_in_parts,

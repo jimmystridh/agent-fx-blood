@@ -104,6 +104,10 @@ fn add_header(move head: http.ResponseHead, name: str, value: str) -> http.Respo
 @derive(std.Json)
 struct NewFile { name: str, media_type: str, data: str }
 
+/// Without `from_step`, a run goes on from where it stopped.
+@derive(std.Json)
+struct Resume { from_step: str = "" }
+
 @derive(std.Json)
 struct NewRun { agent: str, input: str, files: Vec<NewFile> = [] }
 
@@ -151,7 +155,7 @@ fn past_runs(runs: Vec<PastRun>, events: Vec<PastEvent>) -> str {
         if r.has_ended() {
             for e in events {
                 if e.run != r.id { continue }
-                out.push_str("$between{\"id\":${e.seq},\"type\":\"${e.kind}\",\"data\":${public_body(Saved { seq: e.seq, kind: e.kind.clone(), body: e.body.clone() })}}")
+                out.push_str("$between{\"id\":${e.seq},\"type\":\"${e.kind}\",\"data\":${public_body(Saved { seq: e.seq, before: 0, kind: e.kind.clone(), body: e.body.clone() })}}")
                 between = ","
             }
         }
@@ -294,9 +298,11 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
         }
         RESUME => {
             if !is_json(req) { return problem(415, "json_only", "Send application/json.") }
-            let resumed = try resume_run(id, caller.id)
+            let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let wanted = std.json.decode<Resume>(if body.trim().is_empty() { "{}" } else { body }) catch { std.json.Bad { .. } => return problem(400, "bad_request", "Send an object, with from_step if it should start over from there.") }
+            let resumed = if wanted.from_step.is_empty() { try resume_run(id, caller.id) } else { try restart_run(id, caller.id, wanted.from_step) }
             if resumed is .Err(.UniqueViolation) { return problem(409, "busy", "This conversation is still being answered.") }
-            let .Some(last) = resumed? else { return problem(409, "not_resumable", "Only the latest answer can be continued, if it failed or was stopped.") }
+            let .Some(last) = resumed? else { return problem(409, "not_resumable", if wanted.from_step.is_empty() { "Only the latest answer can be continued, if it failed or was stopped." } else { "Only the latest answer can start over, from one of its steps." }) }
             let stream = watch(meta.request_id, id, last, Listener {}, "")?
             let _ = jobs.try_send(id)
             move stream

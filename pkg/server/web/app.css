@@ -176,3 +176,7 @@ main { position: relative; display: grid; grid-template-rows: minmax(0, 1fr) aut
   #list button { opacity: 1; background: none; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+/* Only the latest answer can start over, and only once it is there. */
+.run.working .restart, .run:not(:last-of-type) .restart { display: none; }
+.restart { margin: 0.5rem 0 0.25rem; }

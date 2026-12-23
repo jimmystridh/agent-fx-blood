@@ -370,7 +370,8 @@ class Answer {
       const label = name.replace(/\/\d+$/, "").replaceAll(/[-_]/g, " ");
       const node = row("step", label[0].toUpperCase() + label.slice(1), "");
       const inner = make("div", "work");
-      node.append(inner);
+      node.append(inner, sureButton("Start over from here", name, () => startOver(this.id, name)));
+      node.lastChild.classList.add("small", "restart");
       this.work().append(node);
       this.steps.set(name, step = { node, inner });
     }
@@ -580,6 +581,16 @@ function again(answer, last) {
   if (run) return;
   run = answer.id;
   answering(answer, async () => follow(answer, await call("POST", `/v1/runs/${answer.id}/resume`, {}), last));
+}
+
+/** Drops a step of the latest answer and everything after it, and does that part again. */
+async function startOver(id, step) {
+  if (run) return;
+  try {
+    const reply = await call("POST", `/v1/runs/${id}/resume`, { from_step: step });
+    await reply.body.cancel();
+    await open();
+  } catch (problem) { complain(problem); }
 }
 
 /** Takes what is written and attached out of the form. */

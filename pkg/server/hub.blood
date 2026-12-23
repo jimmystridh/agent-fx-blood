@@ -70,7 +70,7 @@ pub layer Hub.Memory: Hub {
     fn saved(run: str, event: Saved, from_owner: bool) {
         std.sync.Shared.with_mutex(all, { mut vs =>
             for i in 0..vs.len() {
-                if vs[i].run == run && !vs[i].done && vs[i].cursor == event.seq - 1 {
+                if vs[i].run == run && !vs[i].done && vs[i].cursor >= event.before && vs[i].cursor < event.seq {
                     let has_text = vs[i].live
                     let frame = if vs[i].listener.style is .Own { frame_of(event, has_text) } else { vs[i].listener.frame(event.kind, event.body, has_text) }
                     vs[i].out.push_str(frame)

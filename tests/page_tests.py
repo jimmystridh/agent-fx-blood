@@ -113,6 +113,20 @@ def steps_of_a_workflow_are_shown_with_their_results(page):
     assert page.locator(".busy").count() == 0
     same_after_reload(page)
 
+def an_answer_can_start_over_from_a_step(page):
+    ask(page, 'flow {"questions": ["say one", "say two"]}', "flow"); finished(page)
+    page.locator("summary", has_text="Gather").click()
+    again = page.get_by_role("button", name="Start over from here gather")
+    page.locator(".run").evaluate("node => { node.dataset.old = 'yes' }")
+    again.click(); expect(again).to_have_text("Sure?")
+    with page.expect_response(lambda r: r.url.endswith("/resume")) as reply: again.click()
+    assert reply.value.status == 200
+    expect(page.locator(".run[data-old]")).to_have_count(0); finished(page)
+    expect(page.locator(".step > summary .name")).to_have_text(["Plan", "Look", "Look", "Gather"])
+    same_after_reload(page)
+    ask(page, "say more", "trouble"); finished(page)
+    expect(page.locator(".restart:visible")).to_have_count(0)
+
 def a_stopped_answer_can_be_continued(page):
     ask(page, "say " + " ".join(f"w{i}" for i in range(40)))
     expect(page.locator(".run > .text")).to_contain_text("w5", timeout=10000)
@@ -326,7 +340,7 @@ def everything_fits_on_a_phone(page):
     page.click("#menu"); expect(page.locator("#side")).to_be_visible()
     page.keyboard.press("Escape"); expect(page.locator("#side")).to_be_hidden()
 
-TESTS = [thoughts_code_and_pictures_are_shown, a_recording_can_be_played, files_are_sent_and_shown, a_large_picture_is_made_smaller, files_can_be_dropped_and_pasted, unusable_files_come_back_with_the_reason, something_can_be_added_while_it_answers, a_slow_message_is_not_mistaken_for_a_quick_one, what_was_not_read_can_be_sent_again,
+TESTS = [an_answer_can_start_over_from_a_step, thoughts_code_and_pictures_are_shown, a_recording_can_be_played, files_are_sent_and_shown, a_large_picture_is_made_smaller, files_can_be_dropped_and_pasted, unusable_files_come_back_with_the_reason, something_can_be_added_while_it_answers, a_slow_message_is_not_mistaken_for_a_quick_one, what_was_not_read_can_be_sent_again,
          sources_are_linked_where_they_belong, a_shortened_conversation_says_so, documents_and_facts_can_be_managed, model_text_never_becomes_markup, common_markdown_is_understood, a_tool_call_can_be_opened_and_looks_the_same_after_a_reload, steps_of_a_workflow_are_shown_with_their_results, a_stopped_answer_can_be_continued,
          a_failure_is_explained, a_lost_connection_loses_and_repeats_nothing, problems_are_said_in_plain_words, another_conversation_can_be_opened_while_one_answers, a_long_answer_is_followed_to_its_end, a_long_conversation_can_be_read_from_the_start, deleting_a_conversation_takes_two_clicks,
          shift_enter_makes_a_new_line, everything_fits_on_a_phone]
