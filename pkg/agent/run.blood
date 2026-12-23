@@ -15,6 +15,11 @@ pub struct Config {
     tool_choice: ToolChoice = .Auto
     /// Lets the provider search the web, where the model's layer supports it.
     web_search: bool = false
+    /// Lets the provider run code for the model, away from everything here, for calculations and
+    /// charts. So far that is Gemini, and OpenAI in the Responses format.
+    run_code: bool = false
+    /// Shows what the model is thinking, in the provider's own summary.
+    show_thoughts: bool = false
     /// Conversations that have grown beyond about this many tokens are shortened before a new
     /// question is answered. See [[shortened]]. Zero never shortens them.
     shorten_above: u64 = 100000
@@ -151,10 +156,34 @@ fn listen(step: str, mut messages: Vec<Message>) -> bool needs { Events } {
     !heard.is_empty()
 }
 
+const LONGEST_CODE_IN_NOTE: u64 = 2000
+
+/// What a model has to know about the pictures in an answer, since no provider takes them back.
+/// Empty if there are none.
+fn note_on_pictures(answer: Message) -> str {
+    let pictures = answer.parts.filter({ p => p is .File { .. } }).len()
+    if pictures == 0 { return "" }
+    let code = ""
+    for p in answer.parts { if p is .Code { code: ran, .. } { code = cut_to(ran, LONGEST_CODE_IN_NOTE) } }
+    let how = if code.is_empty() { "" } else { ", drawn with this code:\n$code\n" }
+    "[Note from the application: the user was shown ${if pictures == 1 { "a picture" } else { "$pictures pictures" }} with the answer above$how]\n\n"
+}
+
+/// The messages as the model gets them.
 fn with_notes(messages: [Message], note: str) -> Vec<Message> {
     let out: Vec<Message> = []
+    let shown = ""
     for m in messages {
         let told = m.clone()
+        if m.role is .assistant {
+            told.parts.retain({ p => !(p is .File { .. }) })
+            shown.push(note_on_pictures(m))
+        }
+        if m.role is .user && !shown.is_empty() {
+            let parts: Vec<Part> = [.Text { text: std.mem.replace(mut shown, "") }]
+            for p in told.parts { parts.push(p.clone()) }
+            told.parts = parts
+        }
         let has_files = m.role is .user && m.parts.any({ p => p is .File { .. } })
         if has_files && !note.is_empty() && !m.text().is_empty() { told.parts.push(.Text { text: "\n\n$note" }) }
         out.push(told)
@@ -244,6 +273,8 @@ fn work(step: str, config: Config, history: [Message], progress: Progress, answe
             tool_choice: if used_a_tool && config.tool_choice is .Always | .Only { .. } { .Auto } else { config.tool_choice.clone() }
             answer: answer.clone()
             web_search: config.web_search
+            run_code: config.run_code
+            show_thoughts: config.show_thoughts
             step: step.clone()
         }
         Events.emit(step, .ModelAsked { provider: config.provider.clone(), model: config.model.clone() })

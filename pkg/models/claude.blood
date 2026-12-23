@@ -8,7 +8,7 @@ pub layer agent.Model.ClaudeOnGoogle(models_url: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
-        if request.web_search { fail failure(.BadRequest { why: NO_WEB_SEARCH.clone() }, false) }
+        if request.web_search || request.run_code { fail failure(.BadRequest { why: if request.web_search { NO_WEB_SEARCH } else { NO_CODE } }, false) }
         let headers: Vec<(str, str)> = [("anthropic-beta", THINKING_CONTROLS)]
         ask_claude(request.step, Call { url: "$models_url/${request.model}:streamRawPredict", headers, body: claude_body(request, "\"anthropic_version\":\"vertex-2023-10-16\"") })?
     }
@@ -20,7 +20,7 @@ pub layer agent.Model.Claude(url: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
-        if request.web_search { fail failure(.BadRequest { why: NO_WEB_SEARCH.clone() }, false) }
+        if request.web_search || request.run_code { fail failure(.BadRequest { why: if request.web_search { NO_WEB_SEARCH } else { NO_CODE } }, false) }
         let headers: Vec<(str, str)> = [("anthropic-version", "2026-10-21"), ("anthropic-beta", THINKING_CONTROLS)]
         ask_claude(request.step, Call { url: url.clone(), headers, body: claude_body(request, "\"model\":${quoted(request.model)}") })?
     }
@@ -39,6 +39,7 @@ fn ask_claude(step: str, call: Call) -> agent.Reply
     let outcome: Result<agent.Reply, agent.ModelError> = try {
         stream(call, { event =>
             let (next, text) = so_far.add(event)
+            show_thought(step, mut so_far.thought)
             if !text.is_empty() { agent.Events.emit(step, .TextDelta { text }) }
             next
         })?
@@ -69,11 +70,11 @@ fn claude_block(p: agent.Part) -> Option<str> {
         .ToolCall { id, name, args } => .Some("{\"type\":\"tool_use\",\"id\":${quoted(claude_id(id))},\"name\":${quoted(name)},\"input\":${claude_input(args)}}")
         .ToolResult { id, content, is_error } => .Some("{\"type\":\"tool_result\",\"tool_use_id\":${quoted(claude_id(id))},\"content\":${quoted(content)},\"is_error\":$is_error}")
         .Opaque { provider, json } => if provider == CLAUDE { .Some(json.clone()) } else { .None }
-        .File { name, media_type, data, .. } => .Some(if text_file(name, media_type, data) is .Some(text) { "{\"type\":\"text\",\"text\":${quoted(text)}}" } else {
+        .File { name, media_type, data, .. } => .Some(if text_file(name, media_type, data) is .Some(text) { "{\"type\":\"text\",\"text\":${quoted(text)}}" } else if is_sound(media_type) { "{\"type\":\"text\",\"text\":${quoted(unheard(name))}}" } else {
             let kind = if is_picture(media_type) { "image" } else { "document" }
             "{\"type\":\"$kind\",\"source\":{\"type\":\"base64\",\"media_type\":${quoted(media_type)},\"data\":\"$data\"}}"
         })
-        .Sources { .. } => .None
+        .Sources { .. } | .Thought { .. } | .Code { .. } => .None
     }
 }
 
@@ -101,13 +102,14 @@ fn claude_body(r: agent.Request, host_fields: str) -> str {
     if r.effort is .Some(e) { output.push("\"effort\":\"${e.name()}\"") }
     if r.answer is .Some(schema) { output.push("\"format\":{\"type\":\"json_schema\",\"schema\":$schema}") }
     let output_config = if output.is_empty() { "" } else { ",\"output_config\":{${std.text.join(output, ",")}}" }
-    "{$host_fields,\"stream\":true,\"max_tokens\":${r.max_output_tokens},\"cache_control\":{\"type\":\"ephemeral\"},\"thinking\":{\"type\":\"adaptive\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}$system$tool_list${if tools.is_empty() { "" } else { choice }}${temperature_field(r)}$output_config,\"messages\":[${std.text.join(messages, ",")}]}"
+    "{$host_fields,\"stream\":true,\"max_tokens\":${r.max_output_tokens},\"cache_control\":{\"type\":\"ephemeral\"},\"thinking\":{\"type\":\"adaptive\"${if r.show_thoughts { ",\"display\":\"summarized\"" } else { "" }},\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}$system$tool_list${if tools.is_empty() { "" } else { choice }}${temperature_field(r)}$output_config,\"messages\":[${std.text.join(messages, ",")}]}"
 }
 
 /// One content block under construction. `start` is the block as it was announced.
 struct ClaudeBlock { index: u64, kind: str, start: std.json.Value, text: str = "", signature: str = "" }
 
-struct ClaudeReply { blocks: Vec<ClaudeBlock> = [], text_sent: bool = false, stop: str = "", explanation: str = "", usage: agent.Usage = agent.Usage {} }
+/// `thought` is what hasn't been passed on yet.
+struct ClaudeReply { blocks: Vec<ClaudeBlock> = [], thought: str = "", text_sent: bool = false, stop: str = "", explanation: str = "", usage: agent.Usage = agent.Usage {} }
 
 fn ClaudeReply.count(mut a: ClaudeReply, u: std.json.Value) {
     let cached = number_at(u, "cache_read_input_tokens")
@@ -135,7 +137,12 @@ fn ClaudeReply.add(mut a: ClaudeReply, event: std.json.Value) -> (Step, str) {
                     if !text.is_empty() { a.text_sent = true }
                     return (.More, text)
                 }
-                "thinking_delta" => a.blocks[at].text.push(text_at(delta, "thinking"))
+                "thinking_delta" => {
+                    let thought = text_at(delta, "thinking")
+                    let paragraph = a.blocks[at].text.is_empty() && !thought.is_empty() && a.blocks.any({ b => b.kind == "thinking" && !b.text.is_empty() })
+                    a.blocks[at].text.push(thought)
+                    a.thought.push(if paragraph { "\n\n$thought" } else { thought })
+                }
                 "signature_delta" => a.blocks[at].signature = text_at(delta, "signature")
                 "input_json_delta" => a.blocks[at].text.push(text_at(delta, "partial_json"))
                 _ => {}
@@ -186,6 +193,9 @@ fn ClaudeReply.finish(a: ClaudeReply) -> agent.Reply fails { agent.ModelError } 
         _ => .EndTurn
     }
     let parts: Vec<agent.Part> = []
-    for b in a.blocks { parts.push(claude_part(b)) }
+    for b in a.blocks {
+        parts.push(claude_part(b))
+        if b.kind == "thinking" && !b.text.is_empty() { parts.push(.Thought { text: b.text.clone() }) }
+    }
     agent.Reply { parts, stop, usage: a.usage }
 }

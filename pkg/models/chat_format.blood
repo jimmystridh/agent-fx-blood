@@ -36,6 +36,12 @@ fn assistant_message(m: agent.Message) -> str {
     with_extra("{\"role\":\"assistant\",\"content\":$content$tool_calls}", attachment_for(m.parts, ""))
 }
 
+/// The format has room for two kinds of recordings.
+fn sound(name: str, media_type: str, data: str) -> str {
+    let format = match media_type { "audio/wav" => "wav", "audio/mpeg" => "mp3", _ => "" }
+    if format.is_empty() { "{\"type\":\"text\",\"text\":${quoted(unheard(name))}}" } else { "{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"$data\",\"format\":\"$format\"}}" }
+}
+
 /// Plain text if there are no files, since not every server knows the longer form.
 fn chat_content(m: agent.Message) -> str {
     let parts: Vec<str> = []
@@ -44,6 +50,7 @@ fn chat_content(m: agent.Message) -> str {
         if p is .File { name, media_type, data, .. } {
             parts.push(if text_file(name, media_type, data) is .Some(text) { "{\"type\":\"text\",\"text\":${quoted(text)}}" }
                 else if is_picture(media_type) { "{\"type\":\"image_url\",\"image_url\":{\"url\":\"${data_url(media_type, data)}\"}}" }
+                else if is_sound(media_type) { sound(name, media_type, data) }
                 else { "{\"type\":\"file\",\"file\":{\"filename\":${quoted(name)},\"file_data\":\"${data_url(media_type, data)}\"}}" })
         }
     }
@@ -92,8 +99,8 @@ fn chat_body(r: agent.Request) -> str {
 
 struct PartialCall { index: u64, id: str, name: str, args: str, extra: Option<str> }
 
-/// A reply under construction from stream chunks.
-struct ChatReply { text: str = "", calls: Vec<PartialCall> = [], extra: Option<str> = .None, finish: Option<str> = .None, usage: agent.Usage = agent.Usage {} }
+/// A reply under construction from stream chunks. `thought` is what hasn't been passed on yet.
+struct ChatReply { text: str = "", show_thoughts: bool = false, thought: str = "", thoughts: str = "", calls: Vec<PartialCall> = [], extra: Option<str> = .None, finish: Option<str> = .None, usage: agent.Usage = agent.Usage {} }
 
 fn extra_of(v: std.json.Value) -> Option<str> {
     if v.get_view("extra_content") is .Some(extra) && !extra.is_null() { .Some(extra.encode()) } else { .None }
@@ -131,6 +138,11 @@ fn ChatReply.add(mut a: ChatReply, chunk: std.json.Value) -> str {
             if delta.get_view("tool_calls") is .Some(calls) {
                 for i in 0..calls.len() { if calls.at_view(i) is .Some(call) { a.add_call(call.to_owned()) } }
             }
+            if a.show_thoughts {
+                let thought = if text_at(delta, "reasoning_content").is_empty() { text_at(delta, "reasoning") } else { text_at(delta, "reasoning_content") }
+                a.thought.push(thought)
+                a.thoughts.push(thought)
+            }
             let text = text_at(delta, "content")
             a.text.push(text)
             return text
@@ -153,6 +165,7 @@ fn ChatReply.finish(a: ChatReply) -> agent.Reply fails { agent.ModelError } {
         }
     }
     let parts: Vec<agent.Part> = []
+    if !a.thoughts.is_empty() { parts.push(.Thought { text: a.thoughts.clone() }) }
     if !a.text.is_empty() { parts.push(.Text { text: a.text.clone() }) }
     attach(mut parts, "", a.extra)
     let calls = a.calls.clone()

@@ -10,14 +10,18 @@ pub enum Part {
     ToolResult { id: str, content: str, is_error: bool }
     /// Provider data that must be sent back unchanged, such as signed reasoning.
     Opaque { provider: str, json: str }
-    /// A picture, PDF or text from the user. `data` is base64, or empty where it is kept elsewhere
-    /// under `id`.
+    /// A picture, PDF, recording or text from the user, or a picture that the model made. `data` is
+    /// base64, or empty where it is kept elsewhere under `id`.
     File { id: str, name: str, media_type: str, data: str }
     /// What the provider's own web search found. Models don't get it back.
     ///
     /// `suggestions` is HTML that Google requires to be shown with the answer, exactly as it is. It
     /// isn't safe to put into a page, so give it a frame of its own.
     Sources { links: Vec<Link>, marks: Vec<Mark>, suggestions: str }
+    /// A summary of what the model was thinking. Models don't get it back.
+    Thought { text: str }
+    /// Code that the provider ran for the model, and what it printed. Models don't get it back.
+    Code { language: str, code: str, output: str, failed: bool }
 }
 
 @derive(std.Json, Eq, Show)

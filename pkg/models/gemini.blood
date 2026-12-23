@@ -14,6 +14,7 @@ pub layer agent.Model.Gemini(models_url: str): agent.Model
         let outcome: Result<agent.Reply, agent.ModelError> = try {
             stream(Call { url: "$models_url/${request.model}:streamGenerateContent?alt=sse", body: gemini_body(request) }, { chunk =>
                 let text = so_far.add(chunk)
+                show_thought(request.step, mut so_far.thought)
                 if !text.is_empty() { agent.Events.emit(request.step, .TextDelta { text }) }
                 Step.More
             })?
@@ -53,7 +54,7 @@ fn gemini_parts(r: agent.Request, m: agent.Message) -> str {
             .ToolCall { name, args, .. } => parts.push("{\"functionCall\":{\"name\":${quoted(name)},\"args\":${gemini_args(args)}},\"thoughtSignature\":\"$NOT_SIGNED\"}")
             .ToolResult { id, content, is_error } => parts.push("{\"functionResponse\":{\"name\":${quoted(tool_called(r.messages, id))},\"response\":{\"${if is_error { "error" } else { "output" }}\":${quoted(content)}}}}")
             .File { name, media_type, data, .. } => parts.push(if text_file(name, media_type, data) is .Some(text) { "{\"text\":${quoted(text)}}" } else { "{\"inlineData\":{\"mimeType\":${quoted(media_type)},\"data\":\"$data\"}}" })
-            .Opaque { .. } | .Sources { .. } => {}
+            .Opaque { .. } | .Sources { .. } | .Thought { .. } | .Code { .. } => {}
         }
     }
     std.text.join(parts, ",")
@@ -70,6 +71,7 @@ fn gemini_body(r: agent.Request) -> str {
     let tools: Vec<str> = []
     if !functions.is_empty() { tools.push("{\"functionDeclarations\":[${std.text.join(functions, ",")}]}") }
     if r.web_search { tools.push("{\"enterpriseWebSearch\":{}}") }
+    if r.run_code { tools.push("{\"codeExecution\":{}}") }
     let system = if r.system.is_empty() { "" } else { ",\"systemInstruction\":{\"parts\":[{\"text\":${quoted(r.system)}}]}" }
     let tool_list = if tools.is_empty() { "" } else { ",\"tools\":[${std.text.join(tools, ",")}]" }
     let choice = match r.tool_choice {
@@ -78,15 +80,20 @@ fn gemini_body(r: agent.Request) -> str {
         .Always => ",\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\"}}"
         .Only { tool } => ",\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"ANY\",\"allowedFunctionNames\":[${quoted(tool)}]}}"
     }
-    let effort = if r.effort is .Some(e) { ",\"thinkingConfig\":{\"thinkingLevel\":\"${e.name()}\"}" } else { "" }
+    let thinking: Vec<str> = []
+    if r.effort is .Some(e) { thinking.push("\"thinkingLevel\":\"${e.name()}\"") }
+    if r.show_thoughts { thinking.push("\"includeThoughts\":true") }
+    let effort = if thinking.is_empty() { "" } else { ",\"thinkingConfig\":{${std.text.join(thinking, ",")}}" }
     let format = if r.answer is .Some(schema) { ",\"responseMimeType\":\"application/json\",\"responseJsonSchema\":$schema" } else { "" }
     "{\"contents\":[${std.text.join(contents, ",")}]$system$tool_list${if functions.is_empty() { "" } else { choice }},\"generationConfig\":{\"maxOutputTokens\":${r.max_output_tokens}${temperature_field(r)}$effort$format}}"
 }
 
-/// A piece of the reply. `other` is a part that isn't plain text, exactly as it came.
-struct GeminiPiece { text: str = "", other: Option<std.json.Value> = .None }
+/// A piece of the reply. `other` is a part that isn't plain text, exactly as it came. Text that is
+/// `ours` was added here.
+struct GeminiPiece { text: str = "", other: Option<std.json.Value> = .None, ours: bool = false }
 
-struct GeminiReply { pieces: Vec<GeminiPiece> = [], links: Vec<agent.Link> = [], marks: Vec<agent.Mark> = [], suggestions: str = "", text_sent: bool = false, finish: str = "", blocked: str = "", usage: agent.Usage = agent.Usage {} }
+/// `thought` is what hasn't been passed on yet, and `written` the text so far.
+struct GeminiReply { pieces: Vec<GeminiPiece> = [], thought: str = "", written: str = "", grounding: Vec<std.json.Value> = [], text_sent: bool = false, finish: str = "", blocked: str = "", usage: agent.Usage = agent.Usage {} }
 
 fn is_true(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(found) { found.as_bool() ?? false } else { false } }
 
@@ -106,23 +113,36 @@ fn GeminiReply.add(mut a: GeminiReply, chunk: std.json.Value) -> str {
     if candidate.get_view("content") is .Some(content) && content.get_view("parts") is .Some(parts) {
         for i in 0..parts.len() { if parts.at_view(i) is .Some(p) { added.push(a.take_part(p.to_owned())) } }
     }
-    if candidate.get_view("groundingMetadata") is .Some(found) { a.ground(found.to_owned()) }
+    if candidate.get_view("groundingMetadata") is .Some(found) { a.grounding.push(found.to_owned()) }
     if !added.is_empty() { a.text_sent = true }
     added
 }
 
+/// Text that goes on after code begins a new paragraph.
 fn GeminiReply.take_part(mut a: GeminiReply, part: std.json.Value) -> str {
     let text = text_at(part, "text")
-    if part.get_view("text").is_none() || part.get_view("thoughtSignature").is_some() || is_true(part, "thought") {
-        a.pieces.push(GeminiPiece { other: .Some(part.clone()) })
-        return if is_true(part, "thought") { "" } else { text }
-    }
     let last = a.pieces.len()
-    if last > 0 && a.pieces[last - 1].other.is_none() { a.pieces[last - 1].text.push(text) } else { a.pieces.push(GeminiPiece { text: text.clone() }) }
-    text
+    if is_true(part, "thought") {
+        a.thought.push(text)
+        a.pieces.push(GeminiPiece { other: .Some(part.clone()) })
+        return ""
+    }
+    let after_code = last > 0 && a.pieces[last - 1].other is .Some(before) && (before.get_view("codeExecutionResult").is_some() || before.get_view("inlineData").is_some())
+    let gap = if after_code && !text.is_empty() && !a.written.is_empty() && !a.written.ends_with("\n") && !text.starts_with("\n") { "\n\n" } else { "" }
+    if !gap.is_empty() { a.pieces.push(GeminiPiece { text: gap.clone(), ours: true }) }
+    if part.get_view("text").is_none() || part.get_view("thoughtSignature").is_some() {
+        a.pieces.push(GeminiPiece { other: .Some(part.clone()) })
+    } else if gap.is_empty() && last > 0 && a.pieces[last - 1].other.is_none() { a.pieces[last - 1].text.push(text) } else { a.pieces.push(GeminiPiece { text: text.clone() }) }
+    let added = "$gap$text"
+    a.written.push(added)
+    added
 }
 
-fn GeminiReply.ground(mut a: GeminiReply, g: std.json.Value) {
+struct Grounds { links: Vec<agent.Link> = [], marks: Vec<agent.Mark> = [], suggestions: str = "" }
+
+/// Google counts positions from the start of a stretch of text, and code begins a new one. So each
+/// passage is looked up in all that was `written`, no earlier than the one before.
+fn Grounds.add(mut a: Grounds, g: std.json.Value, written: str) {
     if g.get_view("searchEntryPoint") is .Some(shown) { a.suggestions = text_at(shown.to_owned(), "renderedContent") }
     let (all_chunks, all_supports) = (g.get_view("groundingChunks"), g.get_view("groundingSupports"))
     let .Some(chunks) = all_chunks else { return }
@@ -132,15 +152,34 @@ fn GeminiReply.ground(mut a: GeminiReply, g: std.json.Value) {
         pages.push(agent.Link { title: text_at(page, "title"), url: text_at(page, "uri") })
     }
     let .Some(supports) = all_supports else { return }
+    let from: u64 = 0
     for i in 0..supports.len() {
         let .Some(found) = supports.at_view(i) else { continue }
         let support = found.to_owned()
-        let end = if support.get_view("segment") is .Some(s) { number_at(s.to_owned(), "endIndex") } else { 0 }
+        let segment = if support.get_view("segment") is .Some(s) { s.to_owned() } else { std.json.Value.Null }
+        let passage = text_at(segment, "text")
+        let at: Option<u64> = if passage.is_empty() { .None } else { try written.find_from(passage, from) }
+        if at is .Some(start) { from = start }
+        let end = if at is .Some(start) { start + passage.len() } else { number_at(segment, "endIndex") }
         let .Some(used) = support.get_view("groundingChunkIndices") else { continue }
         for k in 0..used.len() {
-            let at = if used.at_view(k) is .Some(n) { n.as_u64() ?? pages.len() } else { pages.len() }
-            if at < pages.len() && !pages[at].url.is_empty() { note_page(mut a.links, mut a.marks, pages[at].title, pages[at].url, end) }
+            let page = if used.at_view(k) is .Some(n) { n.as_u64() ?? pages.len() } else { pages.len() }
+            if page < pages.len() && !pages[page].url.is_empty() { note_page(mut a.links, mut a.marks, pages[page].title, pages[page].url, end) }
         }
+    }
+}
+
+/// Thoughts arrive in pieces, and belong together until something else comes.
+fn push_thought(mut parts: Vec<agent.Part>, text: str) {
+    let last = parts.len()
+    if last > 0 && parts[last - 1] is .Thought { text: before } { parts[last - 1] = .Thought { text: "$before$text" } } else { parts.push(.Thought { text: text.clone() }) }
+}
+
+/// The result belongs to the code before it.
+fn note_output(mut parts: Vec<agent.Part>, result: std.json.Value) {
+    let last = parts.len()
+    if last > 0 && parts[last - 1] is .Code { language, code, .. } {
+        parts[last - 1] = .Code { language: language.clone(), code: code.clone(), output: text_at(result, "output"), failed: text_at(result, "outcome") != "OUTCOME_OK" }
     }
 }
 
@@ -152,11 +191,27 @@ fn GeminiReply.finish(a: GeminiReply, calls_before: u64) -> agent.Reply fails { 
     let calls = calls_before
     for p in a.pieces {
         match p.other {
-            .None => if !p.text.is_empty() { raw.push("{\"text\":${quoted(p.text)}}"); parts.push(.Text { text: p.text.clone() }) }
+            .None => if !p.text.is_empty() {
+                if !p.ours { raw.push("{\"text\":${quoted(p.text)}}") }
+                parts.push(.Text { text: p.text.clone() })
+            }
             .Some(part) => {
-                raw.push(part.encode())
                 let text = text_at(part, "text")
-                if !text.is_empty() && !is_true(part, "thought") { parts.push(.Text { text }) }
+                let thought = is_true(part, "thought")
+                let signed = part.get_view("thoughtSignature").is_some()
+                // Neither helps the model later, and both take up room in every request.
+                if signed || !(thought || part.get_view("inlineData").is_some()) { raw.push(part.encode()) }
+                if thought { push_thought(mut parts, text) } else if !text.is_empty() { parts.push(.Text { text }) }
+                if part.get_view("executableCode") is .Some(found) {
+                    let code = found.to_owned()
+                    parts.push(.Code { language: std.text.ascii_lower_str(text_at(code, "language")), code: text_at(code, "code"), output: "", failed: false })
+                }
+                if part.get_view("codeExecutionResult") is .Some(found) { note_output(mut parts, found.to_owned()) }
+                if part.get_view("inlineData") is .Some(found) {
+                    let picture = found.to_owned()
+                    let media_type = text_at(picture, "mimeType")
+                    if is_picture(media_type) { parts.push(.File { id: "", name: "picture.${media_type[6..media_type.len()]}", media_type, data: text_at(picture, "data") }) }
+                }
                 if part.get_view("functionCall") is .Some(found) {
                     let call = found.to_owned()
                     calls += 1
@@ -175,6 +230,8 @@ fn GeminiReply.finish(a: GeminiReply, calls_before: u64) -> agent.Reply fails { 
     }
     let whole: Vec<agent.Part> = if raw.is_empty() { [] } else { [.Opaque { provider: GEMINI.clone(), json: std.text.join(raw, ",") }] }
     for p in parts { whole.push(p.clone()) }
-    if !a.links.is_empty() || !a.suggestions.is_empty() { whole.push(.Sources { links: a.links.clone(), marks: a.marks.clone(), suggestions: a.suggestions.clone() }) }
+    let grounds = Grounds {}
+    for g in a.grounding { grounds.add(g, a.written) }
+    if !grounds.links.is_empty() || !grounds.suggestions.is_empty() { whole.push(.Sources { links: grounds.links.clone(), marks: grounds.marks.clone(), suggestions: grounds.suggestions.clone() }) }
     agent.Reply { parts: whole, stop, usage: a.usage }
 }

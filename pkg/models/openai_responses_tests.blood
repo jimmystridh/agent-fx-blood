@@ -82,3 +82,17 @@ test "files and web search follow OpenAI's Responses format, and citations are k
     let reply = a.finish()?
     assert reply.parts[reply.parts.len() - 1] is .Sources { links, marks, .. } && links[0].title == "A" && marks[0].end == 5
 }
+
+test "reasoning summaries and the code interpreter follow OpenAI's Responses format" {
+    let body = std.json.Value.parse(agent.models.responses_body(agent.Request { model: "m", system: "", messages: [agent.Message.user("Hi")], tools: [agent.ToolSpec { name: "t", description: "", schema: "{}" }], max_output_tokens: 100, run_code: true, show_thoughts: true, tool_choice: .Only { tool: "t" } }))?
+    assert body.get("tools")?.at(1)?.get("container")?.get("type")?.as_str() == .Some("auto")
+    assert body.get("include")?.at(1)?.as_str() == .Some("code_interpreter_call.outputs")
+    assert body.get("reasoning")?.get("summary")?.as_str() == .Some("auto") && body.get("tool_choice")?.get("name")?.as_str() == .Some("t")
+    let a = agent.models.ResponseReply { status: "completed" }
+    let _ = a.add(std.json.Value.parse(r#"{"type":"response.reasoning_summary_text.delta","delta":"Multiply"}"#)?)
+    assert a.thought == "Multiply"
+    a.keep(std.json.Value.parse(r#"{"type":"reasoning","id":"r","summary":[{"type":"summary_text","text":"Multiply"}],"encrypted_content":"x"}"#)?)
+    a.keep(std.json.Value.parse(r#"{"type":"code_interpreter_call","id":"c","status":"completed","container_id":"k","code":"print(42)","outputs":[{"type":"logs","logs":"42"}]}"#)?)
+    let reply = a.finish()?
+    assert reply.parts[1] == .Thought { text: "Multiply" } && reply.parts[2] == .Code { language: "python", code: "print(42)", output: "42", failed: false }
+}

@@ -122,3 +122,15 @@ test "files follow the Chat Completions format, and plain text stays plain" {
     assert content.at(1)?.get("file")?.get("filename")?.as_str() == .Some("b.pdf")
     assert content.at(2)?.get("text")?.as_str() == .Some("What?")
 }
+
+test "recordings follow the Chat Completions format, and reasoning is shown when asked for" {
+    let files: Vec<agent.Part> = [.File { id: "1", name: "a.wav", media_type: "audio/wav", data: "AAAA" }, .File { id: "2", name: "b.ogg", media_type: "audio/ogg", data: "BBBB" }]
+    let r = request([agent.Message.user_with(files, "What?")], [])
+    let content = std.json.Value.parse(agent.models.chat_body(r))?.get("messages")?.at(1)?.get("content")?
+    assert content.at(0)?.get("input_audio")?.get("format")?.as_str() == .Some("wav") && (content.at(1)?.get("text")?.as_str() ?? "").contains("b.ogg")
+    for shown in [true, false] {
+        let a = agent.models.ChatReply { show_thoughts: shown }
+        for c in [r#"{"choices":[{"delta":{"reasoning_content":"Hm"}}]}"#, r#"{"choices":[{"delta":{"content":"Yes"},"finish_reason":"stop"}]}"#] { let _ = a.add(std.json.Value.parse(c)?) }
+        assert a.finish()?.parts.len() == if shown { 2 } else { 1 }
+    }
+}

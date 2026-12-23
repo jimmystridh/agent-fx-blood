@@ -12,6 +12,7 @@ pub layer agent.Model.OpenAiResponses(url: str): agent.Model
         let outcome: Result<agent.Reply, agent.ModelError> = try {
             stream(Call { url: url.clone(), body: responses_body(request) }, { event =>
                 let (step, text) = so_far.add(event)
+                show_thought(request.step, mut so_far.thought)
                 if !text.is_empty() { agent.Events.emit(request.step, .TextDelta { text }) }
                 step
             })?
@@ -42,10 +43,11 @@ fn push_input(mut out: Vec<str>, m: agent.Message) {
             .File { name, media_type, data, .. } => {
                 let item = if text_file(name, media_type, data) is .Some(text) { "{\"type\":\"input_text\",\"text\":${quoted(text)}}" }
                     else if is_picture(media_type) { "{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":\"${data_url(media_type, data)}\"}" }
+                    else if is_sound(media_type) { "{\"type\":\"input_text\",\"text\":${quoted(unheard(name))}}" }
                     else { "{\"type\":\"input_file\",\"filename\":${quoted(name)},\"file_data\":\"${data_url(media_type, data)}\"}" }
                 out.push("{\"role\":\"user\",\"content\":[$item]}")
             }
-            .Opaque { .. } | .Sources { .. } => {}
+            .Opaque { .. } | .Sources { .. } | .Thought { .. } | .Code { .. } => {}
         }
     }
 }
@@ -58,14 +60,19 @@ fn responses_body(r: agent.Request) -> str {
         tools.push("{\"type\":\"function\",\"name\":${quoted(t.name)},\"description\":${quoted(t.description)},\"parameters\":${t.schema},\"strict\":false}")
     }
     if r.web_search { tools.push("{\"type\":\"web_search\"}") }
+    if r.run_code { tools.push("{\"type\":\"code_interpreter\",\"container\":{\"type\":\"auto\"}}") }
     let system = if r.system.is_empty() { "" } else { ",\"instructions\":${quoted(r.system)}" }
     let tool_list = if tools.is_empty() { "" } else { ",\"tools\":[${std.text.join(tools, ",")}]" }
-    let effort = if r.effort is .Some(e) { ",\"reasoning\":{\"effort\":\"${e.name()}\"}" } else { "" }
+    let reasoning: Vec<str> = []
+    if r.effort is .Some(e) { reasoning.push("\"effort\":\"${e.name()}\"") }
+    if r.show_thoughts { reasoning.push("\"summary\":\"auto\"") }
+    let effort = if reasoning.is_empty() { "" } else { ",\"reasoning\":{${std.text.join(reasoning, ",")}}" }
     let format = if r.answer is .Some(schema) { ",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"answer\",\"strict\":true,\"schema\":$schema}}" } else { "" }
-    "{\"model\":${quoted(r.model)},\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"],\"max_output_tokens\":${r.max_output_tokens}$system$tool_list${choice_field(r, { t => "{\"type\":\"function\",\"name\":${quoted(t)}}" })}${temperature_field(r)}$effort$format,\"input\":[${std.text.join(input, ",")}]}"
+    "{\"model\":${quoted(r.model)},\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"${if r.run_code { ",\"code_interpreter_call.outputs\"" } else { "" }}],\"max_output_tokens\":${r.max_output_tokens}$system$tool_list${choice_field(r, { t => "{\"type\":\"function\",\"name\":${quoted(t)}}" })}${temperature_field(r)}$effort$format,\"input\":[${std.text.join(input, ",")}]}"
 }
 
-struct ResponseReply { items: Vec<str> = [], links: Vec<agent.Link> = [], marks: Vec<agent.Mark> = [], parts: Vec<agent.Part> = [], text_sent: bool = false, refusal: str = "", status: str = "", cut_by: str = "", usage: agent.Usage = agent.Usage {} }
+/// `thought` is what hasn't been passed on yet.
+struct ResponseReply { items: Vec<str> = [], thought: str = "", links: Vec<agent.Link> = [], marks: Vec<agent.Mark> = [], parts: Vec<agent.Part> = [], text_sent: bool = false, refusal: str = "", status: str = "", cut_by: str = "", usage: agent.Usage = agent.Usage {} }
 
 /// Takes in one event. Returns what to do next and the text it added to the answer.
 fn ResponseReply.add(mut a: ResponseReply, event: std.json.Value) -> (Step, str) {
@@ -75,6 +82,8 @@ fn ResponseReply.add(mut a: ResponseReply, event: std.json.Value) -> (Step, str)
             if !text.is_empty() { a.text_sent = true }
             return (.More, text)
         }
+        "response.reasoning_summary_text.delta" => a.thought.push(text_at(event, "delta"))
+        "response.reasoning_summary_text.done" => a.thought.push("\n\n")
         "response.output_item.done" => if event.get_view("item") is .Some(item) { a.keep(item.to_owned()) }
         "response.completed" | "response.incomplete" => {
             if event.get_view("response") is .Some(r) { a.close(r.to_owned()) }
@@ -93,6 +102,16 @@ fn ResponseReply.add(mut a: ResponseReply, event: std.json.Value) -> (Step, str)
 fn ResponseReply.keep(mut a: ResponseReply, item: std.json.Value) {
     a.items.push(item.encode())
     match text_at(item, "type") {
+        "reasoning" => {
+            let thoughts: Vec<str> = []
+            for s in list_at(item, "summary") { thoughts.push(text_at(s, "text")) }
+            if !thoughts.is_empty() { a.parts.push(.Thought { text: std.text.join(thoughts, "\n\n") }) }
+        }
+        "code_interpreter_call" => {
+            let printed: Vec<str> = []
+            for o in list_at(item, "outputs") { if text_at(o, "type") == "logs" { printed.push(text_at(o, "logs")) } }
+            a.parts.push(.Code { language: "python", code: text_at(item, "code"), output: std.text.join(printed, "\n"), failed: text_at(item, "status") != "completed" })
+        }
         "function_call" => a.parts.push(.ToolCall { id: text_at(item, "call_id"), name: text_at(item, "name"), args: text_at(item, "arguments") })
         "message" => if item.get_view("content") is .Some(content) {
             for i in 0..content.len() {

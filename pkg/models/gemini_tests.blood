@@ -88,3 +88,48 @@ test "Gemini's refusals and broken replies are told apart" {
     let cut = read_gemini([r#"{"candidates": [{"content": {"parts": [{"text": "I"}]}}]}"#])?
     assert (try cut.finish(0)) is .Err(.Transport { .. })
 }
+
+// As gemini-3.8-flash answers on Google Cloud's EU endpoint, shortened.
+fn gemini_code() -> Vec<str> { [
+    r#"{"candidates": [{"content": {"role": "model", "parts": [{"text": "**Plan**\n\nLook it up", "thought": true}]}}]}"#
+    r#"{"candidates": [{"content": {"role": "model", "parts": [{"text": " first.", "thought": true}, {"text": "Räv opened in 2000."}]}}]}"#
+    r#"{"candidates": [{"content": {"role": "model", "parts": [{"executableCode": {"language": "PYTHON", "code": "print(6*7)", "id": "c1"}, "thoughtSignature": "sig+/=="}, {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "42\n", "id": "c1"}}, {"inlineData": {"mimeType": "image/png", "data": "AAAA"}}]}}]}"#
+    r#"{"candidates": [{"content": {"role": "model", "parts": [{"text": "It is 8 km"}]}}]}"#
+    r#"{"candidates": [{"content": {"role": "model", "parts": [{"text": " long.", "thoughtSignature": "sig2"}]}, "finishReason": "STOP", "groundingMetadata": {"searchEntryPoint": {"renderedContent": "<p>"}, "groundingChunks": [{"web": {"uri": "https://a.example", "title": "A"}}, {"web": {"uri": "https://b.example", "title": "B"}}], "groundingSupports": [{"segment": {"endIndex": 20, "text": "Räv opened in 2000."}, "groundingChunkIndices": [0]}, {"segment": {"endIndex": 16, "text": "It is 8 km long."}, "groundingChunkIndices": [1]}]}}]}"#
+] }
+
+test "Gemini's thoughts, code and pictures are read, and citations after code are in the right place" {
+    let a = agent.models.GeminiReply {}
+    let text = ""
+    for c in gemini_code() { text.push(a.add(std.json.Value.parse(c)?)) }
+    assert text == "Räv opened in 2000.\n\nIt is 8 km long." && a.thought == "**Plan**\n\nLook it up first."
+    let reply = a.finish(0)?
+    let said = agent.Message { role: .assistant, parts: reply.parts.clone() }
+    assert said.text() == text
+    assert reply.parts[1] == .Thought { text: "**Plan**\n\nLook it up first." }
+    assert reply.parts[3] == .Code { language: "python", code: "print(6*7)", output: "42\n", failed: false }
+    assert reply.parts[4] == .File { id: "", name: "picture.png", media_type: "image/png", data: "AAAA" }
+    let .Sources { marks, .. } = reply.parts[reply.parts.len() - 1] else { assert false; return }
+    assert marks == [agent.Mark { end: 20, link: 0 }, agent.Mark { end: text.len(), link: 1 }]
+}
+
+test "Gemini gets its code back, without thoughts, pictures or what was added here" {
+    let a = agent.models.GeminiReply {}
+    for c in gemini_code() { let _ = a.add(std.json.Value.parse(c)?) }
+    let body = gemini_request([agent.Message.user("Hi"), agent.Message { role: .assistant, parts: a.finish(0)?.parts }, agent.Message.user("And?")])?
+    let parts = parts_of(body, 1)?
+    assert parts.len() == 5
+    assert parts.at(1)?.get("thoughtSignature")?.as_str() == .Some("sig+/==")
+    assert parts.at(2)?.get("codeExecutionResult")?.get("output")?.as_str() == .Some("42\n")
+    assert parts.at(3)?.get("text")?.as_str() == .Some("It is 8 km")
+}
+
+test "Gemini is asked for thoughts, code and a tool" {
+    let tool = agent.ToolSpec { name: "current", description: "", schema: "{}" }
+    let body = std.json.Value.parse(agent.models.gemini_body(agent.Request { model: "m", system: "", messages: [agent.Message.user("Hi")], tools: [tool], max_output_tokens: 100, run_code: true, show_thoughts: true, temperature: .Some(0.25), tool_choice: .Only { tool: "current" } }))?
+    assert body.get("tools")?.at(1)?.get("codeExecution")?.is_object()
+    let settings = body.get("generationConfig")?
+    assert settings.get("thinkingConfig")?.get("includeThoughts")?.as_bool() == .Some(true) && settings.get("temperature")?.as_f64() == .Some(0.25)
+    let choice = body.get("toolConfig")?.get("functionCallingConfig")?
+    assert choice.get("mode")?.as_str() == .Some("ANY") && choice.get("allowedFunctionNames")?.at(0)?.as_str() == .Some("current")
+}

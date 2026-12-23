@@ -65,6 +65,7 @@ test "events follow the run in order" {
         for e in agent.Recorded.events("") {
             kinds.push(match e {
                 .TextDelta { .. } => "text"
+                .ThoughtDelta { .. } => "thought"
                 .ToolStarted { .. } => "start"
                 .ToolFinished { .. } => "finish"
                 .MessageAdded { message } => std.json.encode(message.role).replace("\"", "")
@@ -356,5 +357,17 @@ test "a run that used up its turns can be continued" {
         assert refused == .Err(.TooManyTurns { limit: 1 })
         before.turns_forgiven = agent.turns_in(before.added)
         assert agent.resume(limited, [], before)?.text == "3"
+    }
+}
+
+test "a model gets the user's files back, but not the pictures it made" {
+    let picture: agent.Part = .File { id: "1", name: "a.png", media_type: "image/png", data: "AAAA" }
+    let code: agent.Part = .Code { language: "python", code: "plt.show()", output: "", failed: false }
+    let history = [agent.Message.user_with([picture.clone()], "Draw this again"), agent.Message { role: .assistant, parts: [code.clone(), picture, .Text { text: "Done" }] }]
+    provide { Tools, agent.Events.Ignore, agent.Model.Script([.say("ok")]) } {
+        let _ = agent.run(config(), history, "Thanks")?
+        let asked = agent.Script.requests()[0].messages
+        assert asked[0].parts.len() == 2 && asked[1].parts == [code, .Text { text: "Done" }]
+        assert asked[2].text() == "[Note from the application: the user was shown a picture with the answer above, drawn with this code:\nplt.show()\n]\n\nThanks"
     }
 }

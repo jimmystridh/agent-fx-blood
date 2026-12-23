@@ -66,6 +66,17 @@ fn text_file(name: str, media_type: str, data: str) -> Option<str> {
 
 fn data_url(media_type: str, data: str) -> str { "data:$media_type;base64,$data" }
 
+/// Tells a model that can't listen what it is missing.
+fn unheard(name: str) -> str { "[The user sent the recording $name, but this model can't listen to recordings. Tell them so.]" }
+
+fn list_at(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let found: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(item) { found.push(item.to_owned()) } } }
+    found
+}
+
+fn is_sound(media_type: str) -> bool { media_type.starts_with("audio/") }
+
 fn is_picture(media_type: str) -> bool { media_type.starts_with("image/") }
 
 /// Notes that the text up to `end` relies on a page, which is listed once however often it's cited.
@@ -76,6 +87,12 @@ fn note_page(mut links: Vec<agent.Link>, mut marks: Vec<agent.Mark>, title: str,
 }
 
 const NO_WEB_SEARCH: str = "this model can't search the web here"
+const NO_CODE: str = "this model can't run code here"
+
+/// Passes on what has been thought since the last time.
+fn show_thought(step: str, mut thought: str) needs { agent.Events } {
+    if !thought.is_empty() { agent.Events.emit(step, .ThoughtDelta { text: std.mem.replace(mut thought, "") }) }
+}
 
 fn quoted(s: str) -> str { std.json.encode(s) }
 

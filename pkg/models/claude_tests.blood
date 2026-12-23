@@ -122,3 +122,29 @@ test "pictures, PDFs and text files reach Claude in its own form" {
     assert content.at(1)?.get("type")?.as_str() == .Some("document") && content.at(1)?.get("source")?.get("media_type")?.as_str() == .Some("application/pdf")
     assert content.at(2)?.get("text")?.as_str() == .Some("<file name=\"c.csv\">\nhej\n</file>")
 }
+
+test "Claude's summaries of its reasoning are shown, and go back unchanged" {
+    let a = agent.models.ClaudeReply {}
+    let events = [
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Count the "}}"#
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"days."}}"#
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"s"}}"#
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":"","signature":""}}"#
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"Check."}}"#
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#
+    ]
+    for e in events { let (_, text) = a.add(std.json.Value.parse(e)?); assert text.is_empty() }
+    assert a.thought == "Count the days.\n\nCheck."
+    let reply = a.finish()?
+    assert reply.parts[1] == .Thought { text: "Count the days." } && reply.parts[3] == .Thought { text: "Check." }
+    let content = claude_request([agent.Message.user("Hi"), agent.Message { role: .assistant, parts: reply.parts }], [])?.get("messages")?.at(1)?.get("content")?
+    assert content.len() == 2 && content.at(0)?.get("thinking")?.as_str() == .Some("Count the days.")
+}
+
+test "Claude is told about recordings it can't hear, and asked for summaries" {
+    let recording: agent.Part = .File { id: "1", name: "a.wav", media_type: "audio/wav", data: "AAAA" }
+    let body = std.json.Value.parse(agent.models.claude_body(agent.Request { model: "m", system: "", messages: [agent.Message.user_with([recording], "What?")], tools: [agent.ToolSpec { name: "t", description: "", schema: "{}" }], max_output_tokens: 100, show_thoughts: true, tool_choice: .Never }, "\"model\":\"m\""))?
+    assert (body.get("messages")?.at(0)?.get("content")?.at(0)?.get("text")?.as_str() ?? "").contains("can't listen")
+    assert body.get("thinking")?.get("display")?.as_str() == .Some("summarized") && body.get("tool_choice")?.get("type")?.as_str() == .Some("none")
+}

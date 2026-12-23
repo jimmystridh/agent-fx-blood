@@ -32,6 +32,8 @@ pub struct Request {
     answer: Option<str> = .None
     /// Whether the provider may search the web. A layer that can't offer it fails the request.
     web_search: bool = false
+    run_code: bool = false
+    show_thoughts: bool = false
     /// The step in which text is reported. See [[Events]].
     step: str = ""
 }

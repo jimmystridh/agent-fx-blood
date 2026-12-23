@@ -3,6 +3,8 @@ namespace agent
 @derive(std.Json, Eq, Show)
 pub enum Event {
     TextDelta { text: str }
+    /// More of what the model is thinking, if [[Config]] asks for that.
+    ThoughtDelta { text: str }
     ToolStarted { id: str, name: str, args: str }
     ToolFinished { id: str, content: str, is_error: bool }
     MessageAdded { message: Message }
