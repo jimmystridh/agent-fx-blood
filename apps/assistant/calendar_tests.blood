@@ -1,0 +1,22 @@
+namespace assistant.calendar_tests
+
+fn slowly(first: i64, last: i64) -> i64 {
+    let found = 0
+    for n in first..=last { if !(std.time.weekday(std.time.civil_from_days(n)) is .Sat | .Sun) { found += 1 } }
+    found
+}
+
+test "working days are counted like on a wall calendar" {
+    provide { std.sys.Clock.Test, assistant.Calendar.Live } {
+        assert assistant.Calendar.working_days("2027-02-01", "2027-03-12")? == 30
+        assert assistant.Calendar.working_days("2026-12-26", "2026-12-27")? == 0
+        assert assistant.Calendar.working_days("2026-12-25", "2026-12-25")? == 1
+        for i in 0..30 { for length in 0..15 {
+            let first = i.to_i64() - 15
+            let last = first + length.to_i64()
+            assert assistant.weekdays_before(last + 1) - assistant.weekdays_before(first) == slowly(first, last)
+        } }
+        assert (try assistant.Calendar.working_days("2026-12-25", "2026-12-24")) is .Err(_)
+        assert (try assistant.Calendar.working_days("tomorrow", "2026-12-24")) is .Err(_)
+    }
+}

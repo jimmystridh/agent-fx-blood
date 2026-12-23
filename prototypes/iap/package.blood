@@ -1,0 +1,5 @@
+Package {
+    name: "iap"
+    entry: "iap.main"
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+}

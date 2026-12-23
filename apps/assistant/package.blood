@@ -1,0 +1,13 @@
+/// The assistant for colleagues.
+Package {
+    name: "assistant"
+    entry: "assistant.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "agent", caps: [.Clock] }
+        Dep { name: "agent.mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "agent.models", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "agent.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

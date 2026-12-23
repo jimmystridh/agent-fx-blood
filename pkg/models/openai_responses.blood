@@ -1,0 +1,134 @@
+namespace agent.models
+
+const OPENAI: str = "openai"
+
+/// The OpenAI Responses format, on OpenAI or Azure. Nothing is stored at the provider: every
+/// request carries the whole conversation. `url` is plain HTTP to a local proxy that handles TLS.
+pub layer agent.Model.OpenAiResponses(url: str): agent.Model
+    needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+{
+    fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
+        let so_far = ResponseReply {}
+        let outcome: Result<agent.Reply, agent.ModelError> = try {
+            stream(Call { url: url.clone(), body: responses_body(request) }, { event =>
+                let (step, text) = so_far.add(event)
+                if !text.is_empty() { agent.Events.emit(request.step, .TextDelta { text }) }
+                step
+            })?
+            so_far.finish()?
+        }
+        match outcome { .Ok(reply) => reply.clone(), .Err(error) => fail failure(error, so_far.text_sent) }
+    }
+}
+
+/// The reply's own output items, if this provider wrote the message. They go back exactly as they
+/// came, since reasoning is tied to the items around it.
+fn original_items(m: agent.Message) -> Option<str> {
+    for p in m.parts { if p is .Opaque { provider, json } && provider == OPENAI { return .Some(json.clone()) } }
+    .None
+}
+
+fn push_input(mut out: Vec<str>, m: agent.Message) {
+    if original_items(m) is .Some(items) { out.push(items.clone()); return }
+    let role = if m.role is .assistant { "assistant" } else { "user" }
+    for p in m.parts {
+        match p {
+            .Text { text } => if !text.is_empty() { out.push("{\"role\":\"$role\",\"content\":${quoted(text)}}") }
+            .ToolCall { id, name, args } => out.push("{\"type\":\"function_call\",\"call_id\":${quoted(id)},\"name\":${quoted(name)},\"arguments\":${quoted(args)}}")
+            .ToolResult { id, content, is_error } => {
+                let shown = if is_error { "Error: $content" } else { content.clone() }
+                out.push("{\"type\":\"function_call_output\",\"call_id\":${quoted(id)},\"output\":${quoted(shown)}}")
+            }
+            .Opaque { .. } => {}
+        }
+    }
+}
+
+fn responses_body(r: agent.Request) -> str {
+    let input: Vec<str> = []
+    for m in r.messages { push_input(mut input, m) }
+    let tools: Vec<str> = []
+    for t in r.tools {
+        tools.push("{\"type\":\"function\",\"name\":${quoted(t.name)},\"description\":${quoted(t.description)},\"parameters\":${t.schema},\"strict\":false}")
+    }
+    let system = if r.system.is_empty() { "" } else { ",\"instructions\":${quoted(r.system)}" }
+    let tool_list = if tools.is_empty() { "" } else { ",\"tools\":[${std.text.join(tools, ",")}]" }
+    let effort = if r.effort is .Some(e) { ",\"reasoning\":{\"effort\":\"${e.name()}\"}" } else { "" }
+    let format = if r.answer is .Some(schema) { ",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"answer\",\"strict\":true,\"schema\":$schema}}" } else { "" }
+    "{\"model\":${quoted(r.model)},\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"],\"max_output_tokens\":${r.max_output_tokens}$system$tool_list$effort$format,\"input\":[${std.text.join(input, ",")}]}"
+}
+
+struct ResponseReply { items: Vec<str> = [], parts: Vec<agent.Part> = [], text_sent: bool = false, refusal: str = "", status: str = "", cut_by: str = "", usage: agent.Usage = agent.Usage {} }
+
+/// Takes in one event. Returns what to do next and the text it added to the answer.
+fn ResponseReply.add(mut a: ResponseReply, event: std.json.Value) -> (Step, str) {
+    match text_at(event, "type") {
+        "response.output_text.delta" => {
+            let text = text_at(event, "delta")
+            if !text.is_empty() { a.text_sent = true }
+            return (.More, text)
+        }
+        "response.output_item.done" => if event.get_view("item") is .Some(item) { a.keep(item.to_owned()) }
+        "response.completed" | "response.incomplete" => {
+            if event.get_view("response") is .Some(r) { a.close(r.to_owned()) }
+            return (.Done, "")
+        }
+        "response.failed" => {
+            let error: agent.ModelError = if event.get_view("response") is .Some(r) && r.get_view("error") is .Some(e) { openai_error(e.to_owned()) } else { .Overloaded }
+            return (.Failed { error }, "")
+        }
+        "error" => return (.Failed { error: openai_error(if event.get_view("error") is .Some(e) { e.to_owned() } else { event.clone() }) }, "")
+        _ => {}
+    }
+    (.More, "")
+}
+
+fn ResponseReply.keep(mut a: ResponseReply, item: std.json.Value) {
+    a.items.push(item.encode())
+    match text_at(item, "type") {
+        "function_call" => a.parts.push(.ToolCall { id: text_at(item, "call_id"), name: text_at(item, "name"), args: text_at(item, "arguments") })
+        "message" => if item.get_view("content") is .Some(content) {
+            for i in 0..content.len() {
+                if content.at_view(i) is .Some(c) {
+                    let piece = c.to_owned()
+                    if text_at(piece, "type") == "refusal" { a.refusal.push(text_at(piece, "refusal")) } else { a.parts.push(.Text { text: text_at(piece, "text") }) }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ResponseReply.close(mut a: ResponseReply, response: std.json.Value) {
+    a.status = text_at(response, "status")
+    if response.get_view("incomplete_details") is .Some(d) { a.cut_by = text_at(d.to_owned(), "reason") }
+    if response.get_view("usage") is .Some(found) {
+        let u = found.to_owned()
+        let cached = if u.get_view("input_tokens_details") is .Some(d) { number_at(d.to_owned(), "cached_tokens") } else { 0 }
+        a.usage = agent.Usage { input_tokens: number_at(u, "input_tokens"), output_tokens: number_at(u, "output_tokens"), cached_input_tokens: cached }
+    }
+}
+
+fn openai_error(e: std.json.Value) -> agent.ModelError {
+    match text_at(e, "code") {
+        "rate_limit_exceeded" => .RateLimited { retry_after_ms: .None }
+        "server_error" => .Overloaded
+        "context_length_exceeded" => .ContextTooLong
+        "bio_policy" | "misalignment_policy_violation" => .Refused { why: shortened(text_at(e, "message")) }
+        _ => rejected(shortened(text_at(e, "message")))
+    }
+}
+
+fn ResponseReply.finish(a: ResponseReply) -> agent.Reply fails { agent.ModelError } {
+    if a.status.is_empty() { fail .Transport { why: "the stream ended early" } }
+    if !a.refusal.is_empty() { fail .Refused { why: shortened(a.refusal) } }
+    let calls = a.parts.any({ p => p is .ToolCall { .. } })
+    let stop: agent.Stop = if a.status == "incomplete" {
+        if a.cut_by == "content_filter" { fail .Refused { why: "the provider's content filter stopped the reply" } }
+        .MaxTokens
+    } else if calls { .ToolUse } else { .EndTurn }
+    let parts: Vec<agent.Part> = []
+    if !a.items.is_empty() { parts.push(.Opaque { provider: OPENAI.clone(), json: std.text.join(a.items, ",") }) }
+    for p in a.parts { parts.push(p.clone()) }
+    agent.Reply { parts, stop, usage: a.usage }
+}

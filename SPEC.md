@@ -1,0 +1,522 @@
+# agent-fx-blood: a Blood-native agent library
+
+Status: draft 7, 2026-12-23. M0 to M4 are built; GitHub, BigQuery and tracing wait for keys and decisions (section 9). The packages are called `agent`. Checked against Blood 0.0.19 on macOS arm64 and Linux.
+
+**Changed since draft 4:** all four model APIs, MCP servers, tracing and workflows are built. Four things turned out differently from the plan:
+
+- MCP servers are reached over HTTP through the gateway where a hosted one exists, so the image doesn't have to contain them.
+- Workflow steps are saved as events, so there is no table for them.
+- A tool that crashes or hangs no longer ends the run. The model is told, and a new worker goes on.
+- Tracing is in the server instead of a middleware layer, so traces survive a worker's crash.
+
+## 1. Goal
+
+A Blood library for running AI agents on a server, used by colleagues as an internal tool. The first program built on it is one Cloud Run service that:
+
+- accepts a message over HTTP and streams the answer back as it is written
+- calls tools written in Blood and tools from MCP servers
+- remembers conversations
+- runs multi-step workflows that resume after a failure or a deployment
+- survives a crash in any single tool or agent
+
+**Not goals:** compatibility with Microsoft Agent Framework's Python or .NET API ([what it has and this doesn't](docs/agent-framework.md)), customer-facing production use, loading plugins at runtime, or a human approval step.
+
+## 2. Decisions
+
+| # | Decision | Why |
+|---|---|---|
+| D1 | Each run gets its own worker process | A Blood trap (such as an out-of-bounds index) ends the whole process, even from a forked task. A process is the only boundary that contains it. |
+| D2 | Tools are Blood services, turned into tools by `@derive(agent.Tools)` | Blood has no trait objects and can't store closures. Services can do I/O, hold state and be replaced in tests. |
+| D3 | Workflows are ordinary code with saved steps, not a graph of message types | A graph needs a fixed message enum. Saved steps need only `std.Json` on each result, and give resume for free. |
+| D4 | All network traffic, in and out, goes through a Caddy container next to the server (the gateway) | Out: Blood's TLS is unaudited and labelled not for production. In: Blood's HTTP server accepts 32 headers of 8 KB in total, and Cloud Run answered 431 to signed-in browsers. The gateway drops headers the server doesn't need. |
+| D5 | Identity-Aware Proxy (IAP) signs users in with their Google accounts and an allowlist, and the server checks IAP's signed token on every request | Nothing to build for sign-in. Google says apps must verify the token, in case IAP is switched off or bypassed. |
+| D6 | All state is in Postgres (Cloud SQL) | Cloud Run's disk is memory that disappears with the instance, and requests can reach any instance. |
+| D7 | A run belongs to one instance at a time, through a lease with a counter | An instance can vanish at any moment. The counter stops one that lost a run from writing to it later. |
+| D8 | The set of agents and tools is fixed at compile time | Follows from D2. MCP tools are the exception: they are found at runtime and called by name. |
+| D9 | A tool runs as soon as the model asks for it | No approval step is needed. Tools check the user's rights themselves (section 7). |
+| D10 | Blood is pinned to 0.0.19, with Clang 19 on Linux | There is no compatibility promise before 1.0. Clang 16 is documented as enough, but failed on generated code. |
+
+## 3. Architecture
+
+```text
+ colleagues --HTTPS--> IAP (Google sign-in, allowlist)
+                        |
+ +--- Cloud Run instance (1 to 3) -------------------------------+
+ |  [ gateway ] Caddy: drops surplus headers                     |
+ |     |                                                         |
+ |  [ server ]  Blood: HTTP + SSE, leases, traces                |
+ |     |  JSON lines over stdin/stdout, one worker per run       |
+ |  [ worker ] ...  agent loop, tools, MCP servers as children   |
+ |     |                                                         |
+ |  [ gateway ] Caddy: audited TLS, fixed list of sites  --> model APIs, IAP's keys
+ |  [ cloud-sql-proxy ]                                  --> Postgres
+ +---------------------------------------------------------------+
+```
+
+Containers in an instance reach each other on `localhost`. The server listens only on `localhost`, so nothing reaches it except through the gateway. Server and worker are the same binary, started again with a `worker` argument.
+
+### Packages
+
+| Package | Contents | Depends on |
+|---|---|---|
+| `agent` | messages, `Model`, `Toolbox`, the tools derive, the loop, workflow steps, test doubles | `std` only |
+| `agent.models` | `OpenAiChat`, `OpenAiResponses`, `ClaudeOnGoogle`, `Claude`; tokens from Google or Entra, or keys added by the gateway | `agent`, `http` |
+| `agent.mcp` | MCP client over HTTP and stdio | `agent`, `http` |
+| `agent.server` | HTTP API, chat page, IAP check, workers, leases, tracing | all of the above, `sql.pg`, `tls` (signature check only), `otel` |
+
+`agent` has no network access, so the core can be tested without any host services.
+
+## 4. Library API
+
+Items marked **built** are in `pkg/` with tests. Items marked **proven** passed a test in `prototypes/`. Other sketches show intent.
+
+### 4.1 Messages (**built**)
+
+```blood
+pub enum Part {
+    Text { text: str }
+    ToolCall { id: str, name: str, args: str }
+    ToolResult { id: str, content: str, is_error: bool }
+    /// Provider data that must be sent back unchanged, such as signed reasoning.
+    Opaque { provider: str, json: str }
+}
+pub enum Role { user, assistant, tool }
+pub struct Message { role: Role, parts: Vec<Part> }
+```
+
+A test pins the stored JSON form, because old conversations must stay readable. `Opaque` is dropped, with a trace event, when a conversation moves to another provider.
+
+### 4.2 Model (**built**)
+
+```blood
+pub shareable service Model { fn reply(request: Request) -> Reply fails { ModelFailure } }
+pub struct ModelFailure { error: ModelError, text_sent: bool = false }
+pub enum ModelError {
+    RateLimited { retry_after_ms: Option<u64> }, Overloaded, Timeout, Transport { why: str },
+    ContextTooLong, Refused { why: str }, Auth, UnknownModel, BadRequest { why: str }
+}
+```
+
+A provider layer emits `Event.TextDelta` while text arrives, then returns the whole reply. A callback parameter didn't work: in a shared service, Blood refuses closures that capture anything, so middleware couldn't wrap one. `text_sent` tells the retry layer whether the user has already seen part of the answer.
+
+### 4.3 Tools (**built**)
+
+```blood
+@derive(std.Json, agent.Schema)
+pub struct Place {
+    /// City name, "Oslo" for example.
+    city: str
+    country: Option<str> = .None
+}
+
+@derive(agent.Tools)
+pub shareable service Weather {
+    /// Current temperature in a place.
+    @agent.tool(safe_to_retry: true)
+    fn current(place: Place, unit: Option<Unit>) -> str fails { agent.ToolError }
+}
+```
+
+The derive generates `layer Weather.Tools: agent.Toolbox`, with a name, description (from the doc comment), JSON Schema and argument decoding for each operation. Toolboxes stack: `provide { Weather.Live, agent.Toolbox.Empty, Weather.Tools, Math.Tools }`.
+
+- Parameters can be text, numbers, booleans, `Vec`, `Option`, plain enums and structs. Field comments become descriptions the model can read.
+- The service must be `shareable`, because parallel agents share one toolbox. Its layers can't hold a `sql.Db`, which Blood doesn't allow to be shared.
+- Tools may fail only with `agent.ToolError`, so the author chooses what the model sees. The failure goes back as an error result and doesn't end the run.
+- These mistakes are compile errors: a tool without a doc comment, any other failure type, a parameter type without a schema, an enum that carries data, and a type that contains itself.
+- Duplicate tool names are refused before the model is asked.
+- `@agent.tool(safe_to_retry: true)` marks tools that may run again after an interruption. The default is not safe (section 6).
+- Tools learn who the user is from the `Caller` that the application passes to their layer (section 4.6).
+
+### 4.4 The loop (**built**)
+
+```blood
+pub fn run(config: Config, history: [Message], input: str) -> Outcome
+    needs { Model, Toolbox, Events } fails { RunError }
+```
+
+It calls the model, runs the requested tools, and repeats until there are no tool calls or a limit is reached. A tool call that the output limit cut off is never run. Tool calls marked `safe_to_retry` that follow each other in one turn run at the same time. Any other call runs alone and in the model's order, and starts only after the server has confirmed that it saved the call (`Events.commit`). A tool that must not run twice therefore never runs without a record of it.
+
+When a user continues a run, it gets a new budget of turns.
+
+`ask_for<T>` (section 4.7) asks for an answer that follows the JSON Schema of `T`, in the format of whichever provider is in use.
+
+### 4.5 Middleware (**built**)
+
+Middleware is a forwarding layer over `Model` or `Toolbox`, with no separate API. v0.1 ships three layers:
+
+- `Model.Retry(policy)` asks again after temporary failures.
+- `Model.Fallback(models)` asks the next model when one is missing, blocked or overloaded, or refuses. The rest of the run stays with the model that answered. All must share one API.
+- `Toolbox.Allow(names)` offers only some of the tools.
+
+Neither of the first two asks again once text has reached the user, so nobody sees an answer twice.
+
+### 4.6 Agents (**built**)
+
+The application lists its agents in one layer, in the same way an `http.App` lists its routes:
+
+```blood
+pub shareable service Agents {
+    fn list() -> Vec<AgentInfo>
+    fn run(name: str, caller: Caller, history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome fails { agent.RunError }
+}
+```
+
+- `run` picks a toolbox by name and calls `agent.resume(config, history, progress)`. An unknown name fails with `UnknownAgent`.
+- `caller` is the signed-in user. `apps/testbed` shows a tool that uses it.
+- `progress` says what an interrupted run had already done. It is empty for a new run.
+- `list` gives each agent a name and a line about what it is for, which the chat page shows.
+
+`apps/assistant` is the deployed example. Choosing a toolbox at runtime, and parallel agents that each see only their own tools, are both **proven**.
+
+### 4.7 Workflows (**built**)
+
+This is the `Research` agent in `apps/assistant`, slightly shortened:
+
+```blood
+provide { agent.Steps.Of(progress), agent.Toolbox.Empty, agent.Model.ClaudeOnGoogle(claude) } {
+    let plan: Plan = agent.ask_for("plan", planner, question)?
+    let found = provide { agent.Model.OpenAiChat(gemini), agent.Toolbox.Mcp(docs) } {
+        agent.ask_each("look-up", researcher, plan.questions)
+    }
+    agent.resume(writer_with(notes(plan.questions, found)), history, progress)?
+}
+```
+
+| Function | Does |
+|---|---|
+| `step(name, work)` | Runs any code once per run and saves its result as JSON |
+| `ask(name, config, input)` | Lets an agent work on something outside the conversation |
+| `ask_for<T>(name, config, input)` | The same, but the answer is a value of type `T`. The model is asked once more if its answer can't be read as one. |
+| `ask_each(name, config, inputs)` | Asks about every input, up to 8 at a time. One that fails doesn't stop the others. |
+
+- A resumed run reads saved results and continues from the first missing one. An agent that was interrupted **inside** a step goes on from its last message or tool call.
+- Names must be unique within a run. A repeated name fails the run.
+- After changing what a step does, change its name, or resumed runs will reuse the old result. This matters on every deployment, because runs can resume on the new version.
+- The last part, `agent.resume`, is the answer in the conversation, and is streamed to the user. What happens in steps is sent as `step.*` events.
+- Each part can use its own model and tools. In `Research`, Claude plans and writes, and Gemini looks things up.
+- A handoff is a `match` on an enum of agents inside a loop with a maximum count.
+
+### 4.8 MCP client (**built**)
+
+`Toolbox.Mcp(server)` puts the tools of an MCP server next to those of the toolbox below it.
+
+- **Reach:** `.Address` for a server over HTTP, or `.Program` for one started as a child process. HTTP is plain, to the gateway, which handles TLS and adds the key. The worker never sees it.
+- **Versions:** `2026-07-28`, which has no handshake, and the older ones back to `2024-11-05`. The client finds out which one a server speaks, and notices when an update changes it.
+- Tool names get the server's name as a prefix. `only` limits which tools are offered: GitHub's 23 read-only tools would add 64 KB to every model request.
+- Tools that the server marks as read-only count as `safe_to_retry`.
+- The list of tools is kept for an hour in a file, so most runs start without asking the server.
+- If a server can't be reached, the run goes on without its tools.
+- Results over 50,000 bytes are cut, and the model is told. The model reads every result again in each later turn, so this limit decides most of what a question costs. `Research` uses 12,000.
+- A child process gets only the environment it is given, and is stopped with the run.
+
+**Servers in `apps/assistant`:**
+
+| Server | Gives agents | Key | State |
+|---|---|---|---|
+| [Microsoft Learn](https://learn.microsoft.com/en-us/training/support/mcp) | Microsoft's documentation | none | **On.** The search phrases that a model writes go to Microsoft's public server. |
+| [GitHub](https://github.com/github/github-mcp-server), hosted by GitHub | Code, issues and pull requests, read-only | A token, added by the gateway | Built in, off until there is a token |
+| [MCP Toolbox](https://github.com/googleapis/mcp-toolbox) for BigQuery | Fixed, parameterised queries | The service account | Built in, off until someone decides which data to offer |
+
+Don't use MCP Toolbox's ready-made (`--prebuilt`) SQL tools: they let the model write any SQL, and Google warns that they aren't secure enough for agents that serve users.
+
+Each server acts as itself, not as the user. Everyone on the allowlist can therefore see all the repositories and datasets it can reach, so give it only what they may all see.
+
+### 4.9 Model APIs
+
+| Layer | Notes |
+|---|---|
+| `Model.OpenAiChat(url)` | Chat Completions, for Gemini, Ollama, vLLM and others. |
+| `Model.OpenAiResponses(url)` | OpenAI or Azure. We keep the history, so storage at the provider is off, and every output item goes back exactly as it came. |
+| `Model.ClaudeOnGoogle(models_url)` | Claude through Google Cloud, with the same Google token as Gemini. |
+| `Model.Claude(url)` | Claude on Anthropic's own API. The gateway adds the key. |
+
+What a provider needs back but nobody else can read, such as signed reasoning, is kept as `Opaque` with the provider's name. Other providers' parts are left out of a request, so a conversation can change model halfway.
+
+How each was tested:
+
+| | Stand-in checked against the provider's published types | Real model |
+|---|---|---|
+| Gemini on Google Cloud | recorded streams | yes |
+| Claude on Google Cloud | yes, and recorded streams | yes, `claude-opus-5-5` and `claude-sonnet-5-5` |
+| Gemini to Claude and back in one conversation | | yes |
+| Claude on Anthropic's API | yes | no key |
+| OpenAI Responses | yes | no key |
+| Azure with Entra, including the token exchange | yes | no app registration |
+
+**Gemini** is used through Google Cloud's OpenAI-compatible endpoint in the EU (`aiplatform.eu.rep.googleapis.com`, location `eu`), as `google/gemini-3.8-flash`:
+
+- It signs in with the service account's own token from Google's metadata server, so there is no API key.
+- Tool calls carry a signature in `extra_content.google.thought_signature`. It is kept as `Opaque` and sent back. Without it, the next request fails with 400.
+- Output tokens are counted as total minus prompt tokens, because the total includes reasoning.
+
+**Claude** is used through the same EU endpoint. The assistant asks for `claude-opus-5-6` and `claude-sonnet-5-6`, and falls back to `claude-opus-5-5` and `claude-sonnet-5-5`:
+
+- Each model has to be enabled once per project on its page in Google's Model Garden, where someone accepts the terms. Until then Google answers 404.
+- `claude-opus-5-6` also needs data sharing with Anthropic: `dataSharingEnabledProvider` in the model's `PublisherModelConfig`, for each location. Until then Google answers 403.
+- When a model refuses a question, its stand-in is asked.
+- Claude ties its reasoning to the conversation, and may refuse a request if a deployment has changed the agent's instructions or tools since. Requests therefore ask for old reasoning to be dropped in that case. Google Cloud accepts this setting only if the beta name is sent as a header.
+- The instructions and earlier messages are cached by the provider. `cached_input_tokens` in the usage shows how much.
+
+**Entra tokens for Azure models** need no stored secret:
+
+1. The server asks Google's metadata server for an ID token with audience `api://AzureADTokenExchange`.
+2. It sends that as `client_assertion` to `login.microsoftonline.com/{tenant}/oauth2/v2.0/token`, and gets an Entra access token.
+3. The Entra app has a federated credential with issuer `https://accounts.google.com` and the service account's numeric ID as subject.
+
+Each worker fetches its own token when it first needs one, and renews it two minutes before it expires.
+
+## 5. Server
+
+### 5.1 Cloud Run settings
+
+These are in `deploy/service.yaml`. `deploy/deploy.sh` builds, pushes and deploys.
+
+| Setting | Value | Why |
+|---|---|---|
+| Project and region | From `deploy/settings.env`; `europe-north2` in the tests below | Stockholm, next to the database |
+| Image | `linux/amd64` | Required by Cloud Run |
+| Billing | Instance-based | Runs continue after a browser disconnects, so the CPU must stay on |
+| Instances | 1 to 3 | At least one must be running to pick up interrupted runs. The small database allows 25 connections. |
+| Server container | 1 CPU, 1 GiB | Raise it if an MCP server is ever started as a child process |
+| Gateway and database proxy | 0.2 CPU, 256 MiB each | |
+| Concurrency | 80 requests | More than the 50 active runs, to leave room for reconnects |
+| Request timeout | 20 min | Must be longer than the 15-minute run limit. The default is 5. |
+| Access | IAP on the service, no load balancer | Generally available since March 2026 |
+| Health path | `/health` | Cloud Run reserves some paths ending in `z` |
+| Database | Cloud SQL Postgres 17, `db-f1-micro` | Google gives no uptime promise for this size. Change it before colleagues depend on the service. |
+
+### 5.2 Sign-in
+
+Access is a list of people or a Google group with the role "IAP-secured Web App User". The server reads `x-goog-iap-jwt-assertion` and checks the ES256 signature, issuer, expiry and audience (`/projects/{number}/locations/{region}/services/{name}`). This is **proven** in Blood. The user's ID is the `sub` claim; email is only for display.
+
+- Google's public keys are cached, and fetched again when an unknown key ID appears, at most once a minute.
+- The unsigned `X-Goog-Authenticated-User-*` headers are ignored.
+- For local development, `DEV_USER` replaces the check. The server refuses to start with it on Cloud Run (when `K_SERVICE` is set).
+- The gateway removes cookies and `Authorization` before the server sees a request.
+
+### 5.3 HTTP API
+
+| Request | Result |
+|---|---|
+| `GET /` | The chat page (section 5.10) |
+| `GET /v1/me` | The signed-in user and the agents |
+| `GET /v1/sessions` | The user's conversations, latest first |
+| `POST /v1/sessions` | New session ID |
+| `GET /v1/sessions/{id}` | Session with its messages |
+| `GET /v1/sessions/{id}/runs?before=RUN` | Its latest runs with their events, about 4 MB at a time, to show them again. `earlier` says whether there are more, and `before` asks for those before a run. |
+| `DELETE /v1/sessions/{id}` | Delete the conversation at once |
+| `POST /v1/sessions/{id}/runs` with `{agent, input}` | SSE stream of the run |
+| `GET /v1/runs/{id}/events?after=N` | Reconnect to a run, on any instance |
+| `POST /v1/runs/{id}/resume` | Continue a failed or cancelled run, if it is the latest one. SSE stream. |
+| `DELETE /v1/runs/{id}` | Cancel: at once on the instance that has the run, and within 5 seconds through another |
+| `GET /health` | Liveness |
+
+- A session belongs to one user. Other users get 404.
+- A session has one active run at a time. A second one gets 409, enforced by a unique index.
+- Closing the browser does not cancel a run.
+- `POST` requests must be `application/json`, which stops other sites from sending them with the user's sign-in.
+
+### 5.4 Events
+
+`message`, `run.started`, `turn.restarted`, `text.delta`, `text.saved`, `tool.started`, `tool.finished`, `usage`, `run.finished`, and `run.stopped` for an ending that was undone by continuing. Steps send `step.started`, `step.finished` and `step.failed`, and what happens inside one is sent as `step.message`, `step.tool.started` and so on, with the step's name. Workers send the same events to the server as JSON lines.
+
+- Every event is saved before it is forwarded, except text. Text is forwarded at once without an ID, and saved in batches every 500 ms.
+- `text.saved` carries the ID of a saved batch. After a lost connection, the client drops text that never got an ID and asks for everything after the last ID.
+- A viewer who is behind gets at most 64 KiB at a time. One that nothing is read for during a minute is dropped, and so are viewers of a deleted conversation.
+- The instance that runs an agent streams it live. Any other instance reads Postgres every 500 ms.
+- `turn.restarted` tells the client to drop unfinished text, because a resumed run asks the model again.
+- `Opaque` parts are never sent to clients.
+
+### 5.5 Run ownership (**built**)
+
+```sql
+-- claim: succeeds for one instance only
+UPDATE runs SET status = 'running', epoch = epoch + 1, lease_until = now() + $1
+ WHERE id = $2 AND (status = 'queued' OR (status = 'running' AND lease_until < now()))
+RETURNING epoch;
+
+-- append: writes nothing if another instance has taken over
+INSERT INTO events(run, seq, body)
+SELECT id, $1, $2 FROM runs WHERE id = $3 AND epoch = $4 AND status = 'running' FOR SHARE
+ON CONFLICT (run, seq) DO NOTHING;
+```
+
+- Leases last 20 seconds and are renewed every 5. Renewal also picks up cancel requests.
+- If the run has moved to another instance, this one kills its worker at once.
+- If the database doesn't answer, the instance repeats the statement until 2 seconds before its lease ends. Until then no other instance can have the run, and repeating an append changes nothing.
+- Each instance looks for queued runs and expired leases every 5 seconds, when it has capacity.
+
+### 5.6 Shutdown
+
+On SIGTERM, Cloud Run allows 10 seconds. The server stops taking requests and lets runs finish for 4 seconds. It then stops the remaining workers, returns their runs to `queued`, disconnects their viewers, and exits. Another instance resumes them. The gateway and the database proxy get the same signal at the same moment, so both wait 6 seconds before they stop.
+
+### 5.7 Limits (defaults, all configurable)
+
+| Limit | Value | When reached |
+|---|---|---|
+| Active runs per instance | 50 | Run waits as `queued` |
+| Queued runs in total | 1,000 | 503 with `Retry-After` |
+| Run time | 15 min | Worker killed, run `failed` |
+| One tool call | 90 s | Worker killed, error result to the model, new worker |
+| New workers after a crash or hang | 3 per run | Run `failed` |
+| Model turns per run | 20 | Run `failed` |
+| Takeovers per run | 3 | Run `failed` |
+| One event line | 1 MiB | Run `failed` |
+| Database connections per instance | 3 | Tasks wait |
+| Unread events per viewer | 4 MiB | Viewer disconnected; it can reconnect |
+| Message from a user | 256 KiB | 413 |
+
+### 5.8 Storage
+
+```sql
+CREATE TABLE sessions(id TEXT PRIMARY KEY, owner TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE runs(id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, agent TEXT NOT NULL, owner_email TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued', epoch BIGINT NOT NULL DEFAULT 0, lease_until TIMESTAMPTZ NOT NULL DEFAULT now(), takeovers BIGINT NOT NULL DEFAULT 0,
+  cancel BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE UNIQUE INDEX one_active_run ON runs(session) WHERE status IN ('queued', 'running');
+CREATE INDEX runs_of_session ON runs(session, created_at);
+CREATE INDEX waiting_runs ON runs(lease_until) WHERE status IN ('queued', 'running');
+CREATE TABLE events(run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, seq BIGINT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run, seq));
+```
+
+The Cloud SQL proxy container handles encryption and signs in as the service account, so there is no database password. `body` is text, not `JSONB`, so that events are stored exactly as they were sent. Conversations are deleted 90 days after they were last used (`KEEP_DAYS`; 0 keeps them).
+
+### 5.9 Tracing (**built**, off)
+
+One trace per run, with the run's ID as the trace ID. It has spans for the run, each step, each model call and each tool call, named after OpenTelemetry's conventions for generative AI. The server makes them from the workers' events, so a crashed worker still leaves a complete trace. Token counts and the time to the first words are included. Questions, answers, tool arguments and results are never included.
+
+They are sent as OTLP over HTTP to `TRACES_URL` through the gateway, which has a route for each of:
+
+| Receiver | Needs |
+|---|---|
+| Datadog EU (`otlp.datadoghq.eu`) | An API key for the gateway |
+| Google Cloud Trace | The role `roles/telemetry.tracesWriter`, and a default storage location for the project. Set it before the first trace is sent: otherwise Google may store them in the US, and they can be moved only once, by deleting them. |
+
+A receiver that is slow or down never delays a run: traces that can't be delivered are dropped.
+
+### 5.10 Chat page (**built**)
+
+Plain HTML, CSS and JavaScript in `pkg/server/web`, without a build step or anything from other sites. `tools/embed_page.py` puts it into the program.
+
+- It lists conversations, shows steps and tool calls as they happen, and lets users open them to see what went in and came out.
+- Stopped and failed answers can be continued.
+- It follows an answer to its end, unless the reader has scrolled up. Long conversations open at their latest part, with a button for what came before.
+- An old conversation is drawn from its events by the same code as a live one, so both look the same.
+- Answers are Markdown. The page builds elements and text nodes from it and never parses HTML, so nothing a model writes can become markup. Links must be `http`, `https` or `mailto`.
+
+## 6. Failures
+
+| Event | Result |
+|---|---|
+| A tool returns an error | The model sees it and continues |
+| A tool crashes or hangs | The model gets an error for that call, and a new worker goes on from what was saved. After 3 times, the run is `failed`. Other runs are unaffected. |
+| A worker crashes outside a tool | Run `failed` with the exit code. The user can continue it. |
+| A step of `ask_each` fails | The others go on. The workflow decides what to do with the gap. |
+| An instance stops or disappears | Another one resumes its runs, within about 25 seconds |
+| Resume finds a tool that started but never finished | Runs again only if marked `safe_to_retry`. A tool that had finished is never repeated. Otherwise the model is told the outcome is unknown. |
+| The browser loses its connection | It reconnects with `after=N` and misses nothing that was saved |
+| The model is rate limited or overloaded | Retry with backoff, at most 4 times, honouring `Retry-After` |
+| Postgres is unavailable | New runs get 503. Active runs wait for it for up to 18 seconds. After that they stop, and are taken up again once it is back. |
+
+## 7. Security
+
+- Workers contain **crashes, not attacks**. A tool has the worker's full operating system access.
+- All containers share one service account, so hostile code in a worker could use all its rights. It has three: call models on Vertex AI, connect to Cloud SQL, and log in to its database.
+- Tools that change data must check the rights of the user in `Caller`. With no approval step, this is the only check.
+- Tools that fetch a URL chosen by the model must not reach `localhost` or the metadata server. Blood's HTTP client blocks private addresses by default; only the library's own calls turn that off.
+- Keys for GitHub, Datadog, OpenAI and Anthropic are given only to the gateway. Workers use them through it and never see them. Hostile code in a worker could still fetch them as the service account.
+- What MCP tools and web pages return can contain instructions meant for the model. Agents are told to ignore them, but that isn't a guarantee. Don't give an agent that reads outside text a tool that changes data.
+- Google tokens and Entra tokens do enter the Blood process. They last about an hour, and are never logged, saved or put in traces.
+- Maps with keys from users or models use `std.SecureMap`, because the default map can be slowed down with chosen keys.
+
+## 8. Testing
+
+- `Model.Script` replays fixed replies, so loop, tool and workflow tests need no network.
+- Every provider layer has recorded-stream tests.
+- Server tests (`tests/server_tests.py`) start real servers, workers and Postgres. They include a tool that traps, one that hangs and one that writes garbage. With `CADDY` set, every request goes through the real gateway configuration with headers as large as those from IAP.
+- Two servers share one Postgres in a test that kills the first in mid-run. The second must finish the run without duplicate events.
+- A load test runs 100 concurrent runs in a container with 2 CPUs. It fails if any run is lost, or if the 99th-percentile relay delay passes 100 ms.
+- Browser tests (`tests/page_tests.py`) use the chat page in a real Chrome: hostile Markdown, lost connections, stopping, continuing, reloading and small screens.
+- MCP tests run against servers built with the old and the new official Python SDK, and against one that misbehaves.
+- Trace tests check every trace against OpenTelemetry's own types.
+- `tools/test.sh` runs everything. The CI workflow runs it on Linux x86-64.
+
+## 9. Milestones
+
+| | Delivers | Done when |
+|---|---|---|
+| M0 **done** | `agent`: messages, loop, tools derive, middleware, `Model.Script` | A scripted agent uses two toolboxes in a test |
+| M1 **done** | Server, workers, leases, sign-in, chat page, `Model.OpenAiChat` with Gemini | A colleague on the allowlist signs in and chats **on Cloud Run**, and a deployment in the middle of an answer doesn't lose it |
+| M2 **done** | Anthropic, OpenAI Responses, Azure with Entra | The same agent gives a tool-using answer on all four APIs |
+| M3 built, waiting for keys | MCP client and tracing | The GitHub and BigQuery servers work unchanged, and one Datadog trace shows the whole run |
+| M4 **done** | Workflows | A workflow killed halfway resumes without repeating finished steps |
+
+M1 comes before the other providers because it tests the riskiest assumptions: IAP, Cloud Run and moving runs between instances.
+
+## 10. What was tested
+
+**On Cloud Run**, signed in through IAP in a normal Chrome:
+
+| Claim | Result |
+|---|---|
+| Sign-in | The user on the allowlist gets in. Requests without a sign-in, or with a forged token, are sent to Google's sign-in page. |
+| Fallback to Claude 5.5 while 5.6 isn't enabled | Works for Opus and Sonnet, with a tool call |
+| Chat with Gemini | Tool calls, follow-up questions and reloading the page all work |
+| Streaming | Text arrives in pieces through IAP and the gateway |
+| Deployments while people read long answers | All 19, 32 and 39 answers complete, in three deployments, with no text lost or repeated. Cloud Run lets the old instance finish the open ones, then stops it. |
+| 30 questions at once, each with a tool call | All complete. Half were answered within 6.6 s, the slowest took 8.4 s. A single one took 4.7 s. |
+| Stop and continue | Stopped in 0.35 s, then continued to a complete answer |
+| `Research` with real models | The same question took 51, 80 and 84 s, with 23 to 27 tool calls. It read 566,000 tokens before results were shortened, and 457,000 and 428,000 after. |
+| Deployment after the browser dropped its connection | The old instance finished the answer while the browser read it through the new one |
+| Shutdown | The server stops in under 0.3 s when idle; the gateway and database proxy outlast it |
+| Server time for simple requests | About 2 ms |
+| Usage with one answer at a time | About 8% of memory and at most 1% of CPU; database about 110 MB of memory and 6% CPU |
+
+**In local tests:**
+
+| Claim | Result |
+|---|---|
+| All suites | 69 unit, 41 server, 5 trace, 16 MCP, 4 provider and 14 page tests pass on macOS arm64. Those before draft 7 also passed in a clean Ubuntu 24.04 on arm64. The type check is clean. Lint only has advice about failures that are ignored on purpose. |
+| The four model APIs | Gemini and Claude on Google Cloud with real models. OpenAI Responses, Claude's own API and Azure only against stand-ins that check requests with the providers' published types. |
+| `Research` killed halfway, with real models | Server and workers killed with `kill -9`. Taken over after 18 s, and no finished step was repeated. |
+| Database away for 6 s | The answer pauses and completes. Nothing restarts. |
+| Database away for 30 s | The run is taken up again once it is back, and the text is exact |
+| Server killed in mid-answer | Another takes over after 20 to 25 s, nothing lost |
+| Server told to stop in mid-answer | Stops in about 4 s, another takes over after about 5 s, nothing lost |
+| IAP token check | 40 of 40 genuine test tokens accepted, 10 of 10 bad ones refused |
+| 100 concurrent runs, one process each, in 2 CPUs and 1 GiB | All complete. Relay delay: median 0.5 ms, 99th percentile 11 ms. Workers sent fixed text, not real answers. |
+| GitHub's MCP server | Starts and lists 23 read-only tools in 0.6 s, using 44 MB. Dummy token, so no tool was called. |
+| Google's MCP Toolbox | Starts and lists tools over stdio, tried with SQLite. BigQuery not tried. |
+| Resumable parallel steps, MCP list and call | Prototypes pass on macOS and Linux arm64 |
+
+**Not tested:** a takeover on Cloud Run itself, because Cloud Run waited for open answers each time. Also several instances at once, long-running memory use, the Entra token exchange, and export to Datadog.
+
+## 11. Risks
+
+1. **Blood changes or stalls.** It has been public since 2026-12-12 and has 258 open bugs. Outside pull requests aren't accepted, so a blocking bug means a workaround or a fork.
+2. **The ownership checker has known gaps.** A memory bug could corrupt data instead of trapping. Workers limit this to one run, but the server process is exposed, so it should stay small.
+3. **The sign-in check uses unaudited code.** IAP is still in front, so an error there matters only if IAP is off or bypassed.
+4. **Few people know Blood.** Colleagues who add tools have to learn it. MCP servers are the way around that: they can be written in any language.
+
+## 12. Running it
+
+- **Deploy:** copy `deploy/settings.example.env` to `deploy/settings.env`, fill it in, and run `deploy/deploy.sh`. It needs Docker and a `gcloud` login.
+- **Needed in the project first:** a Cloud SQL Postgres instance, an image repository and a service account, all named `blood-agents`, and IAP. There are no secrets.
+- **Give someone access:** add them, or a Google group, with this command. Use `group:` for a group.
+
+  ```sh
+  gcloud iap web add-iam-policy-binding --resource-type=cloud-run --service=blood-agents \
+    --project=PROJECT_ID --region=REGION \
+    --role=roles/iap.httpsResourceAccessor --member=user:NAME@DOMAIN
+  ```
+
+- **Cost:** about 85 to 90 USD a month at list price, before model usage and any discounts. About 74 of that is Cloud Run (1.4 CPUs and 1.5 GiB, always on). The rest is the database, an estimate because its price in Stockholm isn't confirmed.
+
+**Before colleagues depend on it:** choose a larger database and decide who is on the allowlist.
+
+## Sources
+
+- Cloud Run: [container contract](https://docs.cloud.google.com/run/docs/container-contract), [request timeout](https://docs.cloud.google.com/run/docs/configuring/request-timeout), [billing](https://docs.cloud.google.com/run/docs/configuring/billing-settings), [prices](https://cloud.google.com/run/pricing), [Cloud SQL prices](https://cloud.google.com/sql/pricing), [multiple containers](https://docs.cloud.google.com/run/docs/deploying), [known issues](https://cloud.google.com/run/docs/issues), [release notes](https://docs.cloud.google.com/run/docs/release-notes), [Cloud SQL](https://docs.cloud.google.com/sql/docs/postgres/connect-run)
+- Sign-in: [IAP on Cloud Run](https://docs.cloud.google.com/run/docs/securing/identity-aware-proxy-cloud-run), [verifying IAP's token](https://docs.cloud.google.com/iap/docs/signed-headers-howto)
+- Entra: [trusting Google Cloud](https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation-google-cloud), [token request](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow)
+- Datadog: [OTLP traces](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/traces/)

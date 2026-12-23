@@ -1,0 +1,5 @@
+Package {
+    name: "agent"
+    caps: [.Clock]
+    test_caps: [.Clock, .Scheduler]
+}

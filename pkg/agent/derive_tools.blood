@@ -1,0 +1,139 @@
+namespace agent
+
+/// Marks one operation of a `@derive(agent.Tools)` service: `@agent.tool(safe_to_retry: true)`.
+pub trait tool {}
+
+/// Turns every operation of a service into a tool, as `layer {T}.Tools: agent.Toolbox`.
+@deriver(
+    derive_tools,
+    outputs: ["layer {T}.Tools"],
+    uses: [
+        agent.tool,
+        agent.Toolbox,
+        agent.ToolError,
+        agent.internal.arg,
+        agent.internal.optional_arg,
+        agent.internal.encoded,
+        agent.internal.text,
+        agent.internal.done,
+        agent.internal.with_spec,
+        agent.internal.schema,
+        agent.internal.no_params,
+        agent.internal.with_param,
+        agent.internal.object_schema,
+    ],
+)
+pub trait Tools {}
+
+fn field_of(args: str, key: str) -> Option<std.json.Value> fails { ToolError } {
+    let all = try { std.json.Value.parse(args)? } catch { std.json.Bad { .. } => fail ToolError { why: "the arguments are not valid JSON" } }
+    match all.get_view(key) {
+        .Some(v) => if v.is_null() { .None } else { .Some(v.to_owned()) }
+        .None => .None
+    }
+}
+
+fn decode_arg<T: std.Json>(value: std.json.Value, key: str) -> T fails { ToolError } {
+    try { std.json.decode<T>(value.encode())? } catch {
+        std.json.Bad { expected, .. } => fail ToolError { why: "argument $key: expected $expected" }
+    }
+}
+
+pub fn agent.internal.arg<T: std.Json>(args: str, key: str) -> T fails { ToolError } {
+    match field_of(args, key)? {
+        .Some(v) => decode_arg<T>(v, key)?
+        .None => fail ToolError { why: "missing argument $key" }
+    }
+}
+
+pub fn agent.internal.optional_arg<T: std.Json>(args: str, key: str) -> Option<T> fails { ToolError } {
+    match field_of(args, key)? {
+        .Some(v) => .Some(decode_arg<T>(v, key)?)
+        .None => .None
+    }
+}
+
+pub fn agent.internal.encoded<T: std.Json>(value: T) -> str { std.json.encode(value) }
+pub fn agent.internal.text(value: str) -> str { value.clone() }
+pub fn agent.internal.done(_value: ()) -> str { "done" }
+
+pub fn agent.internal.with_spec(move specs: Vec<ToolSpec>, name: str, description: str, schema: str, safe_to_retry: bool) -> Vec<ToolSpec> {
+    specs.push(ToolSpec { name: name.clone(), description: description.clone(), schema: schema.clone(), safe_to_retry })
+    specs
+}
+
+fn refuse(op: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: op.clone(), reason: reason.clone() } }
+
+@budget(max_steps: 2000000)
+pub fn derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let ops = match info.shape {
+        std.meta.DefShape.Service { ops, .. } => ops
+        _ => fail refuse("", "agent.Tools needs a service")
+    }
+    let marker = std.meta.declared_use(s, "agent.tool")?
+    let toolbox = std.meta.declared_use(s, "agent.Toolbox")?
+    let tool_error = std.meta.declared_use(s, "agent.ToolError")?
+    let arg = std.meta.declared_use(s, "agent.internal.arg")?
+    let optional_arg = std.meta.declared_use(s, "agent.internal.optional_arg")?
+    let encoded = std.meta.declared_use(s, "agent.internal.encoded")?
+    let text = std.meta.declared_use(s, "agent.internal.text")?
+    let done = std.meta.declared_use(s, "agent.internal.done")?
+    let with_spec = std.meta.declared_use(s, "agent.internal.with_spec")?
+    let schema = std.meta.declared_use(s, "agent.internal.schema")?
+    let no_params = std.meta.declared_use(s, "agent.internal.no_params")?
+    let with_param = std.meta.declared_use(s, "agent.internal.with_param")?
+    let object_schema = std.meta.declared_use(s, "agent.internal.object_schema")?
+    let b = std.meta.builder(s)
+    let target = s.target
+    let target_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: target, args: [] })
+    let toolbox_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: toolbox, args: [] })
+    let name_p = std.meta.param(mut b, 0u32)
+    let args_p = std.meta.param(mut b, 1u32)
+    let specs: std.meta.Expr = quote { $toolbox.specs() }
+    let call: std.meta.Expr = quote { $toolbox.call($name_p, $args_p)? }
+    for op in ops {
+        let name = op.sig.name.clone()
+        if op.doc.trim().is_empty() { fail refuse(name, "a tool needs a doc comment: the model reads it to decide when to use the tool") }
+        for f in op.sig.fails { if f.id != tool_error.id { fail refuse(name, "a tool may only fail with agent.ToolError, whose text the model sees") } }
+        let safe_to_retry = false
+        for a in op.attrs { if a.by.id == marker.id { safe_to_retry = std.meta.attr_bool(a.args, "safe_to_retry")? } }
+        let params: std.meta.Expr = quote { $no_params() }
+        let no_doc = std.meta.str_lit(mut b, "")
+        let values: Vec<std.meta.CallArg> = []
+        for p in op.sig.params {
+            if !std.meta.is_read(p.convention) { fail refuse(name, "tool parameters can't be `mut` or `move`") }
+            let key = std.meta.str_lit(mut b, p.name)
+            let optional = std.meta.instance_item(s, p.ty, "std.Option")
+            let required = std.meta.bool_lit(mut b, optional.is_none())
+            params = quote { $with_param(move $params, $key, $schema::<$(p.ty)>(), $no_doc, $required) }
+            let value: std.meta.Expr = match optional {
+                .Some(item) => quote { $optional_arg::<$(item)>($args_p, $key)? }
+                .None => quote { $arg::<$(p.ty)>($args_p, $key)? }
+            }
+            values.push(std.meta.read_arg(value))
+        }
+        let op_name = std.meta.str_lit(mut b, name)
+        let doc = std.meta.str_lit(mut b, op.doc.trim())
+        let safe = std.meta.bool_lit(mut b, safe_to_retry)
+        specs = quote { $with_spec(move $specs, $op_name, $doc, $object_schema(move $params), $safe) }
+        let raw = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: target, type_args: [], has_member: true, member: name.clone(), args: values })
+        let invoke: std.meta.Expr = if op.sig.fails.len() > 0 { quote { $raw? } } else { raw }
+        let shown: std.meta.Expr = match s.types[op.sig.return_type.id] {
+            .Str => quote { $text($invoke) }
+            .Unit => quote { $done($invoke) }
+            _ => quote { $encoded::<$(op.sig.return_type)>($invoke) }
+        }
+        call = quote { if $name_p == $op_name { $shown } else { $call } }
+    }
+    std.meta.items(b, [std.meta.Item.Layer {
+        name: "${info.name}.Tools"
+        params: []
+        needs: [target_ty, toolbox_ty]
+        ops: [
+            std.meta.ImplFn { name: "specs", overflow: .Default, body: specs }
+            std.meta.ImplFn { name: "call", overflow: .Default, body: call }
+        ]
+        target: .Some(toolbox)
+    }])
+}

@@ -1,0 +1,45 @@
+namespace store
+@derive(sql.Row)
+struct Event { seq: i64, body: str }
+
+fn append(session: str, seq: i64, body: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO events(session, seq, body) VALUES(?, ?, ?)", [sql.text(session), sql.int(seq), sql.text(body)])?
+}
+
+fn next_seq(session: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE session = ?", [sql.text(session)])?
+}
+
+fn history(session: str) -> Vec<Event> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Event>("SELECT seq, body FROM events WHERE session = ? ORDER BY seq", [sql.text(session)])?
+}
+
+const SCHEMA: str = "CREATE TABLE IF NOT EXISTS events(session TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(session, seq))"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let path = std.os.args()[0].clone()
+        let done: Option<u64> = try {
+            provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+                sql.exec_script(SCHEMA)?
+                let t0 = std.sys.Clock.now()
+                for i in 0..200u64 { append("s1", next_seq("s1")?, "event $i")? }
+                std.sys.Stdio.eprintln("200 appends in ${(std.sys.Clock.now() - t0) / 1000000} ms; stored ${history("s1")?.len()}")
+                1
+            }
+        }
+        if done.is_some() { 0 } else { 1 }
+    }
+}
+
+test "sessions are an append-only event log" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script(SCHEMA)?
+        append("s1", next_seq("s1")?, "user: hi")?
+        append("s2", next_seq("s2")?, "user: other")?
+        append("s1", next_seq("s1")?, "assistant: hello")?
+        assert (try append("s1", 2, "lost update")).is_err()
+        let h = history("s1")?
+        assert h.len() == 2 && h[1].seq == 2 && h[1].body == "assistant: hello"
+    }
+}

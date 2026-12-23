@@ -1,0 +1,164 @@
+namespace agent.mcp
+
+/// The version without a handshake: every request says which version it speaks.
+const MODERN: str = "2026-07-28"
+/// The newest version that opens with `initialize`.
+const LEGACY: str = "2025-11-25"
+const LEGACY_VERSIONS: Vec<str> = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+const CLIENT: str = "{\"name\":\"blood-agent\",\"version\":\"0.1\"}"
+
+/// A request without its ID. `fields` are the members of `params`.
+@derive(Eq, Show)
+struct Ask { method: str, fields: str = "", tool: str = "", headers: Vec<(str, str)> = [] }
+
+@derive(std.Eq)
+enum Answer { Result { value: std.json.Value }, Refused { code: i64, message: str } }
+
+@derive(std.Json, Eq, Show)
+struct Tool {
+    name: str
+    offered: str
+    description: str
+    schema: str
+    read_only: bool
+    mirrored: Vec<Mirrored> = []
+}
+
+/// An argument that the server wants repeated in an HTTP header.
+@derive(std.Json, Eq, Show)
+struct Mirrored { header: str, path: Vec<str> }
+
+fn quoted(s: str) -> str { std.json.encode(s) }
+
+fn text_at(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(found) { found.as_str() ?? "" } else { "" }
+}
+
+fn encoded(a: Ask, id: u64, modern: bool) -> str {
+    let meta = if modern { "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"$MODERN\",\"io.modelcontextprotocol/clientInfo\":$CLIENT,\"io.modelcontextprotocol/clientCapabilities\":{}}" } else { "" }
+    let comma = if a.fields.is_empty() || meta.is_empty() { "" } else { "," }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"${a.method}\",\"params\":{${a.fields}$comma$meta}}"
+}
+
+/// The answer to request `id`, if that is what this message is.
+fn answer_in(message: std.json.Value, id: u64) -> Option<Answer> {
+    let .Some(found) = message.get_view("id") else { return .None }
+    if found.as_u64() != .Some(id) { return .None }
+    if message.get_view("error") is .Some(e) { return .Some(refusal(e.to_owned())) }
+    if message.get_view("result") is .Some(r) { return .Some(.Result { value: r.to_owned() }) }
+    .None
+}
+
+fn refusal(e: std.json.Value) -> Answer {
+    let code = if e.get_view("code") is .Some(c) { c.as_i64() ?? 0 } else { 0 }
+    .Refused { code, message: text_at(e, "message") }
+}
+
+/// Older servers may send requests of their own. We offer them nothing but `ping`.
+fn reply_to_server(message: std.json.Value) -> Option<str> {
+    let method = text_at(message, "method")
+    let .Some(id) = message.get_view("id") else { return .None }
+    if method.is_empty() { return .None }
+    let start = "{\"jsonrpc\":\"2.0\",\"id\":${id.to_owned().encode()},"
+    .Some(if method == "ping" { "$start\"result\":{}}" } else { "$start\"error\":{\"code\":-32601,\"message\":\"Not supported\"}}" })
+}
+
+const LONGEST_TOOL_NAME: u64 = 64
+
+/// The name the model sees. Providers allow letters, digits, `_` and `-`, and at most 64 of them.
+fn offered_name(server: str, tool: str) -> str {
+    let out = ""
+    for c in "${server}_$tool".chars() {
+        let allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        std.text.push_char(mut out, std.text.Char(if allowed { c } else { '_' }))
+    }
+    if out.len() > LONGEST_TOOL_NAME { out[0..LONGEST_TOOL_NAME].clone() } else { out }
+}
+
+fn read_tool(v: std.json.Value, server: str) -> Option<Tool> {
+    let name = text_at(v, "name")
+    let .Some(schema) = v.get_view("inputSchema") else { return .None }
+    if name.is_empty() || !schema.is_object() { return .None }
+    let mirrored: Vec<Mirrored> = []
+    collect_mirrored(schema.to_owned(), [], mut mirrored)
+    let text = schema.to_owned().encode()
+    // A server that marks an argument in a place where it can't be found has a faulty tool.
+    if text.split("\"$MIRROR_MARK\":").len() - 1 != mirrored.len() { return .None }
+    let read_only = if v.get_view("annotations") is .Some(a) && a.get_view("readOnlyHint") is .Some(r) { r.as_bool() ?? false } else { false }
+    .Some(Tool { offered: offered_name(server, name), name, description: text_at(v, "description"), schema: text, read_only, mirrored })
+}
+
+const MIRROR_MARK: str = "x-mcp-header"
+
+fn collect_mirrored(schema: std.json.Value, path: Vec<str>, mut found: Vec<Mirrored>) {
+    let .Some(properties) = schema.get_view("properties") else { return }
+    if properties is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let here = path.clone()
+            here.push(keys[i].clone())
+            let header = text_at(values[i], MIRROR_MARK)
+            if !header.is_empty() { found.push(Mirrored { header, path: here.clone() }) }
+            collect_mirrored(values[i], here, mut found)
+        }
+    }
+}
+
+/// Header values are plain ASCII. Anything else is sent as Base64 between markers.
+fn header_value(s: str) -> str {
+    let plain = !s.is_empty() && s == s.trim() && !s.starts_with("=?base64?")
+    for c in s.chars() { if c < 0x20 || c > 0x7e { plain = false } }
+    if plain { s.clone() } else { "=?base64?${std.enc.base64_str(std.bytes.of_str(s), .Standard)}?=" }
+}
+
+/// Programs read one message a line. JSON can only have line breaks between its parts, never in text.
+fn on_one_line(json: str) -> str { json.replace("\n", " ").replace("\r", " ") }
+
+fn tool_request(t: Tool, args: str) -> Ask fails { agent.ToolError } {
+    let given = std.json.Value.parse(args) catch { std.json.Bad { .. } => fail agent.ToolError { why: "The arguments are not valid JSON." } }
+    if !given.is_object() { fail agent.ToolError { why: "The arguments must be a JSON object." } }
+    let headers: Vec<(str, str)> = []
+    for m in t.mirrored {
+        let at: Option<std.json.Value> = .Some(given.clone())
+        for key in m.path { at = if at is .Some(v) && v.get_view(key) is .Some(next) { .Some(next.to_owned()) } else { .None } }
+        if at is .Some(v) && !v.is_null() { headers.push(("Mcp-Param-${m.header}", header_value(v.as_str() ?? v.encode()))) }
+    }
+    Ask { method: "tools/call", fields: "\"name\":${quoted(t.name)},\"arguments\":${on_one_line(args)}", tool: t.name.clone(), headers }
+}
+
+fn shown_content(c: std.json.Value) -> str {
+    match text_at(c, "type") {
+        "text" => text_at(c, "text")
+        "resource_link" => "[${text_at(c, "name")}](${text_at(c, "uri")})"
+        "resource" => if c.get_view("resource") is .Some(r) {
+            let held = r.to_owned()
+            let text = text_at(held, "text")
+            if text.is_empty() { "[file ${text_at(held, "uri")}, not shown]" } else { text }
+        } else { "" }
+        kind => "[$kind, not shown]"
+    }
+}
+
+fn cut(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let end = text.floor_char_boundary(max_bytes)
+    "${text[0..end]}\n[Cut here: the first $end of ${text.len()} bytes are shown. Ask for less at a time to see the rest.]"
+}
+
+/// What the model gets to read from a tool's result.
+fn result_text(result: std.json.Value, max_bytes: u64) -> str fails { agent.ToolError } {
+    if text_at(result, "resultType") == "input_required" { fail agent.ToolError { why: "This tool wants to ask the user something, which isn't supported here." } }
+    let shown: Vec<str> = []
+    if result.get_view("content") is .Some(content) {
+        for i in 0..content.len() {
+            if content.at_view(i) is .Some(c) {
+                let text = shown_content(c.to_owned())
+                if !text.is_empty() { shown.push(text) }
+            }
+        }
+    }
+    if shown.is_empty() && result.get_view("structuredContent") is .Some(s) { shown.push(s.to_owned().encode()) }
+    let text = if shown.is_empty() { "(no output)" } else { cut(std.text.join(shown, "\n"), max_bytes) }
+    let failed = if result.get_view("isError") is .Some(e) { e.as_bool() ?? false } else { false }
+    if failed { fail agent.ToolError { why: text } }
+    text
+}

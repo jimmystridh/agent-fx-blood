@@ -1,0 +1,80 @@
+"""A Chat Completions server that does what the user's message tells it to.
+
+It also serves the public keys for the test sign-in tokens.
+
+"say WORDS" streams the words, 20 a second. "text JSON" streams a JSON string as it is, a few
+letters at a time. "big N" streams N KiB of text. "tools JSON" asks for the listed tool calls, then says "done"; as an object with
+"say" and "calls" it says something before the calls. "flow JSON" answers with the JSON if the answer has to follow a schema, and otherwise repeats
+its instructions. "status N" fails with that HTTP status. "cut" ends the stream early.
+"""
+import http.server, json, pathlib, sys, threading, time
+
+requests = []
+key_fetches = []
+iap_keys = json.loads((pathlib.Path(__file__).parent / "iap_tokens.json").read_text())["keys"]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_): pass
+
+    def do_GET(self):
+        key_fetches.append(self.path)
+        body = json.dumps(iap_keys).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+
+    def chunk(self, delta, finish=None, usage=None):
+        event = {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]} | ({"usage": usage} if usage else {})
+        data = f"data: {json.dumps(event)}\n\n".encode()
+        self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data)); self.wfile.flush()
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        requests.append(request)
+        messages = request["messages"]
+        last_user = max(i for i, m in enumerate(messages) if m["role"] == "user")
+        order, _, rest = messages[last_user]["content"].partition(" ")
+        if order == "status":
+            body = json.dumps({"error": {"message": "mock failure"}}).encode()
+            self.send_response(int(rest)); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            return
+        self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+        usage = {"prompt_tokens": 10, "completion_tokens": 5}
+        try:
+            if order == "tools" and last_user == len(messages) - 1:
+                asked = json.loads(rest)
+                if isinstance(asked, dict): self.chunk({"content": asked["say"]}); asked = asked["calls"]
+                for i, (name, args) in enumerate(asked):
+                    self.chunk({"tool_calls": [{"index": i, "id": f"call_{len(requests)}_{i}", "function": {"name": name, "arguments": args if isinstance(args, str) else json.dumps(args)}, "extra_content": {"google": {"thought_signature": f"sig{i}"}}}]})
+                self.chunk({}, "tool_calls", usage)
+            elif order == "tools":
+                self.chunk({"content": "done"}); self.chunk({}, "stop", usage)
+            elif order == "text":
+                whole = json.loads(rest)
+                for i in range(0, len(whole), 7): self.chunk({"content": whole[i:i + 7]}); time.sleep(0.005)
+                self.chunk({}, "stop", usage)
+            elif order == "big":
+                for _ in range(int(rest)): self.chunk({"content": "1234567 " * 128})
+                self.chunk({}, "stop", usage)
+            elif order == "flow":
+                system = next((m["content"] for m in messages if m["role"] == "system"), "")
+                self.chunk({"content": rest if "response_format" in request else f"notes: {system}"}); self.chunk({}, "stop", usage)
+            else:
+                for word in rest.split():
+                    self.chunk({"content": word + " "}); time.sleep(0.05)
+                if order != "cut": self.chunk({}, "stop", usage)
+            self.wfile.write(b"0\r\n\r\n")
+        except OSError: pass
+        self.close_connection = True
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 256
+
+def start(port):
+    server = Server(("127.0.0.1", port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+if __name__ == "__main__":
+    start(int(sys.argv[1])); threading.Event().wait()

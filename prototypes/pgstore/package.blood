@@ -1,0 +1,13 @@
+Package {
+    name: "pgstore"
+    entry: "pgstore.main"
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    grants: [
+        Grant { via: ["sql.pg", "tls"], caps: [.Fs] }
+        Grant { via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

@@ -1,0 +1,147 @@
+namespace server
+
+struct Job { id: u64, prompt: str }
+struct Run { out: std.bytes.Bytes, done: bool }
+
+pub shareable service Runs {
+    fn start(prompt: str) -> Option<u64>
+    fn push(id: u64, event: str)
+    fn finish(id: u64)
+    fn drain(id: u64, mut out: std.bytes.Bytes) -> http.PullStep
+}
+
+layer Runs.Memory(next: std.sync.Shared<std.sync.Atomic<u64>>, live: std.sync.Shared<std.sync.Mutex<Map<u64, Run>>>, jobs: std.sync.Channel<Job>): Runs {
+    fn start(prompt: str) -> Option<u64> {
+        let id = std.sync.Shared.with(next, { n => n.fetch_add(1, .Relaxed) })
+        std.sync.Shared.with_mutex(live, { mut m => m.insert(id, Run { out: std.bytes.Bytes.new(), done: false }) })
+        if jobs.try_send(Job { id, prompt: prompt.clone() }).is_ok() { .Some(id) } else { .None }
+    }
+    fn push(id: u64, event: str) {
+        std.sync.Shared.with_mutex(live, { mut m =>
+            let run = m.remove(id) ?? Run { out: std.bytes.Bytes.new(), done: false }
+            run.out.push_str("data: ")
+            run.out.push_str(event)
+            run.out.push_str("\n\n")
+            m.insert(id, move run)
+        })
+    }
+    fn finish(id: u64) {
+        std.sync.Shared.with_mutex(live, { mut m =>
+            let run = m.remove(id) ?? Run { out: std.bytes.Bytes.new(), done: false }
+            run.done = true
+            m.insert(id, move run)
+        })
+    }
+    fn drain(id: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+        std.sync.Shared.with_mutex(live, { mut m =>
+            let run = m.remove(id) ?? Run { out: std.bytes.Bytes.new(), done: true }
+            out.push_bytes(run.out.view_of())
+            if run.done { return http.PullStep.Done }
+            run.out.clear()
+            m.insert(id, move run)
+            http.PullStep.Wait
+        })
+    }
+}
+
+layer Api: http.Exchange needs { Runs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/runs", 1)?
+        b.add(.Get, "/healthz", 2)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match meta.route_id {
+            1 => {
+                let prompt = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+                match Runs.start(prompt) {
+                    .Some(id) => .Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(id) }
+                    .None => .Reply(http.Response.status(503))
+                }
+            }
+            2 => .Reply(http.Response.text(200, "ok\n"))
+            _ => .Reply(http.Response.status(404))
+        }
+    }
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        Runs.drain(flight.raw(), mut out)
+    }
+}
+
+fn relay(self_path: str, job: Job, handle: http.ServerHandle) needs { std.sys.Process, Runs } {
+    let outcome = try {
+        let cmd = std.sys.command(self_path)
+        std.sys.arg(mut cmd, "worker")
+        let c = std.sys.spawn_stdin(cmd)?
+        let sent = try c.write_all("${job.prompt}\n")
+        let buf = std.bytes.Bytes.new()
+        while sent.is_ok() && ((try c.read_within(mut buf, 30_000_000_000)).ok() ?? 0) > 0 {
+            let text = buf.to_str() ?? ""
+            if !text.ends_with("\n") { continue }
+            for line in text.trim().lines() { Runs.push(job.id, line) }
+            buf.clear()
+            handle.wake()
+        }
+        std.sys.PipeChild.close_exit(move c)?
+    }
+    match outcome {
+        .Ok(.Code(0)) => {}
+        .Ok(.Code(code)) => Runs.push(job.id, "error: worker exited with $code")
+        _ => Runs.push(job.id, "error: worker lost")
+    }
+    Runs.finish(job.id)
+    handle.wake()
+}
+
+fn work(self_path: str, jobs: std.sync.Channel<Job>, handle: http.ServerHandle) needs { std.sys.Process, Runs } {
+    while (try jobs.recv()) is .Ok(job) { relay(self_path, job, handle) }
+}
+
+fn worker() needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() == 0 || buf.view_of()[buf.len() - 1] != '\n' {
+        if (std.sys.Stdio.read_in(mut buf) ?? 0) == 0 { break }
+    }
+    let prompt = (buf.to_str() ?? "").trim()
+    let xs: Vec<u64> = [1]
+    for i in 0..20u64 {
+        if prompt == "crash" && i == 5 { let _ = xs[i] }
+        std.sys.Stdio.write_out("$i ${std.sys.Clock.now()}\n") ?? ()
+        std.tasks.sleep(std.time.millis(50)) ?? ()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "worker" { worker(); return 0 }
+        std.sys.Stdio.eprintln("width ${std.tasks.Tasks.width()} carriers ${std.tasks.Tasks.carrier_limit()}")
+        let me = std.sys.Process.self_path() ?? "?"
+        let next = std.sync.Shared.new_atomic<u64>(1)
+        defer std.sync.Shared.release_atomic(move next)
+        let live: std.sync.Shared<std.sync.Mutex<Map<u64, Run>>> = std.sync.Shared.new_mutex(Map.new())
+        defer std.sync.Shared.release_mutex(move live)
+        let jobs: std.sync.Channel<Job> = std.sync.Channel.new(1024)
+        defer std.sync.Channel.release(move jobs)
+        let ok: Option<()> = try {
+            let term = std.sys.Signals.open([.Term])?
+            defer { let _ = try term.close() }
+            let (srv, handle) = http.BoundServer.bind(http.ServerConfig { port: 18777 })?
+            defer handle.release()
+            provide { Runs.Memory(next, live, jobs) } {
+                scope {
+                    let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    for _ in 0..128u64 { crew.push_linear(fork { work(me, jobs, handle) }) }
+                    provide { Api, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } { 
+                        let ran: Option<()> = try {
+                            srv.run_on_signals(term)?
+                        }
+                        std.sys.Stdio.eprintln(if ran.is_some() { "stopped cleanly" } else { "server failed" })
+                    }
+                    std.sync.Channel.close(jobs)
+                    std.Vec.drain_with(move crew, { move t => std.tasks.Task.join_ok(move t) })
+                }
+            }
+        }
+        if ok.is_some() { 0 } else { 1 }
+    }
+}

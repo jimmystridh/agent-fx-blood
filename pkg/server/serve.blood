@@ -1,0 +1,136 @@
+namespace agent.server
+
+const API_WORKERS: u64 = 4
+
+/// How to run a server. [[Config.from_env]] reads it from the environment.
+pub struct Config {
+    /// On this computer only: a proxy goes in front, since browsers and IAP send larger headers than
+    /// Blood's HTTP server accepts.
+    port: u16 = 8090
+    database: pg.Config
+    database_connections: u64 = 5
+    limits: Limits = Limits {}
+}
+
+pub struct Misconfigured { why: str }
+
+fn setting(name: str, otherwise: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? otherwise }
+
+fn number_setting(name: str, otherwise: u64) -> u64 needs { std.sys.Env } fails { Misconfigured } {
+    let .Some(text) = std.sys.Env.var(name) else { return otherwise }
+    let n: Option<u64> = try std.num.parse_u64(text)
+    let .Some(value) = n else { fail Misconfigured { why: "$name must be a number" } }
+    value
+}
+
+/// Cloud Run sets `K_SERVICE` in every service.
+fn on_cloud_run() -> bool needs { std.sys.Env } { std.sys.Env.var("K_SERVICE").is_some() }
+
+pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Misconfigured } {
+    let database = pg.Config {
+        host: setting("DATABASE_HOST", "127.0.0.1")
+        port: number_setting("DATABASE_PORT", 5432)?.to_u16()
+        user: setting("DATABASE_USER", "agent")
+        password: setting("DATABASE_PASSWORD", "")
+        database: setting("DATABASE_NAME", "agents")
+        sslmode: .Disable
+        application_name: "agent.server"
+    }
+    Config {
+        port: number_setting("SERVER_PORT", 8090)?.to_u16()
+        database
+        database_connections: number_setting("DATABASE_CONNECTIONS", 5)?
+        limits: Limits { active_runs: number_setting("ACTIVE_RUNS", 50)?, run_ms: number_setting("RUN_SECONDS", 900)? * 1000, tool_ms: number_setting("TOOL_SECONDS", 90)? * 1000, keep_days: number_setting("KEEP_DAYS", 90)? }
+    }
+}
+
+/// Serves the application's agents, configured by the environment. The same program is started
+/// again with the argument `worker` for each run.
+pub fn run_app() -> u8 needs { Agents, std.sys.Host, std.tasks.Tasks, http.HostLookup } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "worker" { return work() }
+    let outcome = try start()
+    if outcome is .Err(Misconfigured { why }) { std.sys.Stdio.eprintln("can't start: $why"); return 1 }
+    0
+}
+
+fn start() needs { Agents, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+    let config = Config.from_env()?
+    let url = setting("TRACES_URL", "")
+    let resource = otel.resource_from_env()
+    if url.is_empty() {
+        provide { Traces.Off } { start_signed_in(move config)? }
+    } else if setting("TRACES_SIGN_IN", "") == "google" {
+        provide { agent.models.Credentials.Google(setting("GOOGLE_TOKEN", "")), Traces.Otlp(url, resource) } { start_signed_in(move config)? }
+    } else {
+        provide { agent.models.Credentials.AddedByProxy, Traces.Otlp(url, resource) } { start_signed_in(move config)? }
+    }
+}
+
+fn start_signed_in(move config: Config) needs { Agents, Traces, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+    if std.sys.Env.var("DEV_USER") is .Some(email) {
+        if on_cloud_run() { fail Misconfigured { why: "DEV_USER turns sign-in off, so it isn't allowed on Cloud Run" } }
+        provide { SignIn.Dev(email) } { serve(move config)? }
+        return
+    }
+    let .Some(audience) = std.sys.Env.var("IAP_AUDIENCE") else { fail Misconfigured { why: "set IAP_AUDIENCE, or DEV_USER on your own computer" } }
+    let .Some(keys_url) = std.sys.Env.var("IAP_KEYS_URL") else { fail Misconfigured { why: "set IAP_KEYS_URL" } }
+    provide { SignIn.Iap(audience, keys_url) } { serve(move config)? }
+}
+
+const STARTUP_ATTEMPTS: u64 = 30
+
+/// Creates missing tables. The database proxy starts at the same time as this server, so the first
+/// attempts may come too early.
+fn prepare(pool: sql.pg.Pool) needs { std.sys.Host } fails { Misconfigured } {
+    for attempt in 1..=STARTUP_ATTEMPTS {
+        provide { sql.pg.Pooled(pool) } {
+            let made = try sql.exec_script(SCHEMA)
+            if made is .Ok(_) { return }
+            if made is .Err(e) { std.sys.Stdio.eprintln("database not ready (attempt $attempt): $e") }
+        }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+    fail Misconfigured { why: "the database can't be used" }
+}
+
+pub fn serve(move config: Config) needs { Agents, SignIn, Traces, std.sys.Host, std.tasks.Tasks } fails { Misconfigured } {
+    let program = std.sys.Process.self_path() catch { _ => fail Misconfigured { why: "the program can't find itself" } }
+    let pool_config = sql.pg.PoolConfig { pg: config.database, max_size: config.database_connections, acquire_timeout_ms: 10000, test_on_checkout: true }
+    let pool = sql.pg.Pool.open(pool_config) catch { e => fail Misconfigured { why: "database settings: $e" } }
+    defer pool.close()
+    prepare(pool)?
+    let term = std.sys.Signals.open([.Term, .Int]) catch { _ => fail Misconfigured { why: "stop signals can't be received" } }
+    defer { let _ = try term.close() }
+    let api = http.WorkerPool.new(http.WorkerConfig { workers: API_WORKERS, max_response_bytes: 67108864, offload: http.OffloadOptions { max_in_flight: 256 } }) catch {
+        http.WorkerLimitExceeded { limit, .. } => fail Misconfigured { why: "only $limit threads are available" }
+    }
+    defer api.release()
+    let address = http.ServerConfig { port: config.port }
+    let (server, handle) = http.BoundServer.bind(address) catch { _ => fail Misconfigured { why: "port ${config.port} can't be used" } }
+    let desk = Desk { program, limits: config.limits, handle: move handle, jobs: std.sync.Channel.new(1024) }
+    defer desk.release()
+    std.sys.Stdio.eprintln("listening on port ${config.port}")
+    provide { Hub.Memory } {
+        provide { Api(desk.jobs, pool, Agents.list()), http.SseHub.None } {
+            scope {
+                let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                crew.push_linear(fork { keep_house(desk, pool) })
+                crew.push_linear(fork { send_traces(desk.jobs) })
+                crew.push_linear(fork { api.run() })
+                for _ in 0..desk.limits.active_runs { crew.push_linear(fork { run_queued(desk, pool) }) }
+                provide { http.WorkerLane.FromPool(api) } {
+                    provide { Front, http.Ticker.None, http.PipeLane.None } {
+                        let ran: Option<()> = try { server.run_on_signals(term)? }
+                        std.sys.Stdio.eprintln(if ran.is_some() { "no longer listening" } else { "the server failed" })
+                    }
+                }
+                std.sync.Channel.close(desk.jobs)
+                api.close()
+                std.Vec.drain_with(move crew, { move t => std.tasks.Task.join_ok(move t) })
+                Traces.send()
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("stopped")
+}

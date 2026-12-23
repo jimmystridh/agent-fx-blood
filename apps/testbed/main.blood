@@ -1,0 +1,137 @@
+namespace testbed
+
+/// Tools that go wrong in every way the server has to survive.
+@derive(agent.Tools)
+shareable service Trouble {
+    /// Waits, then writes a line to the file, so tests can count how often it ran.
+    fn note(path: str, line: str, wait_ms: i64) -> str
+
+    /// Like note, but safe to repeat.
+    @agent.tool(safe_to_retry: true)
+    fn note_safely(path: str, line: str, wait_ms: i64) -> str
+
+    /// Crashes the process.
+    fn crash() -> str
+
+    /// Never returns.
+    fn hang() -> str
+
+    /// Writes something else than events to standard output.
+    fn babble() -> str
+
+    /// Says who is asking.
+    fn whoami() -> str
+}
+
+fn write_note(path: str, line: str, wait_ms: i64) -> str needs { std.sys.Clock, std.sys.Fs } {
+    std.sys.Clock.sleep(std.time.millis(wait_ms))
+    let before = std.sys.Fs.read_text(path) ?? ""
+    let written = try std.sys.write_text(path, "$before$line\n")
+    if written.is_ok() { "noted" } else { "failed" }
+}
+
+layer Trouble.Live(caller: agent.server.Caller): Trouble needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    fn note(path: str, line: str, wait_ms: i64) -> str { write_note(path, line, wait_ms) }
+    fn note_safely(path: str, line: str, wait_ms: i64) -> str { write_note(path, line, wait_ms) }
+    fn crash() -> str {
+        let none: Vec<str> = []
+        none[none.len() + 3].clone()
+    }
+    fn hang() -> str {
+        while true { std.sys.Clock.sleep(std.time.millis(1000)) }
+        ""
+    }
+    fn babble() -> str {
+        std.sys.Stdio.write_out("hello from a print statement\n") ?? ()
+        "ok"
+    }
+    fn whoami() -> str { "${caller.id} ${caller.email}" }
+}
+
+@derive(std.Json, agent.Schema)
+struct Plan { questions: Vec<str> }
+
+/// Plans, asks an agent about every question, and answers with what they found.
+fn flow(history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome needs { agent.Model, agent.Toolbox, agent.Events, std.tasks.Tasks } fails { agent.RunError } {
+    let config = agent.Config { model: "mock" }
+    provide { agent.Steps.Of(progress) } {
+        let plan: Plan = agent.ask_for("plan", config, progress.question())?
+        let found = agent.ask_each("look", config, plan.questions)
+        let notes = agent.step<Vec<str>>("gather", { =>
+            let all: Vec<str> = []
+            for f in found { all.push(match f { .Ok(text) => text.trim(), .Err(_) => "nothing" }) }
+            all
+        })?
+        agent.resume(agent.Config { model: "mock", system: std.text.join(notes, " | ") }, history, progress)?
+    }
+}
+
+const PROVIDERS: Vec<str> = ["claude", "claude-direct", "responses", "azure"]
+
+@derive(std.Json, agent.Schema, std.Copy)
+struct Count { count: u64 }
+
+/// Answers as usual, except that "How many?" gets a number in a step of its own.
+fn talk(config: agent.Config, history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome
+    needs { agent.Model, agent.Toolbox, agent.Events, std.tasks.Tasks } fails { agent.RunError }
+{
+    if progress.question() != "How many?" { return agent.resume(config, history, progress)? }
+    provide { agent.Steps.Of(progress) } {
+        let _: Count = agent.ask_for("count", config, "How many?")?
+        agent.Outcome { text: "", stop: .EndTurn, added: [], usage: agent.Usage {}, turns: 0 }
+    }
+}
+
+/// The same agent on every model provider, against stand-ins under `PROVIDERS_URL`.
+fn on_provider(name: str, url: str, history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome
+    needs { agent.Toolbox, agent.Events, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.RunError }
+{
+    let config = agent.Config { model: "test-model", system: "Be \"brief\".", effort: .Some(.low) }
+    match name {
+        "claude" => provide { agent.models.Credentials.Fixed("google-token"), agent.Model.ClaudeOnGoogle("$url/google/publishers/anthropic/models") } { talk(config, history, progress)? }
+        "claude-direct" => provide { agent.models.Credentials.AddedByProxy, agent.Model.Claude("$url/anthropic/v1/messages") } { talk(config, history, progress)? }
+        "responses" => provide { agent.models.Credentials.AddedByProxy, agent.Model.OpenAiResponses("$url/openai/v1/responses") } { talk(config, history, progress)? }
+        _ => {
+            let app = agent.models.EntraApp { login_url: "$url/entra", tenant: "tenant-1", client: "client-1", identity_url: "$url/metadata/identity" }
+            provide { agent.models.Credentials.Entra(app), agent.Model.OpenAiResponses("$url/azure/openai/v1/responses") } { talk(config, history, progress)? }
+        }
+    }
+}
+
+/// An MCP server to try, as JSON: `tests/mcp_tests.py` passes it in `MCP_SERVER`.
+@derive(std.Json)
+struct Tried { url: str = "", command: Vec<str> = [], only: Vec<str> = [], cache_folder: str, start_ms: u64 = 15000, call_ms: u64 = 60000 }
+
+fn Tried.server(t: Tried) -> agent.mcp.Server {
+    let reach = if t.command.is_empty() { agent.mcp.Reach.Address { url: t.url.clone() } } else { agent.mcp.Reach.Program { command: t.command[0].clone(), args: t.command.slice(1, t.command.len()), env: [("GIVEN", "yes")] } }
+    agent.mcp.Server { name: "tried", reach, only: t.only.clone(), cache_folder: t.cache_folder.clone(), start_ms: t.start_ms, call_ms: t.call_ms }
+}
+
+layer TestAgents(providers_url: str, tried: str): agent.server.Agents
+    needs { agent.Model, agent.Events, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, http.HostLookup }
+{
+    fn list() -> Vec<agent.server.AgentInfo> { [agent.server.AgentInfo { name: "trouble", about: "Uses tools that go wrong" }, agent.server.AgentInfo { name: "flow", about: "Plans, looks things up and sums up" }] }
+    fn run(name: str, caller: agent.server.Caller, history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome fails { agent.RunError } {
+        if name == "mcp" {
+            let server = std.json.decode<Tried>(tried) catch { std.json.Bad { .. } => fail .UnknownAgent { name: "mcp without MCP_SERVER" } }
+            return provide { agent.Toolbox.Empty, agent.Toolbox.Mcp(server.server()) } { agent.resume(agent.Config { model: "mock" }, history, progress)? }
+        }
+        provide { Trouble.Live(caller), agent.Toolbox.Empty, Trouble.Tools } {
+            if PROVIDERS.contains(name) { return on_provider(name, providers_url, history, progress)? }
+            if name == "flow" { return flow(history, progress)? }
+            if name != "trouble" { fail .UnknownAgent { name: name.clone() } }
+            agent.resume(agent.Config { model: "mock" }, history, progress)?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let url = std.sys.Env.var("MODEL_URL") ?? ""
+        let providers_url = std.sys.Env.var("PROVIDERS_URL") ?? ""
+        let tried = std.sys.Env.var("MCP_SERVER") ?? ""
+        provide { http.DnsLookup, agent.Events.ToServer, agent.models.Credentials.Fixed("test"), agent.Model.OpenAiChat(url), agent.Model.Retry(agent.RetryPolicy {}), TestAgents(providers_url, tried) } {
+            agent.server.run_app()
+        }
+    }
+}

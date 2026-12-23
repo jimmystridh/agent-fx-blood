@@ -1,0 +1,87 @@
+namespace agent.mcp
+
+@derive(std.Json)
+struct Kept { at_ms: u64, era: Era, tools: Vec<Tool> }
+
+const MOST_PAGES: u64 = 20
+
+fn kept_path(server: Server) -> str {
+    let about = match server.reach {
+        .Address { url } => url.clone()
+        .Program { command, args, .. } => "$command ${std.text.join(args, " ")}"
+    }
+    let hash = std.hash.blake3(std.bytes.of_str("${server.name}\n$about"))
+    let name = ""
+    for b in hash[0..12] { name.push(std.text.show(b.to_u64() + 256)) }
+    "${server.cache_folder}/$name.json"
+}
+
+fn read_kept(server: Server) -> Option<Kept> needs { std.sys.Fs } {
+    let kept: Option<Kept> = try { std.json.decode<Kept>(std.sys.Fs.read_text(kept_path(server))?)? }
+    kept
+}
+
+/// Other workers may read the file at any moment, so it is replaced in one step.
+fn keep(server: Server, kept: Kept) needs { std.sys.Fs, std.sys.Process } {
+    let path = kept_path(server)
+    let part = "$path.${std.sys.Process.pid()}"
+    let _: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(server.cache_folder)?
+        std.sys.write_text(part, std.json.encode(kept))?
+        std.sys.Fs.rename(part, path)?
+    }
+}
+
+fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
+
+/// The server's tools, from this run, an earlier one or the server itself.
+fn tools_of(mut l: Link, server: Server) -> Vec<Tool>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup }
+{
+    if l.tools is .Some(known) { return known.clone() }
+    if server.reach is .Address { url } && url.is_empty() { return [] }
+    let kept = read_kept(server)
+    let now = wall_ms()
+    if kept is .Some(k) {
+        l.remembered = .Some(k.era)
+        if now < k.at_ms + server.cache_ms { l.tools = .Some(k.tools.clone()); return k.tools.clone() }
+    }
+    let listed = try list(mut l, server)
+    let tools = match listed {
+        .Ok(fresh) => {
+            keep(server, Kept { at_ms: now, era: l.era ?? .Legacy, tools: fresh.clone() })
+            fresh.clone()
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("MCP server ${server.name}: could not list its tools. ${e.why}")
+            if kept is .Some(k) { k.tools.clone() } else { [] }
+        }
+    }
+    l.tools = .Some(tools.clone())
+    tools
+}
+
+fn list(mut l: Link, server: Server) -> Vec<Tool>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.ToolError }
+{
+    let tools: Vec<Tool> = []
+    let cursor = ""
+    for _ in 0..MOST_PAGES {
+        let fields = if cursor.is_empty() { "" } else { "\"cursor\":${quoted(cursor)}" }
+        let page = match ask(mut l, server, Ask { method: "tools/list", fields }, server.start_ms)? {
+            .Result { value } => value.clone()
+            .Refused { message, .. } => fail agent.ToolError { why: message.clone() }
+        }
+        if page.get_view("tools") is .Some(listed) {
+            for i in 0..listed.len() {
+                if listed.at_view(i) is .Some(t) && read_tool(t.to_owned(), server.name) is .Some(tool) {
+                    let wanted = server.only.is_empty() || server.only.contains(tool.name)
+                    if wanted && !tools.any({ known => known.offered == tool.offered }) { tools.push(tool.clone()) }
+                }
+            }
+        }
+        cursor = text_at(page, "nextCursor")
+        if cursor.is_empty() { break }
+    }
+    tools
+}

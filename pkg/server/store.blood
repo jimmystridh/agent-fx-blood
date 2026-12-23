@@ -1,0 +1,261 @@
+namespace agent.server
+
+const SCHEMA: str = """
+SELECT pg_advisory_xact_lock(7203942);
+CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, owner TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, agent TEXT NOT NULL, owner_email TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued', epoch BIGINT NOT NULL DEFAULT 0, lease_until TIMESTAMPTZ NOT NULL DEFAULT now(), takeovers BIGINT NOT NULL DEFAULT 0,
+  cancel BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_run ON runs(session) WHERE status IN ('queued', 'running');
+CREATE INDEX IF NOT EXISTS runs_of_session ON runs(session, created_at);
+CREATE INDEX IF NOT EXISTS waiting_runs ON runs(lease_until) WHERE status IN ('queued', 'running');
+CREATE TABLE IF NOT EXISTS events(run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, seq BIGINT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run, seq));
+"""
+
+const LEASE_SECONDS: i64 = 20
+const LEASE_MS: u64 = 20000
+const MOST_QUEUED: i64 = 1000
+
+@derive(sql.Row, std.Eq, std.Show)
+struct Saved { seq: i64, kind: str, body: str }
+
+@derive(sql.Row)
+struct Claim { epoch: i64, takeovers: i64, cancel: bool, session: str, agent: str, owner: str, owner_email: str }
+
+@derive(std.Copy)
+enum Created { Queued, NoSession, Busy, Full }
+
+fn new_id() -> str needs { std.sys.Random } fails { sql.Error } {
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail sql.Error.Internal }
+    std.enc.hex_str(bytes)
+}
+
+fn create_session(id: str, owner: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO sessions(id, owner) VALUES(?, ?)", [sql.text(id), sql.text(owner)])?
+}
+
+/// Queues a run with the user's message as its first event, if the session is theirs and idle.
+fn create_run(id: str, session: str, caller: Caller, agent: str, message: str) -> Created needs { sql.Db } fails { sql.Error } {
+    if sql.scalar<i64>("SELECT count(*) FROM runs WHERE status = 'queued'", [])? >= MOST_QUEUED { return .Full }
+    let added = try sql.exec(
+        "WITH r AS (INSERT INTO runs(id, session, agent, owner_email) SELECT ?, id, ?, ? FROM sessions WHERE id = ? AND owner = ? RETURNING id) INSERT INTO events(run, seq, kind, body) SELECT id, 1, 'message', ? FROM r",
+        [sql.text(id), sql.text(agent), sql.text(caller.email), sql.text(session), sql.text(caller.id), sql.text(message)],
+    )
+    match added {
+        .Ok(1) => .Queued
+        .Ok(_) => .NoSession
+        .Err(.UniqueViolation) => .Busy
+        .Err(e) => fail e
+    }
+}
+
+/// Takes a queued run, or one whose instance stopped renewing its lease.
+fn claim(run: str) -> Option<Claim> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<Claim>(
+        "UPDATE runs r SET status = 'running', epoch = epoch + 1, takeovers = takeovers + CASE WHEN status = 'running' THEN 1 ELSE 0 END, lease_until = now() + ? * interval '1 second' FROM sessions s WHERE r.id = ? AND s.id = r.session AND (status = 'queued' OR (status = 'running' AND lease_until < now())) RETURNING epoch, takeovers, cancel, r.session, agent, s.owner, owner_email",
+        [sql.int(LEASE_SECONDS), sql.text(run)],
+    )?
+    rows.get_cloned(0)
+}
+
+fn claimable(limit: u64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<RunId>("SELECT id FROM runs WHERE status = 'queued' OR (status = 'running' AND lease_until < now()) ORDER BY created_at LIMIT ?", [sql.int(limit.to_i64())])?
+    let ids: Vec<str> = []
+    for r in rows { ids.push(r.id.clone()) }
+    ids
+}
+
+@derive(sql.Row)
+struct RunId { id: str }
+
+/// Whether the run was cancelled, or nothing if another instance has it now.
+fn renew(run: str, epoch: i64) -> Option<bool> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<bool>(
+        "UPDATE runs SET lease_until = now() + ? * interval '1 second' WHERE id = ? AND epoch = ? AND status = 'running' RETURNING cancel",
+        [sql.int(LEASE_SECONDS), sql.text(run), sql.int(epoch)],
+    )?
+}
+
+fn holds(run: str, epoch: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM runs WHERE id = ? AND epoch = ? AND status = 'running'", [sql.text(run), sql.int(epoch)])? == 1
+}
+
+/// False if another instance has the run now, in which case nothing is written. May be repeated if
+/// it isn't known whether it worked.
+fn append(run: str, epoch: i64, event: Saved) -> bool needs { sql.Db } fails { sql.Error } {
+    let added = sql.exec(
+        "INSERT INTO events(run, seq, kind, body) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND epoch = ? AND status = 'running' FOR SHARE ON CONFLICT (run, seq) DO NOTHING",
+        [sql.int(event.seq), sql.text(event.kind), sql.text(event.body), sql.text(run), sql.int(epoch)],
+    )? == 1
+    added || holds(run, epoch)?
+}
+
+/// Like [[append]], for the run's last event.
+fn close_run(run: str, epoch: i64, status: str, event: Saved) -> bool needs { sql.Db } fails { sql.Error } {
+    let closed = sql.exec(
+        "WITH done AS (UPDATE runs SET status = ? WHERE id = ? AND epoch = ? AND status = 'running' RETURNING id) INSERT INTO events(run, seq, kind, body) SELECT id, ?, ?, ? FROM done",
+        [sql.text(status), sql.text(run), sql.int(epoch), sql.int(event.seq), sql.text(event.kind), sql.text(event.body)],
+    )? == 1
+    closed || sql.scalar<i64>("SELECT count(*) FROM events e JOIN runs r ON r.id = e.run WHERE e.run = ? AND e.seq = ? AND e.kind = ? AND r.epoch = ?", [sql.text(run), sql.int(event.seq), sql.text(event.kind), sql.int(epoch)])? == 1
+}
+
+fn give_back(run: str, epoch: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE runs SET status = 'queued' WHERE id = ? AND epoch = ? AND status = 'running'", [sql.text(run), sql.int(epoch)])?
+}
+
+fn request_cancel(run: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.exec("UPDATE runs SET cancel = true FROM sessions s WHERE runs.id = ? AND s.id = runs.session AND s.owner = ? AND status IN ('queued', 'running')", [sql.text(run), sql.text(owner)])? == 1
+}
+
+fn events_after(run: str, seq: i64) -> Vec<Saved> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Saved>("SELECT seq, kind, body FROM events WHERE run = ? AND seq > ? ORDER BY seq", [sql.text(run), sql.int(seq)])?
+}
+
+/// The run's status, if it belongs to `owner`.
+fn status_of(run: str, owner: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT status FROM runs r JOIN sessions s ON s.id = r.session WHERE r.id = ? AND s.owner = ?", [sql.text(run), sql.text(owner)])?
+}
+
+fn session_exists(session: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM sessions WHERE id = ? AND owner = ?", [sql.text(session), sql.text(owner)])? == 1
+}
+
+fn active_run(session: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT id FROM runs WHERE session = ? AND status IN ('queued', 'running')", [sql.text(session)])?
+}
+
+@derive(sql.Row)
+struct SavedMessage { run: str, body: str }
+
+/// Messages of every run in the session but `except`, oldest first. Runs that stopped in the middle
+/// of a tool call lose that last request, since models refuse a call without a result.
+fn history(session: str, except: str) -> Vec<agent.Message> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<SavedMessage>(
+        "SELECT e.run, e.body FROM events e JOIN runs r ON r.id = e.run WHERE r.session = ? AND r.id <> ? AND e.kind = 'message' ORDER BY r.created_at, r.id, e.seq",
+        [sql.text(session), sql.text(except)],
+    )?
+    let messages: Vec<agent.Message> = []
+    for i in 0..rows.len() {
+        let m = body_as<agent.Message>(rows[i].body)?
+        let ends_run = i + 1 == rows.len() || rows[i + 1].run != rows[i].run
+        if !(ends_run && m.role is .assistant && calls_tools(m)) { messages.push(move m) }
+    }
+    messages
+}
+
+fn calls_tools(m: agent.Message) -> bool { m.parts.any({ p => p is .ToolCall { .. } }) }
+
+fn body_as<T: std.Json>(body: str) -> T fails { sql.Error } {
+    try { std.json.decode<T>(body)? } catch { std.json.Bad { .. } => fail sql.Error.Decode }
+}
+
+/// How far a run got, from its saved events.
+fn progress(events: Vec<Saved>) -> agent.Progress fails { sql.Error } {
+    let own = agent.StepProgress { step: "" }
+    let steps: Vec<agent.StepProgress> = []
+    for e in events {
+        if e.kind == "run.stopped" {
+            own.turns_forgiven = agent.turns_in(own.added)
+            for s in mut steps { s.turns_forgiven = agent.turns_in(s.added) }
+            continue
+        }
+        if !e.kind.starts_with("step.") { take_in(mut own, e.kind, e.body)?; continue }
+        let b = body_as<StepBody>(e.body)?
+        let at = steps.find_index({ s => s.step == b.step }) ?? steps.len()
+        if at == steps.len() { steps.push(agent.StepProgress { step: b.step.clone() }) }
+        if e.kind == "step.finished" { steps[at].result = b.result.clone() }
+        if b.data is .Some(data) {
+            let s = steps[at].clone()
+            take_in(mut s, e.kind[5..e.kind.len()].clone(), data.encode())?
+            steps[at] = s
+        }
+    }
+    agent.Progress { added: own.added.clone(), started: own.started.clone(), results: own.results.clone(), turns_forgiven: own.turns_forgiven, steps }
+}
+
+fn take_in(mut p: agent.StepProgress, kind: str, body: str) fails { sql.Error } {
+    match kind {
+        "message" => {
+            p.added.push(body_as<agent.Message>(body)?)
+            p.started.clear()
+            p.results.clear()
+        }
+        "tool.started" => p.started.push(body_as<StartedBody>(body)?.id.clone()),
+        "tool.finished" => {
+            let t = body_as<ResultBody>(body)?
+            p.results.push(.ToolResult { id: t.id.clone(), content: t.content.clone(), is_error: t.is_error })
+        }
+        _ => {}
+    }
+}
+
+/// Queues a run that failed or was stopped once more, if nothing has been asked since. It goes on
+/// from where it was. Returns the ID of its last event.
+fn resume_run(run: str, owner: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<i64>(
+        "WITH again AS (UPDATE runs r SET status = 'queued', cancel = false, takeovers = 0 FROM sessions s WHERE r.id = ? AND s.id = r.session AND s.owner = ? AND r.status IN ('failed', 'cancelled') AND NOT EXISTS (SELECT 1 FROM runs later WHERE later.session = r.session AND later.created_at > r.created_at) RETURNING r.id), undone AS (UPDATE events SET kind = 'run.stopped' WHERE run IN (SELECT id FROM again) AND kind = 'run.finished') SELECT (SELECT max(seq) FROM events WHERE run = again.id) FROM again",
+        [sql.text(run), sql.text(owner)],
+    )?
+}
+
+@derive(sql.Row)
+struct Listed { id: str, updated_ms: i64, question: str }
+
+/// The owner's latest conversations, newest first, each with the message it began with.
+fn conversations(owner: str) -> Vec<Listed> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Listed>(
+        "SELECT s.id, (extract(epoch FROM r.latest) * 1000)::bigint AS updated_ms, e.body AS question FROM sessions s JOIN LATERAL (SELECT max(created_at) AS latest, (array_agg(id ORDER BY created_at))[1] AS first FROM runs WHERE session = s.id) r ON r.first IS NOT NULL JOIN events e ON e.run = r.first AND e.seq = 1 WHERE s.owner = ? ORDER BY r.latest DESC LIMIT 100",
+        [sql.text(owner)],
+    )?
+}
+
+fn delete_session(session: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM sessions WHERE id = ? AND owner = ?", [sql.text(session), sql.text(owner)])? == 1
+}
+
+/// Deletes conversations that nobody has written in for `days`, a few at a time.
+fn forget_older_than(days: u64) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "DELETE FROM sessions WHERE id IN (SELECT s.id FROM sessions s WHERE s.created_at < now() - ? * interval '1 day' AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.session = s.id AND (r.created_at >= now() - ? * interval '1 day' OR r.status IN ('queued', 'running'))) LIMIT 500)",
+        [sql.int(days.to_i64()), sql.int(days.to_i64())],
+    )?.to_u64()
+}
+
+@derive(sql.Row)
+struct PastRun { id: str, agent: str, status: str, has_earlier: bool }
+
+fn PastRun.has_ended(r: PastRun) -> bool { r.status != "queued" && r.status != "running" }
+
+@derive(sql.Row)
+struct PastEvent { run: str, seq: i64, kind: str, body: str }
+
+const PAGE_BYTES: i64 = 4194304
+
+/// The session's runs before the run `before`, or its latest if that is empty: as many as make up
+/// a page, and at least one. Oldest first.
+fn runs_of(session: str, before: str) -> Vec<PastRun> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<PastRun>(
+        "WITH sized AS (SELECT r.id, r.agent, r.status, r.created_at, coalesce((SELECT sum(length(body)) FROM events WHERE run = r.id), 0) AS size FROM runs r WHERE r.session = ? AND (?::text = '' OR (r.created_at, r.id) < (SELECT b.created_at, b.id FROM runs b WHERE b.id = ? AND b.session = r.session))), placed AS (SELECT *, sum(size) OVER (ORDER BY created_at DESC, id DESC) - size AS newer, row_number() OVER (ORDER BY created_at, id) > 1 AS has_earlier FROM sized) SELECT id, agent, status, has_earlier FROM placed WHERE newer < ? ORDER BY created_at, id",
+        [sql.text(session), sql.text(before), sql.text(before), sql.int(PAGE_BYTES)],
+    )?
+}
+
+/// Saved events of those of `runs` that have ended. Pieces of text are left out where the whole
+/// message is there, and tools' results where they are repeated for the model.
+fn past_events(runs: Vec<PastRun>) -> Vec<PastEvent> needs { sql.Db } fails { sql.Error } {
+    let all: Vec<PastEvent> = []
+    for r in runs {
+        if !r.has_ended() { continue }
+        let events = sql.query_as<PastEvent>("SELECT run, seq, kind, body FROM events WHERE run = ? AND NOT (kind = 'text.delta' AND ? = 'completed') AND NOT (kind = 'message' AND body LIKE '{\"role\":\"tool\"%') AND NOT (kind = 'step.message' AND body LIKE '{\"step\":%,\"data\":{\"role\":\"tool\"%') ORDER BY seq", [sql.text(r.id), sql.text(r.status)])?
+        for e in events { all.push(e.clone()) }
+    }
+    all
+}
+
+fn last_seq(run: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT coalesce(max(seq), 0) FROM events WHERE run = ?", [sql.text(run)])?
+}
+
+fn run_exists(run: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM runs WHERE id = ?", [sql.text(run)])? == 1
+}

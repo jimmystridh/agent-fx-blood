@@ -1,0 +1,72 @@
+namespace agent.models_tests
+
+// Written from OpenAI's published event types, not recorded.
+fn response_calls() -> Vec<str> { [
+    r#"{"type": "response.created", "sequence_number": 0, "response": {"id": "resp_1", "status": "in_progress"}}"#
+    r#"{"type": "response.output_item.done", "sequence_number": 3, "output_index": 0, "item": {"id": "rs_1", "type": "reasoning", "summary": [], "encrypted_content": "enc+/=="}}"#
+    r#"{"type": "response.output_item.added", "sequence_number": 4, "output_index": 1, "item": {"id": "fc_1", "type": "function_call", "status": "in_progress", "call_id": "call_1", "name": "t", "arguments": ""}}"#
+    r#"{"type": "response.function_call_arguments.delta", "sequence_number": 5, "output_index": 1, "item_id": "fc_1", "delta": "{\"x\":1}"}"#
+    r#"{"type": "response.output_item.done", "sequence_number": 6, "output_index": 1, "item": {"id": "fc_1", "type": "function_call", "status": "completed", "call_id": "call_1", "name": "t", "arguments": "{\"x\":1}"}}"#
+    r#"{"type": "response.completed", "sequence_number": 7, "response": {"id": "resp_1", "status": "completed", "usage": {"input_tokens": 50, "input_tokens_details": {"cached_tokens": 20, "cache_write_tokens": 0}, "output_tokens": 30, "output_tokens_details": {"reasoning_tokens": 12}, "total_tokens": 80}}}"#
+] }
+
+fn response_answer() -> Vec<str> { [
+    r#"{"type": "response.output_text.delta", "sequence_number": 1, "output_index": 0, "content_index": 0, "item_id": "msg_1", "delta": "Hello ", "logprobs": []}"#
+    r#"{"type": "response.output_text.delta", "sequence_number": 2, "output_index": 0, "content_index": 0, "item_id": "msg_1", "delta": "there", "logprobs": []}"#
+    r#"{"type": "response.output_item.done", "sequence_number": 3, "output_index": 0, "item": {"id": "msg_1", "type": "message", "role": "assistant", "status": "completed", "phase": "final_answer", "content": [{"type": "output_text", "text": "Hello there", "annotations": [], "logprobs": []}]}}"#
+    r#"{"type": "response.completed", "sequence_number": 4, "response": {"id": "resp_2", "status": "completed", "usage": {"input_tokens": 50, "input_tokens_details": {"cached_tokens": 20, "cache_write_tokens": 0}, "output_tokens": 30, "output_tokens_details": {"reasoning_tokens": 12}, "total_tokens": 80}}}"#
+] }
+
+fn read_response(events: Vec<str>) -> agent.models.ResponseReply fails { std.json.Bad } {
+    let a = agent.models.ResponseReply {}
+    for e in events { let _ = a.add(std.json.Value.parse(e)?) }
+    a
+}
+
+fn response_input(messages: Vec<agent.Message>) -> std.json.Value fails { std.json.Bad, NotFound } {
+    let r = agent.Request { model: "gpt", system: "Be brief.", messages: messages.clone(), tools: [], max_output_tokens: 100 }
+    std.json.Value.parse(agent.models.responses_body(r))?.get("input")?
+}
+
+test "tool calls and usage are read from a Responses stream" {
+    let reply = read_response(response_calls())?.finish()?
+    assert reply.stop is .ToolUse && reply.usage == agent.Usage { input_tokens: 50, output_tokens: 30, cached_input_tokens: 20 }
+    assert reply.parts.len() == 2
+    assert reply.parts[1] == agent.Part.ToolCall { id: "call_1", name: "t", args: r#"{"x":1}"# }
+}
+
+test "text from a Responses stream arrives piece by piece" {
+    let a = agent.models.ResponseReply {}
+    let text = ""
+    for e in response_answer() { let (_, piece) = a.add(std.json.Value.parse(e)?); text.push(piece) }
+    let reply = a.finish()?
+    assert text == "Hello there" && agent.Message { role: .assistant, parts: reply.parts }.text() == text && reply.stop is .EndTurn
+}
+
+test "a stored reply goes back to OpenAI item by item, exactly as it came" {
+    let reply = read_response(response_calls())?.finish()?
+    let message: agent.Message = std.json.decode(std.json.encode(agent.Message { role: .assistant, parts: reply.parts }))?
+    let input = response_input([agent.Message.user("hi"), message, agent.Message { role: .tool, parts: [agent.Part.ToolResult { id: "call_1", content: "ok", is_error: false }] }])?
+    assert input.len() == 4
+    assert input.at(1)?.get("encrypted_content")?.as_str() == .Some("enc+/==")
+    assert input.at(2)?.get("id")?.as_str() == .Some("fc_1") && input.at(2)?.get("call_id")?.as_str() == .Some("call_1")
+    assert input.at(3)?.get("type")?.as_str() == .Some("function_call_output")
+}
+
+test "a conversation from another provider is readable for OpenAI" {
+    let input = response_input([agent.Message { role: .assistant, parts: [agent.Part.Opaque { provider: "anthropic", json: "{}" }, agent.Part.Text { text: "a" }, agent.Part.ToolCall { id: "c", name: "t", args: "{}" }] }])?
+    assert input.len() == 2
+    assert input.at(0)?.get("role")?.as_str() == .Some("assistant") && input.at(1)?.get("type")?.as_str() == .Some("function_call")
+}
+
+test "Responses failures become errors the agent can act on" {
+    let a = agent.models.ResponseReply {}
+    let (failed, _) = a.add(std.json.Value.parse(r#"{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"slow down"}}}"#)?)
+    assert failed == agent.models.Step.Failed { error: .RateLimited { retry_after_ms: .None } }
+    let (error, _) = a.add(std.json.Value.parse(r#"{"type":"error","code":"server_error","message":"oops","sequence_number":1}"#)?)
+    assert error == agent.models.Step.Failed { error: .Overloaded }
+    let cut = read_response([r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#])?.finish()?
+    assert cut.stop is .MaxTokens
+    let r = try read_response([response_answer()[0].clone()])?.finish()
+    assert r is .Err(e) && e is .Transport { .. }
+}

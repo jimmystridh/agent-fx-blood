@@ -1,0 +1,255 @@
+namespace agent.run_tests
+
+@derive(agent.Tools)
+shareable service Weather {
+    /// Current temperature in a city.
+    fn current(city: str) -> str fails { agent.ToolError }
+}
+
+@derive(agent.Tools)
+shareable service Sums {
+    /// Adds two whole numbers.
+    fn add(a: u64, b: u64) -> u64
+}
+
+layer Weather.Fixed: Weather {
+    fn current(city: str) -> str fails { agent.ToolError } {
+        if city != "Oslo" { fail agent.ToolError { why: "no station in $city" } }
+        "21 C"
+    }
+}
+
+layer Sums.Live: Sums { fn add(a: u64, b: u64) -> u64 { a + b } }
+
+/// The same tool name as `Sums`.
+layer Clash: agent.Toolbox needs { agent.Toolbox } {
+    fn specs() -> Vec<agent.ToolSpec> { let v = agent.Toolbox.specs(); v.push(agent.ToolSpec { name: "add", description: "again", schema: "{}" }); v }
+    ..
+}
+
+bundle Tools = { std.tasks.PoolTasks, Weather.Fixed, Sums.Live, agent.Toolbox.Empty, Weather.Tools, Sums.Tools }
+
+const CONFIG_MODEL: str = "test-model"
+fn config() -> agent.Config { agent.Config { model: CONFIG_MODEL, system: "Be brief." } }
+
+fn result_of(m: agent.Message) -> (str, bool) {
+    if m.parts.len() == 1 && m.parts[0] is .ToolResult { content, is_error, .. } { return (content.clone(), is_error) }
+    ("not a tool result", false)
+}
+
+test "a scripted agent uses two toolboxes" {
+    provide { Tools, agent.Events.Record, agent.Model.Script([
+        .use_tool("1", "current", r#"{"city":"Oslo"}"#),
+        .use_tool("2", "add", r#"{"a":21,"b":2}"#),
+        .say("It will be 23 C.")
+    ]) } {
+        let out = agent.run(config(), [], "How warm will Oslo be if it rises 2 degrees?")?
+        assert out.text == "It will be 23 C."
+        assert out.turns == 3
+        assert out.usage == agent.Usage { input_tokens: 30, output_tokens: 15 }
+        assert out.added.len() == 6
+        assert result_of(out.added[2]) == ("21 C", false)
+        assert result_of(out.added[4]) == ("23", false)
+
+        let asked = agent.Script.requests()
+        assert asked.len() == 3
+        assert asked[0].system == "Be brief." && asked[0].model == CONFIG_MODEL && asked[0].tools.len() == 2
+        assert asked[2].messages == out.added.slice(0, 5)
+    }
+}
+
+test "events follow the run in order" {
+    provide { Tools, agent.Events.Record, agent.Model.Script([.use_tool("1", "add", r#"{"a":1,"b":1}"#), .say("2")]) } {
+        let _ = agent.run(config(), [], "1+1?")?
+        let kinds: Vec<str> = []
+        for e in agent.Recorded.events("") {
+            kinds.push(match e {
+                .TextDelta { .. } => "text"
+                .ToolStarted { .. } => "start"
+                .ToolFinished { .. } => "finish"
+                .MessageAdded { message } => std.json.encode(message.role).replace("\"", "")
+                .ModelAsked { model, .. } => model.clone()
+                .TokensUsed { .. } => "usage"
+                .StepStarted { .. } | .StepFinished { .. } | .StepFailed { .. } => "step"
+            })
+        }
+        assert std.text.join(kinds, " ") == "user $CONFIG_MODEL usage assistant start finish tool $CONFIG_MODEL text usage assistant"
+    }
+}
+
+test "history is sent but not returned as new" {
+    provide { Tools, agent.Events.Ignore, agent.Model.Script([.say("Hello again.")]) } {
+        let out = agent.run(config(), [agent.Message.user("Hi"), agent.Message { role: .assistant, parts: [.Text { text: "Hello." }] }], "Hi again")?
+        assert out.added.len() == 2 && out.added[0] == agent.Message.user("Hi again")
+        assert agent.Script.requests()[0].messages.len() == 3
+    }
+}
+
+test "a failing or unknown tool is reported to the model, and the run goes on" {
+    provide { Tools, agent.Events.Ignore, agent.Model.Script([
+        .use_tool("1", "current", r#"{"city":"Atlantis"}"#),
+        .use_tool("2", "teleport", "{}"),
+        .say("Sorry.")
+    ]) } {
+        let out = agent.run(config(), [], "Weather in Atlantis?")?
+        assert result_of(out.added[2]) == ("no station in Atlantis", true)
+        assert result_of(out.added[4]) == ("unknown tool teleport", true)
+        assert out.text == "Sorry."
+    }
+}
+
+test "several tool calls in one reply give one message with all results" {
+    let both = agent.Reply { stop: .ToolUse, parts: [
+        .Text { text: "Checking." }
+        .ToolCall { id: "a", name: "add", args: r#"{"a":1,"b":2}"# }
+        .ToolCall { id: "b", name: "add", args: r#"{"a":3,"b":4}"# }
+    ] }
+    provide { Tools, agent.Events.Ignore, agent.Model.Script([.Reply { reply: both }, .say("3 and 7")]) } {
+        let out = agent.run(config(), [], "Sums")?
+        assert out.added[2].parts == [
+            agent.Part.ToolResult { id: "a", content: "3", is_error: false },
+            agent.Part.ToolResult { id: "b", content: "7", is_error: false },
+        ]
+    }
+}
+
+test "the turn limit stops an endless loop" {
+    provide { Tools, agent.Events.Ignore, agent.Model.Script([.use_tool("1", "add", "{}"), .use_tool("2", "add", "{}"), .say("never")]) } {
+        let r = try agent.run(agent.Config { model: "m", max_turns: 2 }, [], "loop")
+        assert r is .Err(e) && e == agent.RunError.TooManyTurns { limit: 2 }
+    }
+}
+
+test "a tool call that was cut off is never run" {
+    let cut = agent.Reply { stop: .MaxTokens, parts: [.ToolCall { id: "1", name: "add", args: r#"{"a":1,"# }] }
+    provide { Tools, agent.Events.Record, agent.Model.Script([.Reply { reply: cut }]) } {
+        let r = try agent.run(config(), [], "1+?")
+        assert r is .Err(e) && e == agent.RunError.CutOff
+        assert !agent.Recorded.events("").any({ e => e is .ToolStarted { .. } })
+    }
+}
+
+test "two tools with one name are refused before the model is asked" {
+    provide { Tools, Clash, agent.Events.Ignore, agent.Model.Script([.say("hi")]) } {
+        let r = try agent.run(config(), [], "hi")
+        assert r is .Err(e) && e == agent.RunError.DuplicateTool { name: "add" }
+        assert agent.Script.requests().is_empty()
+    }
+}
+
+fn ask(topic: str) -> str needs { std.tasks.Tasks, agent.Model, agent.Toolbox, agent.Events } fails { agent.RunError } {
+    agent.run(config(), [], topic)?.text.clone()
+}
+
+test "parallel agents share one model" {
+    provide { Tools, agent.Events.Record, agent.Model.Script([.say("same"), .say("same")]) } {
+        let (a, b) = all { ask("one")?, ask("two")? }
+        assert a == "same" && b == "same"
+        assert agent.Script.requests().len() == 2
+    }
+}
+
+test "the stored form of a message stays the same" {
+    let m = agent.Message { role: .assistant, parts: [
+        .Text { text: "Hi" }
+        .ToolCall { id: "1", name: "add", args: "{}" }
+        .ToolResult { id: "1", content: "3", is_error: false }
+        .Opaque { provider: "anthropic", json: "{}" }
+    ] }
+    let stored = r#"{"role":"assistant","parts":[{"Text":{"text":"Hi"}},{"ToolCall":{"id":"1","name":"add","args":"{}"}},{"ToolResult":{"id":"1","content":"3","is_error":false}},{"Opaque":{"provider":"anthropic","json":"{}"}}]}"#
+    assert std.json.encode(m) == stored
+    assert std.json.decode<agent.Message>(stored)? == m
+}
+
+@derive(agent.Tools)
+shareable service Bank {
+    /// Sends money.
+    fn pay(amount: u64) -> str
+
+    /// Reads the balance.
+    @agent.tool(safe_to_retry: true)
+    fn balance() -> u64
+}
+
+layer Bank.Live: Bank {
+    fn pay(amount: u64) -> str { "paid $amount" }
+    fn balance() -> u64 { 100 }
+}
+
+bundle BankTools = { std.tasks.PoolTasks, Bank.Live, agent.Toolbox.Empty, Bank.Tools }
+
+fn interrupted() -> agent.Message {
+    agent.Message { role: .assistant, parts: [
+        .ToolCall { id: "p1", name: "pay", args: r#"{"amount":5}"# }
+        .ToolCall { id: "p2", name: "pay", args: r#"{"amount":6}"# }
+        .ToolCall { id: "b", name: "balance", args: "{}" }
+        .ToolCall { id: "p3", name: "pay", args: r#"{"amount":7}"# }
+    ] }
+}
+
+test "results keep the order the model asked in" {
+    let asked: Vec<agent.Part> = []
+    for i in 0..12 { asked.push(.ToolCall { id: "$i", name: if i == 5 { "pay" } else { "balance" }, args: if i == 5 { r#"{"amount":5}"# } else { "{}" } }) }
+    provide { BankTools, agent.Events.Record, agent.Model.Script([.say("Done.")]) } {
+        let out = agent.resume(config(), [], agent.Progress { added: [agent.Message.user("Look"), agent.Message { role: .assistant, parts: asked }] })?
+        let ids: Vec<str> = []
+        for p in out.added[2].parts { if p is .ToolResult { id, .. } { ids.push(id.clone()) } }
+        assert std.text.join(ids, " ") == "0 1 2 3 4 5 6 7 8 9 10 11"
+        let finished: Vec<str> = []
+        for e in agent.Recorded.events("") { if e is .ToolFinished { id, .. } { finished.push(id.clone()) } }
+        assert finished.len() == 12 && finished[5] == "5"
+    }
+}
+
+test "resuming repeats only what is safe to repeat" {
+    provide { BankTools, agent.Events.Record, agent.Model.Script([.say("Done.")]) } {
+        let out = agent.resume(config(), [], agent.Progress {
+            added: [agent.Message.user("Pay"), interrupted()]
+            started: ["p1", "p2", "b"]
+            results: [.ToolResult { id: "p1", content: "paid 5", is_error: false }]
+        })?
+        let parts = out.added[2].parts
+        assert parts[0] == agent.Part.ToolResult { id: "p1", content: "paid 5", is_error: false }
+        assert parts[1] is .ToolResult { content, is_error, .. } && is_error && content.contains("isn't known")
+        assert parts[2] == agent.Part.ToolResult { id: "b", content: "100", is_error: false }
+        assert parts[3] == agent.Part.ToolResult { id: "p3", content: "paid 7", is_error: false }
+        assert out.text == "Done." && out.turns == 2
+        let started: Vec<str> = []
+        for e in agent.Recorded.events("") { if e is .ToolStarted { id, .. } { started.push(id.clone()) } }
+        assert started == ["b", "p3"]
+    }
+}
+
+test "resuming before the first reply just asks the model" {
+    provide { BankTools, agent.Events.Ignore, agent.Model.Script([.say("Hi.")]) } {
+        let out = agent.resume(config(), [], agent.Progress { added: [agent.Message.user("Hello")] })?
+        assert out.text == "Hi." && out.added.len() == 2
+    }
+}
+
+test "resuming a run that had already answered asks nothing" {
+    provide { BankTools, agent.Events.Ignore, agent.Model.Script([]) } {
+        let answer = agent.Message { role: .assistant, parts: [.Text { text: "Hi." }] }
+        let out = agent.resume(config(), [], agent.Progress { added: [agent.Message.user("Hello"), answer] })?
+        assert out.text == "Hi." && agent.Script.requests().is_empty()
+    }
+}
+
+test "turns before the interruption count towards the limit" {
+    provide { BankTools, agent.Events.Ignore, agent.Model.Script([.say("late")]) } {
+        let r = try agent.resume(agent.Config { model: "m", max_turns: 1 }, [], agent.Progress { added: [agent.Message.user("Pay"), interrupted()] })
+        assert r is .Err(e) && e == agent.RunError.TooManyTurns { limit: 1 }
+    }
+}
+
+test "a run that used up its turns can be continued" {
+    let limited = agent.Config { model: CONFIG_MODEL, max_turns: 1 }
+    let asked = agent.Message { role: .assistant, parts: [.ToolCall { id: "1", name: "add", args: r#"{"a":1,"b":2}"# }] }
+    let before = agent.Progress { added: [agent.Message.user("?"), asked] }
+    provide { Tools, agent.Events.Ignore, agent.Model.Script([.say("3")]) } {
+        let refused = try agent.resume(limited, [], before)
+        assert refused == .Err(.TooManyTurns { limit: 1 })
+        before.turns_forgiven = agent.turns_in(before.added)
+        assert agent.resume(limited, [], before)?.text == "3"
+    }
+}

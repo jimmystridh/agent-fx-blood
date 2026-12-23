@@ -1,0 +1,239 @@
+namespace agent.mcp
+
+@derive(std.Json, Eq, Show, Copy)
+enum Era { Modern, Legacy }
+
+struct Running { child: std.sys.IoChild, unread: std.bytes.Bytes }
+
+/// What is known about a server, and the open connection to it if there is one. `remembered` is the
+/// era it was in during an earlier run.
+struct Link { running: Option<Running> = .None, remembered: Option<Era> = .None, era: Option<Era> = .None, ready: bool = false, version: str = "", session: str = "", asked: u64 = 0, tools: Option<Vec<Tool>> = .None }
+
+/// What each HTTP request has to say about the connection it belongs to.
+@derive(Eq, Show)
+struct Passage { id: u64, modern: bool, version: str, session: str }
+
+fn Link.passage(mut l: Link) -> Passage {
+    l.asked += 1
+    let modern = l.era == .Some(.Modern)
+    Passage { id: l.asked, modern, version: if modern { MODERN.clone() } else { l.version.clone() }, session: l.session.clone() }
+}
+
+fn new_link() -> std.sync.Shared<std.sync.Mutex<Link>> { std.sync.Shared.new_mutex(Link {}) }
+
+fn close_link(move s: std.sync.Shared<std.sync.Mutex<Link>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move s, { move l => stop(move l) })
+}
+
+fn stop(move l: Link) needs { std.sys.Process } {
+    let Link { running, .. } = move l
+    if move running is .Some(r) { stop_program(move r) }
+}
+
+fn stop_program(move r: Running) needs { std.sys.Process } {
+    let Running { child, .. } = move r
+    child.close_stdin()
+    let _ = try child.wait_within(300000000)
+    std.sys.IoChild.abort(move child)
+}
+
+fn Link.hold(mut l: Link, move r: Running) needs { std.sys.Process } {
+    let old = std.mem.replace(mut l.running, .Some(move r))
+    if move old is .Some(o) { stop_program(move o) }
+}
+
+fn Link.start_if_needed(mut l: Link, server: Server) needs { std.sys.Process } fails { agent.ToolError } {
+    if l.running.is_some() { return }
+    let started = start_program(server)?
+    if move started is .Some(r) { l.hold(move r) }
+}
+
+fn Link.disconnect(mut l: Link) needs { std.sys.Process } {
+    let old = l.running.take()
+    if move old is .Some(r) { stop_program(move r) }
+    l.ready = false
+    l.session = ""
+}
+
+fn start_program(server: Server) -> Option<Running> needs { std.sys.Process } fails { agent.ToolError } {
+    let .Program { command, args, env } = server.reach else { return .None }
+    let start = std.sys.command(command)
+    for a in args { std.sys.arg(mut start, a) }
+    let entries: Vec<str> = []
+    for (name, value) in env { entries.push("$name=$value") }
+    start.env = .Some(entries)
+    let child = std.sys.spawn_io(start, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) catch {
+        std.sys.IoError { kind, .. } => fail agent.ToolError { why: "The ${server.name} server could not be started ($kind)." }
+    }
+    .Some(Running { child, unread: std.bytes.Bytes.new() })
+}
+
+/// Moves the first complete line out of `unread`.
+fn take_line(mut unread: std.bytes.Bytes) -> Option<Vec<u8>> {
+    let end = 0
+    while end < unread.len() && unread.view_of()[end] != '\n' { end += 1 }
+    if end == unread.len() { return .None }
+    let line = std.slice.to_vec(unread.view_of()[0..end])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(unread.view_of()[end + 1..unread.len()])
+    unread = move rest
+    .Some(line)
+}
+
+const LONGEST_MESSAGE: u64 = 16777216
+
+fn ask_program(mut r: Running, a: Ask, id: u64, modern: bool, limit_ms: u64, name: str) -> Answer needs { std.sys.Clock } fails { agent.ToolError } {
+    let until = std.sys.Clock.now() + limit_ms * 1000000
+    try {
+        r.child.write_all("${encoded(a, id, modern)}\n")?
+        loop {
+            while take_line(mut r.unread) is .Some(line) {
+                // A line that isn't JSON is a stray log message.
+                if (try std.json.Value.parse_bytes(line)) is .Ok(message) {
+                    if answer_in(message, id) is .Some(answer) { return answer.clone() }
+                    if reply_to_server(message) is .Some(reply) { r.child.write_all("$reply\n")? }
+                }
+            }
+            let now = std.sys.Clock.now()
+            if now >= until { fail agent.ToolError { why: "The $name server didn't answer within ${limit_ms / 1000} seconds. It isn't known whether the call took effect." } }
+            if r.child.read_stdout_within(mut r.unread, until - now)? == 0 { fail agent.ToolError { why: "The $name server stopped. It isn't known whether the call took effect." } }
+            if r.unread.len() > LONGEST_MESSAGE { fail agent.ToolError { why: "The $name server sent too much at once." } }
+        }
+    } catch {
+        agent.ToolError { why } => fail agent.ToolError { why }
+        std.sys.IoError { kind, .. } => fail agent.ToolError { why: if kind is .TimedOut { "The $name server didn't answer within ${limit_ms / 1000} seconds. It isn't known whether the call took effect." } else { "The connection to the $name server broke. It isn't known whether the call took effect." } }
+    }
+}
+
+struct Posted { answer: Option<Answer>, session: str = "", session_ended: bool = false }
+
+/// Sends one request. An empty `answer` means that the server accepted it without answering.
+fn post(url: str, p: Passage, a: Ask, limit_ms: u64, name: str) -> Posted
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.ToolError }
+{
+    let body = if a.method.starts_with("notifications/") { "{\"jsonrpc\":\"2.0\",\"method\":\"${a.method}\"}" } else { encoded(a, p.id, p.modern) }
+    provide { http.TlsNone } {
+        try {
+            let request = http.ClientRequest.post(url).with_header("Accept", "application/json, text/event-stream")?
+            if !p.version.is_empty() { request = request.with_header("MCP-Protocol-Version", p.version)? }
+            if !p.session.is_empty() { request = request.with_header("Mcp-Session-Id", p.session)? }
+            if p.modern {
+                request = request.with_header("Mcp-Method", a.method)?
+                if !a.tool.is_empty() { request = request.with_header("Mcp-Name", header_value(a.tool))? }
+                for (header, value) in a.headers { request = request.with_header(header, value)? }
+            }
+            request = request.with_json_body(body).with_timeout(http.ClientTimeout { headers_ms: limit_ms, idle_ms: limit_ms, total_ms: limit_ms })
+            let s = http.HttpStream.open(request, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+            defer http.HttpStream.close(move s)
+            let session = s.header("Mcp-Session-Id") ?? ""
+            if (s.header("Content-Type") ?? "").starts_with("text/event-stream") {
+                let parser = http.SseParser.new()
+                while s.next_sse(mut parser)? is .Some(event) {
+                    if (try std.json.Value.parse(event.data)) is .Ok(message) && answer_in(message, p.id) is .Some(answer) {
+                        return Posted { answer: .Some(answer.clone()), session }
+                    }
+                }
+                fail agent.ToolError { why: "The $name server stopped before it had answered. It isn't known whether the call took effect." }
+            }
+            let text = s.read_all_text()?
+            if (try std.json.Value.parse(text)) is .Ok(message) {
+                if answer_in(message, p.id) is .Some(answer) { return Posted { answer: .Some(answer.clone()), session } }
+                if !s.is_ok() && message.get_view("error") is .Some(e) && e.is_object() && s.status() != 404 { return Posted { answer: .Some(refusal(e.to_owned())), session } }
+            }
+            if s.status() == 404 && !p.session.is_empty() { return Posted { answer: .None, session_ended: true } }
+            if s.status() == 401 || s.status() == 403 { fail agent.ToolError { why: "The $name server refused our sign-in." } }
+            if !s.is_ok() { fail agent.ToolError { why: "The $name server answered with status ${s.status()}." } }
+            Posted { answer: .None, session }
+        } catch {
+            agent.ToolError { why } => fail agent.ToolError { why }
+            _ => fail agent.ToolError { why: "The $name server can't be reached, or took more than ${limit_ms / 1000} seconds." }
+        }
+    }
+}
+
+/// Asks over whichever connection the server has, connecting first if needed.
+fn ask(mut l: Link, server: Server, a: Ask, limit_ms: u64) -> Answer
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.ToolError }
+{
+    connect(mut l, server)?
+    send(mut l, server, a, limit_ms)?
+}
+
+fn send(mut l: Link, server: Server, a: Ask, limit_ms: u64) -> Answer
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.ToolError }
+{
+    let p = l.passage()
+    if server.reach is .Address { url } {
+        let got = post(url, p, a, limit_ms, server.name)?
+        // Some servers name a session even when they refuse a request. Only this one starts one.
+        if a.method == "initialize" { l.session = got.session.clone() }
+        return got.answer ?? .Refused { code: 0, message: "The ${server.name} server gave no answer." }
+    }
+    let taken = l.running.take()
+    match move taken {
+        .None => fail agent.ToolError { why: "The ${server.name} server isn't running." }
+        .Some(r) => {
+            let answer = try ask_program(mut r, a, p.id, p.modern, limit_ms, server.name)
+            l.hold(move r)
+            if answer is .Err(e) { l.disconnect(); fail e.clone() }
+            answer?
+        }
+    }
+}
+
+/// Finds out how the server wants to be spoken to, and does what it needs before other requests.
+fn connect(mut l: Link, server: Server)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.ToolError }
+{
+    if l.ready { return }
+    l.start_if_needed(server)?
+    if l.era is .None && l.remembered.take() == .Some(.Legacy) {
+        // Saves asking an old server something it may not even answer. It may have been updated, though.
+        l.era = .Some(.Legacy)
+        let greeted = try shake_hands(mut l, server)
+        if greeted is .Ok(_) { l.ready = true; return }
+        l.disconnect()
+        l.era = .None
+        l.start_if_needed(server)?
+    }
+    if l.era is .None { l.era = .Some(if speaks_modern(mut l, server) { .Modern } else { .Legacy }) }
+    l.start_if_needed(server)?
+    if l.era == .Some(.Legacy) { shake_hands(mut l, server)? }
+    l.ready = true
+}
+
+fn speaks_modern(mut l: Link, server: Server) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } {
+    l.era = .Some(.Modern)
+    let found = try send(mut l, server, Ask { method: "server/discover" }, server.start_ms / 3)
+    l.era = .None
+    if found is .Ok(.Result { value }) && value.get_view("supportedVersions") is .Some(versions) {
+        for i in 0..versions.len() { if versions.at_view(i) is .Some(v) && v.as_str() == .Some(MODERN.clone()) { return true } }
+    }
+    false
+}
+
+fn shake_hands(mut l: Link, server: Server)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.ToolError }
+{
+    l.version = ""
+    l.session = ""
+    let answer = send(mut l, server, Ask { method: "initialize", fields: "\"protocolVersion\":\"$LEGACY\",\"capabilities\":{},\"clientInfo\":$CLIENT" }, server.start_ms)?
+    match answer {
+        .Refused { message, .. } => fail agent.ToolError { why: "The ${server.name} server refused to start: $message" }
+        .Result { value } => {
+            l.version = text_at(value, "protocolVersion")
+            if !LEGACY_VERSIONS.contains(l.version) { fail agent.ToolError { why: "The ${server.name} server speaks an unknown version of MCP: ${l.version}" } }
+        }
+    }
+    if server.reach is .Address { url } {
+        let p = l.passage()
+        let _ = post(url, p, Ask { method: "notifications/initialized" }, server.start_ms, server.name)?
+        return
+    }
+    let taken = l.running.take()
+    if move taken is .Some(r) {
+        let told = try r.child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        l.hold(move r)
+        if told.is_err() { l.disconnect(); fail agent.ToolError { why: "The ${server.name} server stopped while starting." } }
+    }
+}

@@ -1,0 +1,47 @@
+namespace assistant
+
+/// What models are slow or unreliable at working out themselves.
+@derive(agent.Tools)
+shareable service Calendar {
+    /// The day of the week, date and time now, in UTC.
+    @agent.tool(safe_to_retry: true)
+    fn now() -> str
+
+    /// Days from one date to another, negative if the second is earlier. Dates look like 2026-12-31.
+    @agent.tool(safe_to_retry: true)
+    fn days_between(first: str, second: str) -> i64 fails { agent.ToolError }
+
+    /// Counts Mondays to Fridays from the first date to the last, both included. Doesn't know about
+    /// public holidays. Dates look like 2026-12-31.
+    @agent.tool(safe_to_retry: true)
+    fn working_days(first: str, last: str) -> i64 fails { agent.ToolError }
+}
+
+fn day(text: str) -> i64 fails { agent.ToolError } {
+    std.time.days_from_civil(std.time.parse_date(text) catch { _ => fail agent.ToolError { why: "$text is not a date like 2026-12-31" } })
+}
+
+/// A Monday before every date that can be written with four digits, in days since 1970.
+const FIRST_MONDAY: i64 = -1400003
+
+/// Mondays to Fridays from [[FIRST_MONDAY]] until the day before `day`.
+fn weekdays_before(day: i64) -> i64 {
+    let days = day - FIRST_MONDAY
+    days / 7 * 5 + std.num.min(days % 7, 5)
+}
+
+layer Calendar.Live: Calendar needs { std.sys.Clock } {
+    fn now() -> str {
+        let now = std.sys.Clock.wall()
+        let text = std.time.format_rfc3339(now)
+        let today: Option<std.time.Date> = try std.time.parse_date(text[0..10])
+        "${if today is .Some(d) { std.time.weekday_long(std.time.weekday(d)) } else { "" }} $text"
+    }
+    fn days_between(first: str, second: str) -> i64 fails { agent.ToolError } { day(second)? - day(first)? }
+    fn working_days(first: str, last: str) -> i64 fails { agent.ToolError } {
+        let from = day(first)?
+        let to = day(last)?
+        if to < from { fail agent.ToolError { why: "$last is before $first" } }
+        weekdays_before(to + 1) - weekdays_before(from)
+    }
+}

@@ -1,0 +1,588 @@
+"""Runs the testbed server for real, with Postgres and a mock model, and breaks it in every way.
+
+    python3 tests/server_tests.py TESTBED_PROGRAM [name ...]
+
+With CADDY set to a Caddy program, every request goes through deploy/Caddyfile with headers as large
+as those from a browser and IAP, and both programs are stopped at the same time, as on Cloud Run.
+
+Needs PGHOST, PGPORT, PGUSER and PGPASSWORD for a Postgres it may create databases in.
+"""
+import concurrent.futures, http.client, json, os, pathlib, signal, socket, subprocess, sys, tempfile, threading, time, uuid
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import mock_model
+
+PROGRAM = sys.argv[1]
+CADDY = os.environ.get("CADDY")
+BROWSER_HEADERS = {"Cookie": "iap=" + "c" * 6000, "Authorization": "Bearer " + "a" * 1200, "X-Serverless-Authorization": "Bearer " + "a" * 1200, "User-Agent": "Mozilla/5.0 " + "u" * 100} | {
+    name: "x" * 60 for name in ("Sec-Ch-Ua", "Sec-Ch-Ua-Mobile", "Sec-Ch-Ua-Platform", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Sec-Fetch-User", "Sec-Gpc", "Accept-Language", "Accept-Encoding", "Origin",
+    "Referer", "Priority", "Upgrade-Insecure-Requests", "X-Forwarded-For", "X-Forwarded-Proto", "Forwarded", "Traceparent", "X-Cloud-Trace-Context", "X-Goog-Authenticated-User-Email", "X-Goog-Authenticated-User-Id", "Via",
+    "Pragma", "Cache-Control", "Dnt", "X-Client-Data", "X-Other-1", "X-Other-2", "X-Other-3", "X-Other-4")}
+MODEL_PORT = int(os.environ.get("FIRST_PORT", 19100))
+FOLDER = pathlib.Path(tempfile.mkdtemp(prefix="agent-tests-"))
+
+def free_ports(numbers):
+    for port in numbers:
+        with socket.socket() as s:
+            try: s.bind(("127.0.0.1", port))
+            except OSError: continue
+        yield port
+
+numbers, turn = free_ports(range(MODEL_PORT + 1, MODEL_PORT + 200)), threading.Lock()
+def free_port():
+    with turn: return next(numbers)
+
+def psql(sql, database="postgres"):
+    return subprocess.run([os.environ.get("PSQL", "psql"), "-d", database, "-Atqc", sql], check=True, capture_output=True, text=True).stdout.strip()
+
+class Server:
+    def __init__(self, database, user="ada@example.com", **extra):
+        self.port = server_port = free_port()
+        self.gateway = None
+        self.log = open(FOLDER / f"server-{self.port}.log", "w+")
+        settings = {"SERVER_PORT": server_port, "DATABASE_HOST": os.environ["PGHOST"], "DATABASE_PORT": os.environ["PGPORT"], "DATABASE_USER": os.environ["PGUSER"],
+                    "DATABASE_PASSWORD": os.environ["PGPASSWORD"], "DATABASE_NAME": database, "MODEL_URL": f"http://127.0.0.1:{MODEL_PORT}/v1/chat/completions", "DEV_USER": user, "ACTIVE_RUNS": 10}
+        environment = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]} | {k: str(v) for k, v in (settings | extra).items() if v is not None}
+        self.process = subprocess.Popen([PROGRAM], env=environment, stderr=self.log, stdout=self.log, start_new_session=True)
+        if CADDY:
+            self.port = free_port()
+            self.gateway = subprocess.Popen([CADDY, "run", "--adapter", "caddyfile", "--config", str(pathlib.Path(__file__).parent.parent / "deploy/Caddyfile")],
+                env={"PATH": os.environ["PATH"], "HOME": str(FOLDER), "PORT": str(self.port), "SERVER_PORT": str(server_port), "EGRESS_PORT": str(free_port())}, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True)
+
+    def stop(self):
+        for p in (self.gateway, self.process):
+            if p: p.send_signal(signal.SIGTERM)
+
+    def ready(self):
+        end = time.monotonic() + 15
+        while time.monotonic() < end:
+            try:
+                if self.call("GET", "/health")[0] == 200: return self
+            except OSError: pass
+            time.sleep(0.05)
+        self.kill()
+        raise AssertionError("server not ready: " + self.output())
+
+    def output(self): return pathlib.Path(self.log.name).read_text()
+
+    def open(self, method, path, body=None, headers={}):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=40)
+        connection.request(method, path, json.dumps(body) if body is not None else None, {"Content-Type": "application/json"} | (BROWSER_HEADERS if CADDY else {}) | headers)
+        return connection.getresponse()
+
+    def call(self, method, path, body=None, headers={}):
+        reply = self.open(method, path, body, headers); text = reply.read().decode()
+        return reply.status, json.loads(text) if text.startswith("{") else text
+
+    def session(self): return self.call("POST", "/v1/sessions")[1]["id"]
+
+    def start(self, session, order):
+        reply = self.open("POST", f"/v1/sessions/{session}/runs", {"agent": order.split()[0] if order.startswith("flow") else "trouble", "input": order})
+        assert reply.status == 200, (reply.status, reply.read())
+        return reply.headers["x-run-id"], events(reply)
+
+    def ask(self, order, session=None): return list(self.start(session or self.session(), order)[1])
+
+    def follow(self, run, after=0): return events(self.open("GET", f"/v1/runs/{run}/events?after={after}"))
+
+    def workers(self): return subprocess.run(["pgrep", "-P", str(self.process.pid)], capture_output=True, text=True).stdout.split()
+
+    def kill(self):
+        for p in (self.gateway, self.process):
+            if p: p.kill(); p.wait()
+
+def events(reply):
+    event = {}
+    try:
+        for line in reply:
+            line = line.decode().rstrip("\n")
+            if line.startswith("id: "): event["id"] = int(line[4:])
+            if line.startswith("event: "): event["type"] = line[7:]
+            if line.startswith("data: "): event["data"] = json.loads(line[6:])
+            if not line and event:
+                event["at"] = time.monotonic()
+                yield event
+                event = {}
+    except (OSError, http.client.HTTPException): pass
+
+def alive(process):
+    state = subprocess.run(["ps", "-o", "stat=", "-p", process], capture_output=True, text=True).stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+def kinds(es): return [e["type"] for e in es]
+def text(es): return "".join(e["data"]["text"] for e in es if e["type"] == "text.delta")
+def outcome(es): return es[-1]["data"] if es and es[-1]["type"] == "run.finished" else None
+def saved_ids(es): return [e["id"] for e in es if "id" in e]
+def until(what, seconds=10):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if what(): return
+        time.sleep(0.05)
+    raise AssertionError("waited too long")
+
+def streams_text_as_it_is_written(s):
+    es = s.ask("say " + " ".join(f"w{i}" for i in range(40)))
+    deltas = [e for e in es if e["type"] == "text.delta"]
+    assert outcome(es)["status"] == "completed", es[-1]
+    assert text(es).split() == [f"w{i}" for i in range(40)]
+    assert len(deltas) > 30, len(deltas)
+    assert max(b["at"] - a["at"] for a, b in zip(deltas, deltas[1:])) < 0.3
+    assert saved_ids(es) == list(range(1, len(saved_ids(es)) + 1))
+
+def replays_a_finished_run(s):
+    session = s.session()
+    run, live = s.start(session, "say one two three"); live = list(live)
+    again = list(s.follow(run))
+    assert saved_ids(again) == saved_ids(live) and text(again) == text(live) and outcome(again)["status"] == "completed"
+    assert list(s.follow(run, after=saved_ids(live)[-1])) == []
+    status, body = s.call("GET", f"/v1/sessions/{session}")
+    assert status == 200 and [m["role"] for m in body["messages"]] == ["user", "assistant"] and body["active_run"] is None
+
+def reconnects_without_losing_or_repeating_text(s):
+    words = [f"w{i}" for i in range(60)]
+    run, stream = s.start(s.session(), "say " + " ".join(words))
+    kept, last = "", 0
+    for wanted in (15, 15, 1000):
+        shown = kept
+        for i, e in enumerate(stream):
+            if e["type"] == "text.delta": shown += e["data"]["text"]
+            if "id" in e: last, kept = e["id"], shown
+            if e["type"] == "run.finished": break
+            if i == wanted: break
+        stream.close(); stream = s.follow(run, after=last)
+    assert kept.split() == words, kept
+
+def remembers_the_conversation(s):
+    session = s.session()
+    s.ask("say first", session); s.ask("say second", session)
+    roles = next([m["role"] for m in r["messages"]] for r in reversed(mock_model.requests) if r["messages"][-1]["content"] == "say second")
+    assert roles == ["user", "assistant", "user"], roles
+
+def uses_tools_as_the_signed_in_user(s):
+    es = s.ask('tools [["whoami", {}]]')
+    finished = next(e for e in es if e["type"] == "tool.finished")
+    assert "dev:ada@example.com" in finished["data"]["content"], finished
+    assert kinds(es) == ["message", "run.started", "usage", "message", "tool.started", "tool.finished", "message", "text.delta", "text.saved", "usage", "message", "run.finished"], kinds(es)
+    assert "Opaque" not in json.dumps([e["data"] for e in es])
+    second = next(r for r in reversed(mock_model.requests) if r["messages"][-1]["role"] == "tool")
+    assert second["messages"][-2]["tool_calls"][0]["extra_content"] == {"google": {"thought_signature": "sig0"}}
+
+def only_harmless_tools_run_side_by_side(s):
+    def took(name):
+        calls = [[name, {"path": str(FOLDER / f"{uuid.uuid4()}"), "line": "x", "wait_ms": 1000}] for _ in range(4)]
+        began = time.monotonic(); es = s.ask("tools " + json.dumps(calls))
+        assert outcome(es)["status"] == "completed", es[-1]
+        return time.monotonic() - began
+    with concurrent.futures.ThreadPoolExecutor(2) as pool: together, apart = pool.map(took, ("note_safely", "note"))
+    assert together < 3 and apart > 4, (together, apart)
+    return f"{together:.1f} s and {apart:.1f} s"
+
+def results(es): return [p["ToolResult"] for e in es if e["type"] == "message" and e["data"]["role"] == "tool" for p in e["data"]["parts"]]
+
+def a_crashing_tool_is_reported_to_the_model(s):
+    _, other = s.start(s.session(), "say " + " ".join("w" for _ in range(30)))
+    note = FOLDER / f"{uuid.uuid4()}"
+    es = s.ask("tools " + json.dumps([["note", {"path": str(note), "line": "before", "wait_ms": 0}], ["crash", {}], ["note", {"path": str(note), "line": "after", "wait_ms": 0}]]))
+    assert outcome(es)["status"] == "completed" and text(es) == "done", es[-1]
+    assert [r["is_error"] for r in results(es)] == [False, True, False] and "crashed" in results(es)[1]["content"], results(es)
+    assert note.read_text() == "before\nafter\n"
+    assert outcome(list(other))["status"] == "completed"
+
+def a_tool_that_always_crashes_ends_the_run(s):
+    es = s.ask("tools " + json.dumps([["crash", {}]] * 5))
+    assert outcome(es)["status"] == "failed" and "crashed" in outcome(es)["error"], es[-1]
+
+def a_workflow_keeps_its_steps_apart(s):
+    session = s.session(); note = FOLDER / f"{uuid.uuid4()}"
+    questions = ["say one", "tools " + json.dumps([["note_safely", {"path": str(note), "line": "x", "wait_ms": 0}], ["crash", {}]]), "status 400"]
+    run, stream = s.start(session, "flow " + json.dumps({"questions": questions})); es = list(stream)
+    assert outcome(es)["status"] == "completed", es[-1]
+    assert text(es) == "notes: one | done | nothing", text(es)
+    assert [e["data"]["step"] for e in es if e["type"] == "step.finished"][-1] == "gather"
+    assert "Opaque" not in json.dumps([e["data"] for e in es])
+    said = [m["role"] for m in s.call("GET", f"/v1/sessions/{session}")[1]["messages"]]
+    assert said == ["user", "assistant"], said
+    past = s.call("GET", f"/v1/sessions/{session}/runs")[1]["runs"]
+    assert [r["status"] for r in past] == ["completed"] and past[0]["id"] == run
+    repeats_results = lambda e: e["type"] == "step.message" and e["data"]["data"]["role"] == "tool"
+    everything = list(s.follow(run)); assert any(map(repeats_results, everything))
+    assert [e["id"] for e in past[0]["events"]] == [e["id"] for e in everything if e["type"] != "text.delta" and not repeats_results(e)]
+    assert "Opaque" not in json.dumps(past)
+
+def a_failed_run_can_be_continued(s):
+    session = s.session(); note = FOLDER / f"{uuid.uuid4()}"
+    run, stream = s.start(session, "tools " + json.dumps([["note", {"path": str(note), "line": "once", "wait_ms": 0}]] + [["crash", {}]] * 4)); first = list(stream)
+    assert outcome(first)["status"] == "failed"
+    reply = s.open("POST", f"/v1/runs/{run}/resume", {}); again = list(events(reply))
+    assert reply.status == 200 and outcome(again)["status"] == "completed", again[-1:]
+    assert note.read_text() == "once\n" and [r["is_error"] for r in results(again)] == [False] + [True] * 4
+    assert saved_ids(again)[0] == saved_ids(first)[-1] + 1
+    everything = list(s.follow(run))
+    assert kinds(everything).count("run.finished") == 1 and saved_ids(everything) == list(range(1, len(everything) + 1))
+    assert s.call("POST", f"/v1/runs/{run}/resume", {})[0] == 409
+    old, _ = s.start(session, "status 400"); until(lambda: outcome(list(s.follow(old)))); s.ask("say hi", session)
+    assert s.call("POST", f"/v1/runs/{old}/resume", {})[0] == 409
+
+def an_impossible_position_is_harmless(s):
+    run, stream = s.start(s.session(), "say " + "w " * 40)
+    farthest = 2 ** 63 - 1
+    waiting = s.open("GET", f"/v1/runs/{run}/events?after={farthest}"); also = s.open("GET", f"/v1/runs/{run}/events", headers={"Last-Event-ID": str(farthest)})
+    assert outcome(list(stream))["status"] == "completed"
+    for reply in (waiting, also): assert outcome(list(events(reply)))["status"] == "completed"
+    for odd in (farthest, farthest + 1, "-5", "x", ""): assert s.open("GET", f"/v1/runs/{run}/events?after={odd}").status == 200, odd
+    assert s.call("GET", "/health")[0] == 200
+
+def long_answers_arrive_whole_even_when_read_slowly(s):
+    run, stream = s.start(s.session(), "big 700"); whole = "1234567 " * 128 * 700
+    assert text(stream) == whole
+    assert text(s.follow(run)) == whole
+    reply, taken = s.open("GET", f"/v1/runs/{run}/events"), 0
+    while piece := reply.read(200000): taken += len(piece); time.sleep(0.05)
+    assert taken > len(whole)
+
+def a_long_conversation_comes_in_parts(s):
+    session = s.session()
+    runs = []
+    for _ in range(7):
+        run, stream = s.start(session, "big 700"); list(stream); runs.append(run)
+    parts = [s.call("GET", f"/v1/sessions/{session}/runs")[1]]
+    while parts[0]["earlier"]: parts.insert(0, s.call("GET", f"/v1/sessions/{session}/runs?before={parts[0]['runs'][0]['id']}")[1])
+    assert len(parts) > 1 and [r["id"] for p in parts for r in p["runs"]] == runs, [len(p["runs"]) for p in parts]
+    assert s.call("GET", f"/v1/sessions/{session}/runs?before=nothing")[1] == {"earlier": False, "runs": []}
+
+def a_running_answer_is_only_told_once(s):
+    session = s.session(); run, stream = s.start(session, "say " + "w " * 40)
+    next(e for e in stream if e["type"] == "text.delta")
+    listed = s.call("GET", f"/v1/sessions/{session}/runs")[1]["runs"]
+    assert listed == [{"id": run, "agent": "trouble", "status": "running", "events": []}], listed
+    list(stream)
+
+def a_lost_database_connection_does_not_stop_a_run(database):
+    server = Server(database).ready(); words = [f"w{i}" for i in range(160)]
+    try:
+        run, stream = server.start(server.session(), "say " + " ".join(words))
+        seen, cut = [], 0
+        for e in stream:
+            seen.append(e)
+            if e["type"] == "text.delta" and len(seen) > 30 * (cut + 1) and cut < 4:
+                psql(f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{database}' AND pid <> pg_backend_pid()"); cut += 1
+        assert cut == 4 and outcome(seen)["status"] == "completed" and text(seen).split() == words, seen[-1]
+        assert "turn.restarted" not in kinds(seen) and text(server.follow(run)).split() == words
+    finally: server.kill()
+
+def viewers_of_a_deleted_conversation_are_let_go(database):
+    first, second = Server(database).ready(), Server(database).ready()
+    try:
+        session = first.session(); run, stream = first.start(session, "say " + "w " * 100)
+        elsewhere = second.follow(run); next(elsewhere)
+        assert first.call("DELETE", f"/v1/sessions/{session}")[0] == 204
+        list(stream); list(elsewhere)
+        until(lambda: [int(s.call("GET", "/health")[1].split()[1]) for s in (first, second)] == [0, 0])
+        assert not first.workers()
+    finally: first.kill(); second.kill()
+
+def a_worker_waits_until_its_tool_call_is_saved(_):
+    for answer, written in (("saved\n", "once\n"), (None, None)):
+        note = FOLDER / f"{uuid.uuid4()}"
+        question = "tools " + json.dumps([["note", {"path": str(note), "line": "once", "wait_ms": 0}]])
+        job = {"agent": "trouble", "caller": {"id": "1", "email": "a@example.com"}, "history": [], "progress": {"added": [{"role": "user", "parts": [{"Text": {"text": question}}]}]}}
+        worker = subprocess.Popen([PROGRAM, "worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={"PATH": os.environ["PATH"], "MODEL_URL": f"http://127.0.0.1:{MODEL_PORT}/v1/chat/completions"})
+        worker.stdin.write(json.dumps(job) + "\n"); worker.stdin.flush()
+        for line in worker.stdout:
+            if json.loads(line) == "Committing": break
+        time.sleep(0.3)
+        assert not note.exists()
+        if answer: worker.stdin.write(answer); worker.stdin.flush(); lines = worker.stdout.readlines()
+        worker.stdin.close(); worker.wait(10)
+        assert (note.read_text() if note.exists() else None) == written
+        assert not answer or json.loads(lines[-1]) == "Finished", lines[-1:]
+
+def conversations_are_listed_and_deleted(s, database):
+    ann = Server(database, user=f"{uuid.uuid4()}@example.com").ready()
+    try:
+        assert ann.call("GET", "/v1/sessions")[1] == {"sessions": []}
+        long = "say \"quoted\"\nå " + "ö" * 100
+        first, second, unused = ann.session(), ann.session(), ann.session()
+        ann.ask(long, first); ann.ask("say b", second); ann.ask("say c", first)
+        listed = ann.call("GET", "/v1/sessions")[1]["sessions"]
+        assert [l["id"] for l in listed] == [first, second] and listed[1]["title"] == "say b", listed
+        assert listed[0]["title"].startswith('say "quoted" å öö') and listed[0]["title"].endswith("ö…") and abs(listed[0]["updated_ms"] / 1000 - time.time()) < 60, listed
+        assert s.call("DELETE", f"/v1/sessions/{first}")[0] == 404 and s.call("GET", f"/v1/sessions/{first}/runs")[0] == 404
+        assert ann.call("DELETE", f"/v1/sessions/{first}")[0] == 204 and ann.call("GET", f"/v1/sessions/{first}")[0] == 404
+        assert [l["id"] for l in ann.call("GET", "/v1/sessions")[1]["sessions"]] == [second]
+        run, stream = ann.start(second, 'tools [["hang", {}]]'); until(lambda: ann.workers())
+        assert ann.call("DELETE", f"/v1/sessions/{second}")[0] == 204
+        until(lambda: not ann.workers(), 8)
+    finally: ann.kill()
+
+def a_tool_that_prints_fails_the_run(s):
+    assert "unexpected" in outcome(s.ask('tools [["babble", {}]]'))["error"]
+
+def model_errors_reach_the_user(s):
+    assert "credentials" in outcome(s.ask("status 401"))["error"]
+    assert "mock failure" in outcome(s.ask("status 400"))["error"]
+    assert "connection" in outcome(s.ask("cut some words"))["error"]
+
+def a_run_can_be_cancelled(s):
+    run, stream = s.start(s.session(), 'tools [["hang", {}]]')
+    for e in stream:
+        if e["type"] == "tool.started": break
+    asked = time.monotonic()
+    assert s.call("DELETE", f"/v1/runs/{run}")[0] == 202
+    es = list(stream)
+    assert outcome(es)["status"] == "cancelled" and time.monotonic() - asked < 1.5
+
+def one_run_at_a_time(s):
+    session = s.session()
+    _, stream = s.start(session, "say " + "w " * 20)
+    assert s.call("POST", f"/v1/sessions/{session}/runs", {"agent": "trouble", "input": "say x"})[0] == 409
+    list(stream)
+    assert outcome(s.ask("say x", session))["status"] == "completed"
+
+def bad_requests_are_refused(s):
+    session = s.session()
+    path = f"/v1/sessions/{session}/runs"
+    assert s.call("POST", path, {"agent": "nobody", "input": "x"})[0] == 400
+    assert s.call("POST", path, {"agent": "trouble", "input": "  "})[0] == 400
+    assert s.call("POST", path, {"nonsense": 1})[0] == 400
+    assert s.call("POST", path, {"agent": "trouble", "input": "x"}, {"Content-Type": "text/plain"})[0] == 415
+    assert s.call("POST", "/v1/sessions/nope/runs", {"agent": "trouble", "input": "x"})[0] == 404
+    assert s.call("GET", "/v1/runs/nope/events")[0] == 404
+    assert s.call("GET", "/nope")[0] == 404
+
+def unusual_text_survives(s):
+    odd = 'say åäö-🩸 "quoted" back\\slash <script>'
+    es = s.ask(odd)
+    assert text(es).split() == odd.split()[1:], text(es)
+
+def closed_browsers_are_forgotten(s):
+    before = int(s.call("GET", "/health")[1].split()[1])
+    run, _ = s.start(s.session(), "say " + "w " * 100)
+    replies = [s.open("GET", f"/v1/runs/{run}/events") for _ in range(10)]
+    until(lambda: int(s.call("GET", "/health")[1].split()[1]) >= before + 10)
+    for r in replies: r.close()
+    until(lambda: int(s.call("GET", "/health")[1].split()[1]) <= before + 1, 20)
+
+def many_runs_at_once(s):
+    with concurrent.futures.ThreadPoolExecutor(40) as pool:
+        results = list(pool.map(lambda i: s.ask(f"say hello {i}"), range(40)))
+    assert all(outcome(es)["status"] == "completed" and text(es).split() == ["hello", str(i)] for i, es in enumerate(results))
+
+def others_cannot_see_it(s, database):
+    session = s.session(); run, stream = s.start(session, "say secret"); list(stream)
+    other = Server(database, user="eve@example.com").ready()
+    try:
+        assert other.call("GET", f"/v1/sessions/{session}")[0] == 404
+        assert other.call("GET", f"/v1/runs/{run}/events")[0] == 404
+        assert other.call("DELETE", f"/v1/runs/{run}")[0] == 404
+        assert other.call("POST", f"/v1/sessions/{session}/runs", {"agent": "trouble", "input": "say x"})[0] == 404
+    finally: other.kill()
+
+def another_server_can_show_a_run(s, database):
+    other = Server(database).ready()
+    try:
+        words = [f"w{i}" for i in range(40)]
+        run, stream = s.start(s.session(), "say " + " ".join(words))
+        elsewhere = list(other.follow(run))
+        assert text(elsewhere).split() == words and outcome(elsewhere)["status"] == "completed"
+    finally: other.kill()
+
+def a_killed_server_loses_nothing(database):
+    first, second = Server(database).ready(), Server(database).ready()
+    note, safe = FOLDER / f"{uuid.uuid4()}", FOLDER / f"{uuid.uuid4()}"
+    calls = [["note_safely", {"path": str(safe), "line": "a", "wait_ms": 0}], ["note", {"path": str(note), "line": "b", "wait_ms": 1500}], ["note_safely", {"path": str(safe), "line": "c", "wait_ms": 0}]]
+    try:
+        run, stream = first.start(first.session(), "tools " + json.dumps(calls))
+        seen = []
+        for e in stream:
+            seen.append(e)
+            if kinds(seen).count("tool.started") == 2: break
+        workers = first.workers()
+        assert len(workers) == 1, workers
+        first.kill()
+        killed = time.monotonic()
+        rest = list(second.follow(run, after=saved_ids(seen)[-1]))
+        took = time.monotonic() - killed
+        assert outcome(rest)["status"] == "completed", rest
+        everything = list(second.follow(run))
+        assert saved_ids(everything) == list(range(1, len(everything) + 1))
+        assert "turn.restarted" in kinds(rest) and took < 40, took
+        assert safe.read_text() == "a\nc\n", safe.read_text()
+        results = [p["ToolResult"] for e in everything if e["type"] == "message" and e["data"]["role"] == "tool" for p in e["data"]["parts"]]
+        assert [r["is_error"] for r in results] == [False, True, False] and "isn't known" in results[1]["content"], results
+        until(lambda: not alive(workers[0]), 5)
+        return f"taken over after {took:.1f} s"
+    finally: first.kill(); second.kill()
+
+def a_deployment_in_mid_answer_loses_nothing(database):
+    old = Server(database).ready()
+    words = [f"w{i}" for i in range(240)]
+    try:
+        run, stream = old.start(old.session(), "say " + " ".join(words))
+        shown = kept = ""; last = 0
+        new = None
+        for e in stream:
+            if e["type"] == "text.delta": shown += e["data"]["text"]
+            if "id" in e: last, kept = e["id"], shown
+            if len(shown.split()) == 20 and not new:
+                new = Server(database).ready()
+                stopped = time.monotonic()
+                old.stop()
+        assert old.process.wait(10) == 0
+        exit_took = time.monotonic() - stopped
+        shown = kept
+        for e in new.follow(run, after=last):
+            if e["type"] == "turn.restarted": shown = ""; again = time.monotonic() - stopped
+            if e["type"] == "text.delta": shown += e["data"]["text"]
+            if e["type"] == "run.finished": assert e["data"]["status"] == "completed", e
+        assert shown.split() == words, shown
+        assert exit_took < 9, exit_took
+        return f"old server stopped in {exit_took:.1f} s, new one took over after {again:.1f} s"
+    finally:
+        old.kill()
+        if new: new.kill()
+
+def a_short_answer_finishes_during_shutdown(database):
+    s = Server(database).ready()
+    _, stream = s.start(s.session(), "say " + "w " * 40)
+    next(stream); s.stop()
+    assert outcome(list(stream))["status"] == "completed"
+    assert s.process.wait(9) == 0
+
+def a_killed_workflow_repeats_nothing_that_finished(database):
+    first, second = Server(database).ready(), Server(database).ready()
+    done, half = FOLDER / f"{uuid.uuid4()}", FOLDER / f"{uuid.uuid4()}"
+    mark = f"{uuid.uuid4()}"
+    questions = ["tools " + json.dumps([["note", {"path": str(done), "line": "a", "wait_ms": 0}]]), "tools " + json.dumps([["note", {"path": str(half), "line": "b", "wait_ms": 0}], ["note", {"path": str(half), "line": "c", "wait_ms": 4000}], ["note", {"path": str(half), "line": "d", "wait_ms": 0}]])]
+    try:
+        run, stream = first.start(first.session(), "flow " + json.dumps({"questions": questions, "mark": mark}))
+        seen = []
+        for e in stream:
+            seen.append(e)
+            if kinds(seen).count("step.tool.started") == 3 and sum(e["type"] == "step.finished" for e in seen) == 2: break
+        first.kill()
+        rest = list(second.follow(run, after=saved_ids(seen)[-1]))
+        assert outcome(rest)["status"] == "completed", rest[-1:]
+        assert done.read_text() == "a\n" and half.read_text() in ("b\nd\n", "b\nc\nd\n"), (done.read_text(), half.read_text())
+        found = [p["ToolResult"] for e in rest if e["type"] == "step.message" and e["data"]["data"]["role"] == "tool" for p in e["data"]["data"]["parts"]]
+        assert [f["is_error"] for f in found] == [False, True, False] and "isn't known" in found[1]["content"], found
+        assert sum(mark in json.dumps(r) and "response_format" in r for r in mock_model.requests) == 1
+    finally: first.kill(); second.kill()
+
+def a_tool_that_takes_too_long_is_reported_to_the_model(database):
+    s = Server(database, TOOL_SECONDS=2).ready()
+    try:
+        es = s.ask('tools [["whoami", {}], ["hang", {}], ["whoami", {}]]')
+        assert outcome(es)["status"] == "completed", es[-1]
+        assert [r["is_error"] for r in results(es)] == [False, True, False] and "too long" in results(es)[1]["content"], results(es)
+        until(lambda: not s.workers(), 3)
+    finally: s.kill()
+
+def old_conversations_are_deleted(database):
+    s = Server(database).ready()
+    try:
+        old, recent, kept = s.session(), s.session(), s.session()
+        s.ask("say a", old); s.ask("say b", recent); s.ask("say c", recent)
+        psql(f"UPDATE sessions SET created_at = now() - interval '91 days' WHERE id IN ('{old}', '{recent}'); UPDATE runs SET created_at = now() - interval '91 days' WHERE session = '{old}'", database)
+    finally: s.kill()
+    s = Server(database).ready()
+    try:
+        until(lambda: s.call("GET", f"/v1/sessions/{old}")[0] == 404)
+        assert [s.call("GET", f"/v1/sessions/{x}")[0] for x in (recent, kept)] == [200, 200]
+        assert psql(f"SELECT count(*) FROM events e LEFT JOIN runs r ON r.id = e.run WHERE r.id IS NULL", database) == "0"
+    finally: s.kill()
+
+def a_run_that_takes_too_long_is_stopped(database):
+    s = Server(database, RUN_SECONDS=2).ready()
+    try:
+        assert "too long" in outcome(s.ask('tools [["hang", {}]]'))["error"]
+        until(lambda: not s.workers(), 3)
+    finally: s.kill()
+
+def runs_wait_for_a_free_place(database):
+    s = Server(database, ACTIVE_RUNS=2).ready()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(lambda i: s.ask("say " + "w " * 10), range(8)))
+        assert all(outcome(es)["status"] == "completed" for es in results)
+    finally: s.kill()
+
+def sign_in_cannot_be_switched_off_on_cloud_run(database):
+    for settings, complaint in ({"K_SERVICE": "x"}, "DEV_USER"), ({"DEV_USER": None}, "IAP_AUDIENCE"):
+        s = Server(database, **settings)
+        try: assert s.process.wait(10) == 1 and complaint in s.output()
+        finally: s.kill()
+
+def requests_without_a_token_are_refused(database):
+    s = Server(database, DEV_USER=None, IAP_AUDIENCE="/projects/1/locations/x/services/y", IAP_KEYS_URL="http://127.0.0.1:1/keys").ready()
+    try:
+        assert s.call("GET", "/v1/me")[0] == 401
+        assert s.call("GET", "/v1/me", headers={"x-goog-iap-jwt-assertion": "a.b.c"})[0] == 401
+        assert s.call("POST", "/v1/sessions")[0] == 401
+    finally: s.kill()
+
+def iap_tokens_are_checked(database):
+    tokens = json.loads((pathlib.Path(__file__).parent / "iap_tokens.json").read_text())
+    s = Server(database, DEV_USER=None, IAP_AUDIENCE=tokens["audience"], IAP_KEYS_URL=f"http://127.0.0.1:{MODEL_PORT}/keys").ready()
+    me = lambda token: s.call("GET", "/v1/me", headers={"x-goog-iap-jwt-assertion": token})
+    try:
+        with concurrent.futures.ThreadPoolExecutor(8) as pool: answers = list(pool.map(me, tokens["good"][1:]))
+        assert me(tokens["good"][0]) == (200, {"email": "ada@example.com", "agents": [{"name": "trouble", "about": "Uses tools that go wrong"}, {"name": "flow", "about": "Plans, looks things up and sums up"}]})
+        assert all(status == 200 for status, _ in answers), answers
+        wrongly = [name for name, token in tokens["bad"].items() if me(token)[0] != 401]
+        assert not wrongly, wrongly
+        assert len(mock_model.key_fetches) == 1, mock_model.key_fetches
+    finally: s.kill()
+
+def a_failed_run_does_not_break_the_conversation(s):
+    session = s.session()
+    assert outcome(s.ask("tools " + json.dumps([["crash", {}]] * 5), session))["status"] == "failed"
+    assert outcome(s.ask("say still here", session))["status"] == "completed"
+    sent = next(r["messages"] for r in reversed(mock_model.requests) if r["messages"][-1]["content"] == "say still here")
+    assert not any("tool_calls" in m for m in sent), sent
+
+SHARED = [streams_text_as_it_is_written, replays_a_finished_run, reconnects_without_losing_or_repeating_text, remembers_the_conversation, uses_tools_as_the_signed_in_user, only_harmless_tools_run_side_by_side,
+          a_crashing_tool_is_reported_to_the_model, a_tool_that_always_crashes_ends_the_run, a_workflow_keeps_its_steps_apart, a_failed_run_can_be_continued, an_impossible_position_is_harmless, long_answers_arrive_whole_even_when_read_slowly, a_long_conversation_comes_in_parts,
+          a_running_answer_is_only_told_once, a_worker_waits_until_its_tool_call_is_saved, conversations_are_listed_and_deleted, a_tool_that_prints_fails_the_run, model_errors_reach_the_user, a_run_can_be_cancelled, one_run_at_a_time, bad_requests_are_refused,
+          unusual_text_survives, closed_browsers_are_forgotten, many_runs_at_once, a_failed_run_does_not_break_the_conversation, others_cannot_see_it, another_server_can_show_a_run]
+OWN = [a_killed_server_loses_nothing, a_lost_database_connection_does_not_stop_a_run, viewers_of_a_deleted_conversation_are_let_go, a_deployment_in_mid_answer_loses_nothing, a_short_answer_finishes_during_shutdown, a_run_that_takes_too_long_is_stopped, a_killed_workflow_repeats_nothing_that_finished,
+       a_tool_that_takes_too_long_is_reported_to_the_model, old_conversations_are_deleted,
+       runs_wait_for_a_free_place, sign_in_cannot_be_switched_off_on_cloud_run, requests_without_a_token_are_refused, iap_tokens_are_checked]
+
+def main():
+    wanted = sys.argv[2:]
+    unknown = set(wanted) - {t.__name__ for t in OWN + SHARED}
+    if unknown: sys.exit(f"no such test: {', '.join(sorted(unknown))}")
+    chosen = lambda tests: [t for t in tests if not wanted or t.__name__ in wanted]
+    mock_model.start(MODEL_PORT)
+    prefix = f"agent_test_{os.getpid()}"
+    databases = {t.__name__: f"{prefix}_{i}" for i, t in enumerate(OWN)} | {"shared": f"{prefix}_shared"}
+    needed = [databases[t.__name__] for t in chosen(OWN)] + ([databases["shared"]] if chosen(SHARED) else [])
+    for d in needed: psql(f"CREATE DATABASE {d}")
+    shared = Server(databases["shared"], ACTIVE_RUNS=40).ready() if chosen(SHARED) else None
+
+    def attempt(test):
+        began = time.monotonic()
+        try:
+            if test in OWN: note = test(databases[test.__name__])
+            elif test.__code__.co_argcount == 2: note = test(shared, databases["shared"])
+            else: note = test(shared)
+            return test.__name__, None, note or "", time.monotonic() - began
+        except Exception as problem:
+            return test.__name__, f"{type(problem).__name__}: {problem}"[:900] + f" (line {problem.__traceback__.tb_next.tb_lineno if problem.__traceback__.tb_next else '?'})", "", time.monotonic() - began
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(attempt, chosen(OWN) + chosen(SHARED)))
+    if shared:
+        shared.stop()
+        try: clean = shared.process.wait(10) == 0
+        except subprocess.TimeoutExpired: clean = False; shared.kill()
+        results.append(("the_shared_server_stops_cleanly", None if clean else "exit " + str(shared.process.returncode), "", 0))
+        if any(r[1] for r in results): print("--- shared server log\n" + shared.output()[-2500:])
+    for d in needed: psql(f"DROP DATABASE {d} WITH (FORCE)")
+    for name, problem, note, seconds in results:
+        print(f"{'FAIL' if problem else 'ok  '} {name.replace('_', ' ')} ({seconds:.1f} s){': ' + (problem or note) if problem or note else ''}")
+    failed = sum(1 for r in results if r[1])
+    print(f"{len(results) - failed} passed, {failed} failed")
+    sys.exit(bool(failed))
+
+if __name__ == "__main__": main()

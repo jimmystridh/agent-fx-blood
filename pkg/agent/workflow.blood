@@ -1,0 +1,106 @@
+namespace agent
+
+/// What an interrupted attempt had done in one step: its result as JSON if it finished, and
+/// otherwise how far the agent in it got.
+@derive(std.Json, Eq, Show)
+pub struct StepProgress { step: str, result: Option<str> = .None, added: Vec<Message> = [], started: Vec<str> = [], results: Vec<Part> = [], turns_forgiven: u64 = 0 }
+
+/// Knows which steps of this run are done.
+pub shareable service Steps {
+    /// Begins a step. Every step in a run needs its own name.
+    fn begin(step: str) -> StepProgress fails { RunError }
+}
+
+/// The steps of a run that got as far as `progress`.
+pub layer Steps.Of(progress: Progress): Steps {
+    let begun: std.sync.Shared<std.sync.Mutex<std.Set<str>>> = std.sync.Shared.new_mutex(std.Set.new())
+
+    fn begin(step: str) -> StepProgress fails { RunError } {
+        if step.is_empty() || !std.sync.Shared.with_mutex(begun, { mut b => b.insert(step.clone()) }) { fail .RepeatedStep { step: step.clone() } }
+        for s in progress.steps { if s.step == step { return s.clone() } }
+        StepProgress { step: step.clone() }
+    }
+}
+
+fn decoded<T: std.Json>(step: str, json: str) -> T fails { RunError } {
+    try { std.json.decode<T>(json)? } catch {
+        std.json.Bad { expected, .. } => fail .Unusable { step: step.clone(), why: "expected $expected" }
+    }
+}
+
+fn finish_step<T: std.Json>(step: str, value: T) needs { Events } {
+    Events.emit("", .StepFinished { step: step.clone(), result: std.json.encode(value) })
+}
+
+/// Does `work` once per run, and saves the result. A resumed run reads the saved result instead.
+///
+/// The name stands for what the step does: after changing that, give it a new name, or runs that
+/// are resumed by a new version will use the old result. Work that was interrupted starts over, so
+/// it must be safe to repeat.
+pub fn step<T: std.Json>(name: str, work: () -> T fails E) -> T needs { Steps, Events } fails { RunError, E } {
+    let before = Steps.begin(name)?
+    if before.result is .Some(saved) { return decoded<T>(name, saved)? }
+    Events.emit("", .StepStarted { step: name.clone() })
+    errdefer Events.emit("", .StepFailed { step: name.clone() })
+    let value = work()?
+    finish_step(name, value)
+    value
+}
+
+/// Lets an agent work on `input` in a step of its own, outside the conversation. If it is
+/// interrupted, it goes on from its last message or tool call, like any other run.
+pub fn ask(step: str, config: Config, input: str) -> str needs { Model, Toolbox, Events, Steps, std.tasks.Tasks } fails { RunError } {
+    let before = Steps.begin(step)?
+    if before.result is .Some(saved) { return decoded<str>(step, saved)? }
+    errdefer Events.emit("", .StepFailed { step: step.clone() })
+    let text = work_in(step, config, input, before, .None)?
+    finish_step(step, text)
+    text
+}
+
+/// Like [[ask]], but the answer is a value instead of text. Every field of `T` must be required.
+/// The model gets a second chance if its answer can't be read as a `T`.
+pub fn ask_for<T: std.Json + Schema>(step: str, config: Config, input: str) -> T needs { Model, Toolbox, Events, Steps, std.tasks.Tasks } fails { RunError } {
+    let before = Steps.begin(step)?
+    if before.result is .Some(saved) { return decoded<T>(step, saved)? }
+    errdefer Events.emit("", .StepFailed { step: step.clone() })
+    let schema = agent.internal.schema<T>()
+    while before.added.len() > 1 && is_unusable<T>(before.added[before.added.len() - 1]) { let _ = before.added.pop() ?? Message.user("") }
+    let text = work_in(step, config, input, before, .Some(schema.clone()))?
+    let value = decoded<T>(step, text) catch {
+        RunError.Unusable { .. } => decoded<T>(step, work(step, config, [], Progress { added: [Message.user(input)] }, .Some(schema))?.text)?
+        _ => ?
+    }
+    finish_step(step, value)
+    value
+}
+
+/// Whether `m` is a finished answer that isn't a `T`.
+fn is_unusable<T: std.Json>(m: Message) -> bool {
+    if !(m.role is .assistant) || wants_tools(m) { return false }
+    let read: Result<T, std.json.Bad> = try std.json.decode<T>(m.text())
+    read is .Err(_)
+}
+
+/// Asks the same agent about every input, up to eight at a time, in steps named `step/1` and up.
+/// The answers keep the order of the inputs, and one that fails doesn't stop the others.
+pub fn ask_each(step: str, config: Config, inputs: [str]) -> Vec<Result<str, RunError>> needs { Model, Toolbox, Events, Steps, std.tasks.Tasks } {
+    let answers: Vec<Result<str, RunError>> = []
+    scope(max_concurrency = 8) {
+        let running = Vec.new_linear<std.tasks.Task<Result<str, RunError>, std.tasks.NoError>>()
+        for i in 0..inputs.len { running.push_linear(fork { try ask("$step/${i + 1}", config, inputs[i]) }) }
+        running.drain_with({ move t => answers.push(std.tasks.Task.join_ok(move t)) })
+    }
+    answers
+}
+
+fn work_in(step: str, config: Config, input: str, before: StepProgress, answer: Option<str>) -> str needs { Model, Toolbox, Events, std.tasks.Tasks } fails { RunError } {
+    Events.emit("", .StepStarted { step: step.clone() })
+    let progress = Progress { added: before.added.clone(), started: before.started.clone(), results: before.results.clone(), turns_forgiven: before.turns_forgiven }
+    if progress.added.is_empty() {
+        let question = Message.user(input)
+        Events.emit(step, .MessageAdded { message: question.clone() })
+        progress.added.push(question)
+    }
+    work(step, config, [], progress, answer)?.text
+}

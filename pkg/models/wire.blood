@@ -1,0 +1,106 @@
+namespace agent.models
+
+const LONGEST_REPLY_MS: u64 = 600000
+const LONGEST_SILENCE_MS: u64 = 120000
+
+/// One request to a model provider. `url` is plain HTTP to a local proxy that handles TLS.
+struct Call { url: str, headers: Vec<(str, str)> = [], body: str }
+
+/// What reading one stream event led to.
+@derive(std.Eq, std.Show)
+enum Step { More, Done, Failed { error: agent.ModelError } }
+
+fn authorized(call: Call) -> http.ClientRequest needs { Credentials } fails { agent.ModelError } {
+    let token = Credentials.bearer() catch { CredentialsError { why } => fail .Transport { why } }
+    try {
+        let request = http.ClientRequest.post(call.url)
+        if token is .Some(t) { request = request.with_bearer(t)? }
+        for (name, value) in call.headers { request = request.with_header(name, value)? }
+        request.with_json_body(call.body).with_timeout(http.ClientTimeout { headers_ms: LONGEST_SILENCE_MS, idle_ms: LONGEST_SILENCE_MS, total_ms: LONGEST_REPLY_MS })
+    } catch { _ => fail .Auth }
+}
+
+/// Sends the request and passes the data of each server-sent event to `take` until it is done.
+fn stream(call: Call, take: (std.json.Value) -> Step)
+    needs { Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+    fails { agent.ModelError }
+{
+    let request = authorized(call)?
+    let failure: Option<agent.ModelError> = .None
+    provide { http.TlsNone } {
+        try {
+            let s = http.HttpStream.open(request, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+            defer http.HttpStream.close(move s)
+            if s.is_ok() {
+                let parser = http.SseParser.new()
+                while s.next_sse(mut parser)? is .Some(event) {
+                    if event.data == "[DONE]" { break }
+                    match take(std.json.Value.parse(event.data)?) {
+                        .More => {}
+                        .Done => break
+                        .Failed { error } => { failure = .Some(error.clone()); break }
+                    }
+                }
+            } else {
+                let body = s.read_all_text()?
+                failure = .Some(error_for(s.status(), s.header("Retry-After"), body))
+            }
+        } catch {
+            std.json.Bad { .. } => fail .Transport { why: "the provider sent something that isn't JSON" }
+            error => fail .Transport { why: std.text.show(error) }
+        }
+    }
+    if failure is .Some(error) { fail error.clone() }
+}
+
+fn quoted(s: str) -> str { std.json.encode(s) }
+
+fn text_at(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(found) { found.as_str() ?? "" } else { "" }
+}
+
+fn number_at(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(found) { found.as_u64() ?? 0 } else { 0 }
+}
+
+const LONGEST_SHOWN_ERROR: u64 = 300
+
+/// The provider's own message from an error body, shortened.
+fn error_message(body: str) -> str {
+    let parsed = try std.json.Value.parse(body)
+    let found = if parsed is .Ok(v) {
+        let error: Option<std.json.Value> = if v.is_array() { (try v.at(0)).ok() } else { .Some(v.clone()) }
+        if error is .Some(e) && e.get_view("error") is .Some(inner) { text_at(inner.to_owned(), "message") } else { "" }
+    } else { "" }
+    shortened(if found.is_empty() { body.trim().clone() } else { found })
+}
+
+fn shortened(text: str) -> str {
+    if text.len() > LONGEST_SHOWN_ERROR { text[0..text.floor_char_boundary(LONGEST_SHOWN_ERROR)].clone() } else { text.clone() }
+}
+
+fn milliseconds(seconds: Option<str>) -> Option<u64> {
+    let .Some(s) = seconds else { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(s.trim())
+    if parsed is .Some(n) { .Some(std.num.min(n, 3600) * 1000) } else { .None }
+}
+
+fn error_for(status: u16, retry_after_s: Option<str>, body: str) -> agent.ModelError {
+    match status {
+        429 => .RateLimited { retry_after_ms: milliseconds(retry_after_s) }
+        401 | 403 => .Auth
+        404 => .UnknownModel
+        408 | 504 => .Timeout
+        413 => .ContextTooLong
+        500 | 502 | 503 | 529 => .Overloaded
+        _ => rejected(error_message(body))
+    }
+}
+
+const TOO_LONG_WORDINGS: Vec<str> = ["context length", "context window", "token count", "prompt is too long"]
+
+fn rejected(why: str) -> agent.ModelError {
+    if TOO_LONG_WORDINGS.any({ w => why.contains(w) }) { .ContextTooLong } else { .BadRequest { why: why.clone() } }
+}
+
+fn failure(error: agent.ModelError, text_sent: bool) -> agent.ModelFailure { agent.ModelFailure { error: error.clone(), text_sent } }

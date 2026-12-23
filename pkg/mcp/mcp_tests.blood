@@ -1,0 +1,48 @@
+namespace agent.mcp_tests
+
+fn tool(json: str) -> Option<agent.mcp.Tool> fails { std.json.Bad } { agent.mcp.read_tool(std.json.Value.parse(json)?, "docs") }
+
+test "tool names fit every model provider" {
+    assert agent.mcp.offered_name("docs", "search") == "docs_search"
+    assert agent.mcp.offered_name("my docs", "a.b/ç") == "my_docs_a_b__"
+    let long = agent.mcp.offered_name("docs", "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij")
+    assert long.len() == 64
+}
+
+test "read-only tools may be repeated after an interruption" {
+    let reads = tool(r#"{"name":"a","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}"#)?
+    let writes = tool(r#"{"name":"a","inputSchema":{"type":"object"}}"#)?
+    assert reads is .Some(r) && r.read_only
+    assert writes is .Some(w) && !w.read_only
+}
+
+test "header values survive the trip" {
+    assert agent.mcp.header_value("us-west1") == "us-west1"
+    assert agent.mcp.header_value("Hello, 世界") == "=?base64?SGVsbG8sIOS4lueVjA==?="
+    assert agent.mcp.header_value(" padded ") == "=?base64?IHBhZGRlZCA=?="
+    assert agent.mcp.header_value("line1\nline2") == "=?base64?bGluZTEKbGluZTI=?="
+    assert agent.mcp.header_value("=?base64?literal?=") == "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="
+}
+
+test "arguments that aren't a JSON object never reach a server" {
+    let .Some(t) = tool(r#"{"name":"a","inputSchema":{"type":"object"}}"#)? else { assert false; return }
+    assert (try agent.mcp.tool_request(t, "{\"a\":")).is_err()
+    assert (try agent.mcp.tool_request(t, "[1]")).is_err()
+    assert (try agent.mcp.tool_request(t, "{}")).is_ok()
+}
+
+test "long results are cut between characters" {
+    let text = agent.mcp.cut("åååå", 5)
+    assert text.starts_with("åå\n[Cut here: the first 4 of 8 bytes")
+    assert agent.mcp.cut("åååå", 8) == "åååå"
+}
+
+test "requests are valid JSON in both versions" {
+    let ask = agent.mcp.Ask { method: "tools/call", fields: "\"name\":\"a\",\"arguments\":{}" }
+    let modern = std.json.Value.parse(agent.mcp.encoded(ask, 3, true))?
+    let legacy = std.json.Value.parse(agent.mcp.encoded(ask, 3, false))?
+    assert modern.get("params")?.get("_meta")?.get("io.modelcontextprotocol/protocolVersion")?.as_str() == .Some("2026-07-28")
+    assert legacy.get("params")?.get_view("_meta").is_none() && legacy.get("id")?.as_u64() == .Some(3)
+    let empty = std.json.Value.parse(agent.mcp.encoded(agent.mcp.Ask { method: "tools/list" }, 1, true))?
+    assert empty.get("params")?.len() == 1
+}

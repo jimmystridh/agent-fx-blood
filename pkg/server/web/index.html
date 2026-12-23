@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Agents</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+<body>
+<nav id="side" aria-label="Conversations">
+  <header><img src="/icon.svg" alt="" width="22" height="22"><h1>Agents</h1><button id="new" type="button">New</button></header>
+  <ol id="list"></ol>
+  <footer id="who"></footer>
+</nav>
+<div id="shade"></div>
+<main>
+  <button id="menu" type="button" aria-label="Show conversations" aria-expanded="false" aria-controls="side"></button>
+  <div id="scroll"><div id="log" role="log" aria-live="polite"></div></div>
+  <form id="ask">
+    <textarea id="input" rows="1" placeholder="Ask something" aria-label="Your question" required autofocus></textarea>
+    <div id="controls">
+      <select id="agent" aria-label="Who should answer"></select><span id="about"></span>
+      <button id="send">Send</button><button id="stop" type="button" hidden>Stop</button>
+    </div>
+  </form>
+</main>
+</html>

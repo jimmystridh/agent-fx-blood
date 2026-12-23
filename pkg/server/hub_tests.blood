@@ -1,0 +1,51 @@
+namespace agent.server.hub_tests
+
+fn text(seq: i64, bytes: u64) -> agent.server.Saved {
+    let long = std.bytes.Bytes.new()
+    for _ in 0..bytes { long.push_byte('x') }
+    agent.server.Saved { seq, kind: "text.delta", body: "{\"text\":\"${long.to_str() ?? ""}\"}" }
+}
+
+test "a slow viewer gets everything, a little at a time" {
+    provide { agent.server.Hub.Memory } {
+        agent.server.Hub.join(1, "r", 0)
+        for seq in 1..=8 { agent.server.Hub.saved("r", text(seq.to_i64(), 100000), false) }
+        let whole = std.bytes.Bytes.new()
+        let pulls: u64 = 0
+        loop {
+            let piece = std.bytes.Bytes.new()
+            let step = agent.server.Hub.drain(1, mut piece)
+            assert piece.len() <= 65536
+            whole.push_bytes(piece.view_of())
+            pulls += 1
+            if !(step is .More) { break }
+        }
+        assert whole.len() > 800000 && pulls > 12
+        let nothing = std.bytes.Bytes.new()
+        assert agent.server.Hub.drain(1, mut nothing) is .Wait
+        assert nothing.is_empty()
+    }
+}
+
+test "a viewer that is never fetched for is forgotten" {
+    provide { agent.server.Hub.Memory } {
+        agent.server.Hub.join(1, "r", 0)
+        agent.server.Hub.join(2, "r", 0)
+        for _ in 0..6 {
+            agent.server.Hub.ping()
+            let out = std.bytes.Bytes.new()
+            let _ = agent.server.Hub.drain(2, mut out)
+        }
+        assert agent.server.Hub.viewers() == 1
+        let out = std.bytes.Bytes.new()
+        assert agent.server.Hub.drain(1, mut out) is .Done
+    }
+}
+
+test "the last possible position doesn't overflow" {
+    provide { agent.server.Hub.Memory } {
+        agent.server.Hub.join(1, "r", std.i64.MAX)
+        agent.server.Hub.saved("r", text(1, 1), true)
+        assert agent.server.Hub.lagging().len() == 1
+    }
+}

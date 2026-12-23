@@ -1,0 +1,4 @@
+Package {
+    name: "isolate"
+    entry: "isolate.main"
+}

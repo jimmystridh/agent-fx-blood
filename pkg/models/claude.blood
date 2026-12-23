@@ -1,0 +1,178 @@
+namespace agent.models
+
+const CLAUDE: str = "anthropic"
+
+/// Claude through Google Cloud, signed in with a Google token. `models_url` ends in
+/// `/publishers/anthropic/models` and is plain HTTP to a local proxy that handles TLS.
+pub layer agent.Model.ClaudeOnGoogle(models_url: str): agent.Model
+    needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+{
+    fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
+        let headers: Vec<(str, str)> = [("anthropic-beta", THINKING_CONTROLS)]
+        ask_claude(request.step, Call { url: "$models_url/${request.model}:streamRawPredict", headers, body: claude_body(request, "\"anthropic_version\":\"vertex-2023-10-16\"") })?
+    }
+}
+
+/// Claude on Anthropic's own API. `url` is plain HTTP to a local proxy that handles TLS and adds
+/// the `x-api-key` header.
+pub layer agent.Model.Claude(url: str): agent.Model
+    needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+{
+    fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
+        let headers: Vec<(str, str)> = [("anthropic-version", "2026-10-21"), ("anthropic-beta", THINKING_CONTROLS)]
+        ask_claude(request.step, Call { url: url.clone(), headers, body: claude_body(request, "\"model\":${quoted(request.model)}") })?
+    }
+}
+
+/// Lets a request say what to do with reasoning that no longer matches the conversation. That
+/// happens when a deployment changes an agent's instructions or tools: the old reasoning is then
+/// dropped, where it would otherwise fail the request.
+const THINKING_CONTROLS: str = "thinking-binding-controls-2026-08-01"
+
+fn ask_claude(step: str, call: Call) -> agent.Reply
+    needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+    fails { agent.ModelFailure }
+{
+    let so_far = ClaudeReply {}
+    let outcome: Result<agent.Reply, agent.ModelError> = try {
+        stream(call, { event =>
+            let (next, text) = so_far.add(event)
+            if !text.is_empty() { agent.Events.emit(step, .TextDelta { text }) }
+            next
+        })?
+        so_far.finish()?
+    }
+    match outcome { .Ok(reply) => reply.clone(), .Err(error) => fail failure(error, so_far.text_sent) }
+}
+
+/// Claude accepts only letters, digits, `_` and `-` in tool call IDs. Other providers' may differ.
+fn claude_id(id: str) -> str {
+    let out = ""
+    for c in id.chars() {
+        let allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        std.text.push_char(mut out, std.text.Char(if allowed { c } else { '_' }))
+    }
+    out
+}
+
+/// Tool arguments as a JSON object, even if the model wrote something else.
+fn claude_input(args: str) -> str {
+    let parsed = try std.json.Value.parse(args)
+    if parsed is .Ok(v) && v.is_object() { args.clone() } else { "{\"INVALID_JSON\":${quoted(args)}}" }
+}
+
+fn claude_block(p: agent.Part) -> Option<str> {
+    match p {
+        .Text { text } => if text.trim().is_empty() { .None } else { .Some("{\"type\":\"text\",\"text\":${quoted(text)}}") }
+        .ToolCall { id, name, args } => .Some("{\"type\":\"tool_use\",\"id\":${quoted(claude_id(id))},\"name\":${quoted(name)},\"input\":${claude_input(args)}}")
+        .ToolResult { id, content, is_error } => .Some("{\"type\":\"tool_result\",\"tool_use_id\":${quoted(claude_id(id))},\"content\":${quoted(content)},\"is_error\":$is_error}")
+        .Opaque { provider, json } => if provider == CLAUDE { .Some(json.clone()) } else { .None }
+    }
+}
+
+fn claude_body(r: agent.Request, host_fields: str) -> str {
+    let messages: Vec<str> = []
+    for m in r.messages {
+        let blocks: Vec<str> = []
+        for p in m.parts { if claude_block(p) is .Some(b) { blocks.push(b.clone()) } }
+        let role = if m.role is .assistant { "assistant" } else { "user" }
+        if !blocks.is_empty() { messages.push("{\"role\":\"$role\",\"content\":[${std.text.join(blocks, ",")}]}") }
+    }
+    let tools: Vec<str> = []
+    for t in r.tools {
+        tools.push("{\"name\":${quoted(t.name)},\"description\":${quoted(t.description)},\"input_schema\":${t.schema},\"eager_input_streaming\":true}")
+    }
+    let system = if r.system.is_empty() { "" } else { ",\"system\":${quoted(r.system)}" }
+    let tool_list = if tools.is_empty() { "" } else { ",\"tools\":[${std.text.join(tools, ",")}]" }
+    let output: Vec<str> = []
+    if r.effort is .Some(e) { output.push("\"effort\":\"${e.name()}\"") }
+    if r.answer is .Some(schema) { output.push("\"format\":{\"type\":\"json_schema\",\"schema\":$schema}") }
+    let output_config = if output.is_empty() { "" } else { ",\"output_config\":{${std.text.join(output, ",")}}" }
+    "{$host_fields,\"stream\":true,\"max_tokens\":${r.max_output_tokens},\"cache_control\":{\"type\":\"ephemeral\"},\"thinking\":{\"type\":\"adaptive\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}$system$tool_list$output_config,\"messages\":[${std.text.join(messages, ",")}]}"
+}
+
+/// One content block under construction. `start` is the block as it was announced.
+struct ClaudeBlock { index: u64, kind: str, start: std.json.Value, text: str = "", signature: str = "" }
+
+struct ClaudeReply { blocks: Vec<ClaudeBlock> = [], text_sent: bool = false, stop: str = "", explanation: str = "", usage: agent.Usage = agent.Usage {} }
+
+fn ClaudeReply.count(mut a: ClaudeReply, u: std.json.Value) {
+    let cached = number_at(u, "cache_read_input_tokens")
+    let input = number_at(u, "input_tokens") + number_at(u, "cache_creation_input_tokens") + cached
+    if input > 0 { a.usage.input_tokens = input; a.usage.cached_input_tokens = cached }
+    a.usage.output_tokens = std.num.max(a.usage.output_tokens, number_at(u, "output_tokens"))
+}
+
+/// Takes in one event. Returns what to do next and the text it added to the answer.
+fn ClaudeReply.add(mut a: ClaudeReply, event: std.json.Value) -> (Step, str) {
+    match text_at(event, "type") {
+        "message_start" => if event.get_view("message") is .Some(m) && m.get_view("usage") is .Some(u) { a.count(u.to_owned()) }
+        "content_block_start" => if event.get_view("content_block") is .Some(b) {
+            let start = b.to_owned()
+            a.blocks.push(ClaudeBlock { index: number_at(event, "index"), kind: text_at(start, "type"), start })
+        }
+        "content_block_delta" => if event.get_view("delta") is .Some(d) {
+            let index = number_at(event, "index")
+            let at = a.blocks.find_index({ b => b.index == index }) ?? return (.Failed { error: .Transport { why: "Claude sent part of a block it never started" } }, "")
+            let delta = d.to_owned()
+            match text_at(delta, "type") {
+                "text_delta" => {
+                    let text = text_at(delta, "text")
+                    a.blocks[at].text.push(text)
+                    if !text.is_empty() { a.text_sent = true }
+                    return (.More, text)
+                }
+                "thinking_delta" => a.blocks[at].text.push(text_at(delta, "thinking"))
+                "signature_delta" => a.blocks[at].signature = text_at(delta, "signature")
+                "input_json_delta" => a.blocks[at].text.push(text_at(delta, "partial_json"))
+                _ => {}
+            }
+        }
+        "message_delta" => {
+            if event.get_view("usage") is .Some(u) { a.count(u.to_owned()) }
+            if event.get_view("delta") is .Some(d) {
+                a.stop = text_at(d.to_owned(), "stop_reason")
+                if d.get_view("stop_details") is .Some(why) { a.explanation = text_at(why.to_owned(), "explanation") }
+            }
+        }
+        "message_stop" => return (.Done, "")
+        "error" => return (.Failed { error: if event.get_view("error") is .Some(e) { claude_error(e.to_owned()) } else { .Overloaded } }, "")
+        _ => {}
+    }
+    (.More, "")
+}
+
+fn claude_error(e: std.json.Value) -> agent.ModelError {
+    match text_at(e, "type") {
+        "overloaded_error" | "api_error" => .Overloaded
+        "rate_limit_error" => .RateLimited { retry_after_ms: .None }
+        "timeout_error" => .Timeout
+        "authentication_error" | "permission_error" => .Auth
+        "not_found_error" => .UnknownModel
+        _ => rejected(shortened(text_at(e, "message")))
+    }
+}
+
+fn claude_part(b: ClaudeBlock) -> agent.Part {
+    match b.kind {
+        "text" => .Text { text: b.text.clone() }
+        "tool_use" => .ToolCall { id: text_at(b.start, "id"), name: text_at(b.start, "name"), args: if b.text.is_empty() { "{}" } else { b.text.clone() } }
+        "thinking" => .Opaque { provider: CLAUDE.clone(), json: "{\"type\":\"thinking\",\"thinking\":${quoted(b.text)},\"signature\":${quoted(b.signature)}}" }
+        _ => .Opaque { provider: CLAUDE.clone(), json: b.start.encode() }
+    }
+}
+
+fn ClaudeReply.finish(a: ClaudeReply) -> agent.Reply fails { agent.ModelError } {
+    let stop: agent.Stop = match a.stop {
+        "" => fail .Transport { why: "the stream ended early" }
+        "tool_use" => .ToolUse
+        "max_tokens" => .MaxTokens
+        "model_context_window_exceeded" => fail .ContextTooLong
+        "schema_enforcement_failed" => fail .Overloaded
+        "refusal" => fail .Refused { why: if a.explanation.is_empty() { "Claude's safety check stopped the reply" } else { a.explanation.clone() } }
+        _ => .EndTurn
+    }
+    let parts: Vec<agent.Part> = []
+    for b in a.blocks { parts.push(claude_part(b)) }
+    agent.Reply { parts, stop, usage: a.usage }
+}

@@ -1,0 +1,6 @@
+.blood/
+*-bin
+*.db*
+cases.json
+__pycache__/
+deploy/settings.env

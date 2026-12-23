@@ -1,0 +1,121 @@
+namespace agent.workflow_tests
+
+/// Answers from what it is asked, since steps that run side by side ask in any order.
+layer agent.Model.Parrot: agent.Model needs { agent.Events } {
+    fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
+        let last = request.messages[request.messages.len() - 1].text()
+        if last == "fail" { fail agent.ModelFailure { error: .Auth } }
+        let text = if request.answer is .Some(_) { last } else { "you said $last" }
+        agent.Events.emit(request.step, .TextDelta { text: text.clone() })
+        agent.Reply { parts: [.Text { text }], stop: .EndTurn, usage: agent.Usage { input_tokens: 1, output_tokens: 1 } }
+    }
+}
+
+bundle Quiet = { std.tasks.PoolTasks, agent.Events.Record, agent.Model.Parrot, agent.Toolbox.Empty }
+
+fn config() -> agent.Config { agent.Config { model: "m" } }
+
+fn kinds(events: [agent.Event]) -> str {
+    let found: Vec<str> = []
+    for e in events {
+        found.push(match e {
+            .StepStarted { step } => "+$step"
+            .StepFinished { step, .. } => "-$step"
+            .StepFailed { step } => "!$step"
+            .MessageAdded { message } => std.json.encode(message.role).replace("\"", "")
+            .TextDelta { .. } => "text"
+            .ModelAsked { .. } => "asked"
+            .TokensUsed { .. } => "usage"
+            _ => "tool"
+        })
+    }
+    std.text.join(found, " ")
+}
+
+@derive(std.Json, agent.Schema, Eq, Show)
+struct Plan { questions: Vec<str>, deep: bool }
+
+test "an agent in a step stays out of the conversation" {
+    provide { Quiet, agent.Steps.Of(agent.Progress { added: [] }) } {
+        assert agent.ask("greet", config(), "hi")? == "you said hi"
+        assert kinds(agent.Recorded.events("")) == "+greet -greet"
+        assert kinds(agent.Recorded.events("greet")) == "user asked text usage assistant"
+    }
+}
+
+test "an answer can be a value" {
+    provide { Quiet, agent.Steps.Of(agent.Progress { added: [] }) } {
+        let plan: Plan = agent.ask_for("plan", config(), r#"{"questions":["a","b"],"deep":true}"#)?
+        assert plan == Plan { questions: ["a", "b"], deep: true }
+        let bad: Result<Plan, agent.RunError> = try agent.ask_for("again", config(), r#"{"questions":3}"#)
+        assert bad is .Err(.Unusable { step, .. }) && step == "again"
+        assert kinds(agent.Recorded.events("")) == "+plan -plan +again !again"
+    }
+}
+
+test "an unusable answer is asked for once more" {
+    provide { std.tasks.PoolTasks, agent.Events.Record, agent.Toolbox.Empty, agent.Model.Script([.say("Sure!"), .say(r#"{"questions":["a"],"deep":false}"#)]), agent.Steps.Of(agent.Progress { added: [] }) } {
+        let plan: Plan = agent.ask_for("plan", config(), "?")?
+        assert plan.questions == ["a"]
+        assert agent.Script.requests()[1].messages.len() == 1
+        assert kinds(agent.Recorded.events("plan")) == "user asked text usage assistant asked text usage assistant"
+    }
+}
+
+test "a resumed run doesn't keep an unusable answer" {
+    let before = agent.StepProgress { step: "plan", added: [agent.Message.user(r#"{"questions":["b"],"deep":true}"#), agent.Message { role: .assistant, parts: [.Text { text: "Sure!" }] }] }
+    provide { Quiet, agent.Steps.Of(agent.Progress { added: [], steps: [before] }) } {
+        let plan: Plan = agent.ask_for("plan", config(), "?")?
+        assert plan.questions == ["b"]
+    }
+}
+
+test "the model gets the schema of the answer" {
+    provide { std.tasks.PoolTasks, agent.Events.Ignore, agent.Toolbox.Empty, agent.Model.Script([.say(r#"{"questions":[],"deep":false}"#)]), agent.Steps.Of(agent.Progress { added: [] }) } {
+        let _: Plan = agent.ask_for("plan", config(), "?")?
+        assert agent.Script.requests()[0].answer == .Some(r#"{"type":"object","properties":{"questions":{"type":"array","items":{"type":"string"}},"deep":{"type":"boolean"}},"required":["questions","deep"],"additionalProperties":false}"#)
+    }
+}
+
+test "answers keep the order of the questions, and a failure stays alone" {
+    provide { Quiet, agent.Steps.Of(agent.Progress { added: [] }) } {
+        let inputs: Vec<str> = []
+        for i in 0..20 { inputs.push(if i == 7 { "fail" } else { "$i" }) }
+        let answers = agent.ask_each("q", config(), inputs)
+        assert answers.len() == 20
+        for i in 0..20 {
+            if i == 7 { assert answers[i] == .Err(.Model { error: .Auth }) } else { assert answers[i] == .Ok("you said $i") }
+        }
+    }
+}
+
+test "a resumed run repeats no finished step, and an agent goes on where it was" {
+    let before = agent.Progress { added: [agent.Message.user("go")], steps: [
+        agent.StepProgress { step: "count", result: .Some("41") }
+        agent.StepProgress { step: "greet", result: .Some("\"saved\"") }
+        agent.StepProgress { step: "half", added: [agent.Message.user("original")] }
+    ] }
+    provide { Quiet, agent.Steps.Of(before) } {
+        assert agent.step<u64>("count", { => 1 })? == 41
+        assert agent.ask("greet", config(), "hi")? == "saved"
+        assert agent.ask("half", config(), "changed since")? == "you said original"
+        assert agent.step<u64>("new", { => 2 })? == 2
+        assert kinds(agent.Recorded.events("")) == "+half -half +new -new"
+        assert kinds(agent.Recorded.events("half")) == "asked text usage assistant"
+    }
+}
+
+test "a step says when it fails" {
+    provide { Quiet, agent.Steps.Of(agent.Progress { added: [] }) } {
+        assert (try agent.ask("a", config(), "fail")).is_err()
+        assert kinds(agent.Recorded.events("")) == "+a !a"
+    }
+}
+
+test "every step needs its own name" {
+    provide { Quiet, agent.Steps.Of(agent.Progress { added: [] }) } {
+        assert agent.step<u64>("a", { => 1 })? == 1
+        assert (try agent.step<u64>("a", { => 2 })) == .Err(.RepeatedStep { step: "a" })
+        assert (try agent.ask("", config(), "hi")) == .Err(.RepeatedStep { step: "" })
+    }
+}

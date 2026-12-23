@@ -1,0 +1,140 @@
+namespace agent.server
+
+/// The signed-in user. `id` never changes; `email` is for display.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Caller { id: str, email: str }
+
+pub struct Denied { why: str }
+
+/// Decides who is calling from the request's IAP token.
+pub shareable service SignIn { fn caller(token: Option<str>) -> Caller fails { Denied } }
+
+/// Treats every request as `email`, for local development.
+pub layer SignIn.Dev(email: str): SignIn {
+    fn caller(_token: Option<str>) -> Caller fails { Denied } { Caller { id: "dev:$email", email: email.clone() } }
+}
+
+@derive(std.Json)
+struct Header { alg: str, kid: str }
+
+@derive(std.Json)
+struct Claims { iss: str, aud: str, sub: str, exp: u64, email: str = "" }
+
+@derive(std.Json)
+struct Key { kid: str, crv: str, x: str, y: str }
+
+@derive(std.Json)
+struct KeySet { keys: Vec<Key> }
+
+struct KnownKeys { keys: Vec<Key> = [], fetched_at: Option<u64> = .None }
+
+const BETWEEN_KEY_FETCHES_NS: u64 = 60000000000
+
+/// Accepts tokens that Identity-Aware Proxy signed for `audience`. `keys_url` serves Google's
+/// public keys over plain HTTP, through a local proxy that handles TLS.
+pub layer SignIn.Iap(audience: str, keys_url: str): SignIn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let known: std.sync.Shared<std.sync.Mutex<KnownKeys>> = std.sync.Shared.new_mutex(KnownKeys {})
+
+    fn caller(token: Option<str>) -> Caller fails { Denied } {
+        let .Some(t) = token else { fail Denied { why: "no sign-in token" } }
+        let kid = header_of(t)?.kid.clone()
+        let point = match std.sync.Shared.with_mutex(known, { mut k => try k.point(kid, keys_url) }) {
+            .Ok(p) => p.clone()
+            .Err(denied) => fail Denied { why: denied.why.clone() }
+        }
+        let .Some(public) = point else { fail Denied { why: "signed with an unknown key" } }
+        verify(t, public, audience, (std.sys.Clock.wall().ns / 1000000000).to_u64())?
+    }
+}
+
+/// The public point of key `kid`, fetching Google's keys if it's new. Others wait meanwhile, so
+/// that requests arriving together aren't refused.
+fn KnownKeys.point(mut k: KnownKeys, kid: str, url: str) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Denied } {
+    let found = point_of(k.keys, kid)
+    let now = std.sys.Clock.now()
+    let fetched_recently = if k.fetched_at is .Some(at) { now - at < BETWEEN_KEY_FETCHES_NS } else { false }
+    if found.is_some() || fetched_recently { return found }
+    k.keys = fetch_keys(url)?
+    k.fetched_at = .Some(now)
+    point_of(k.keys, kid)
+}
+
+fn fetch_keys(url: str) -> Vec<Key> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Denied } {
+    provide { http.TlsNone } {
+        try {
+            let s = http.HttpStream.open(http.ClientRequest.get(url), http.StreamConfig { allow_http: true, allow_private_ips: true })?
+            defer http.HttpStream.close(move s)
+            std.json.decode<KeySet>(s.read_all_text()?)?.keys.clone()
+        } catch { _ => fail Denied { why: "Google's public keys can't be fetched" } }
+    }
+}
+
+/// The uncompressed public point of key `kid`.
+fn point_of(keys: Vec<Key>, kid: str) -> Option<Vec<u8>> {
+    for k in keys {
+        if k.kid == kid && k.crv == "P-256" {
+            let x: Option<Vec<u8>> = try unbase64(k.x)
+            let y: Option<Vec<u8>> = try unbase64(k.y)
+            if x is .Some(xs) && y is .Some(ys) && xs.len() == 32 && ys.len() == 32 {
+                let point: Vec<u8> = [4]
+                for b in xs { point.push(b) }
+                for b in ys { point.push(b) }
+                return .Some(point)
+            }
+        }
+    }
+    .None
+}
+
+fn unbase64(s: str) -> Vec<u8> fails { Denied } {
+    std.enc.base64_decode_vec(std.bytes.of_str(s), .UrlNoPad) catch { _ => fail Denied { why: "malformed token" } }
+}
+
+fn unbase64_text(s: str) -> str fails { Denied } {
+    std.text.from_utf8(unbase64(s)?) catch { _ => fail Denied { why: "malformed token" } }
+}
+
+fn header_of(token: str) -> Header fails { Denied } {
+    let parts = token.split(".")
+    if parts.len() != 3 { fail Denied { why: "malformed token" } }
+    let text = unbase64_text(parts[0])?
+    std.json.decode<Header>(text) catch { _ => fail Denied { why: "malformed token" } }
+}
+
+fn verify(token: str, point: [u8], audience: str, now_s: u64) -> Caller fails { Denied } {
+    if header_of(token)?.alg != "ES256" { fail Denied { why: "unexpected signature type" } }
+    let parts = token.split(".")
+    let signature = unbase64(parts[2])?
+    if signature.len() != 64 { fail Denied { why: "malformed signature" } }
+    let digest = std.crypto.sha256(std.bytes.of_str("${parts[0]}.${parts[1]}"))
+    tls.ecdsa_verify(.P256, point, digest, der(signature)) catch { _ => fail Denied { why: "wrong signature" } }
+    let text = unbase64_text(parts[1])?
+    let claims = std.json.decode<Claims>(text) catch { _ => fail Denied { why: "malformed claims" } }
+    if claims.iss != "https://cloud.google.com/iap" { fail Denied { why: "wrong issuer" } }
+    if claims.aud != audience { fail Denied { why: "meant for another service" } }
+    if claims.exp <= now_s { fail Denied { why: "expired" } }
+    if claims.sub.is_empty() { fail Denied { why: "no user" } }
+    Caller { id: claims.sub.clone(), email: claims.email.clone() }
+}
+
+/// An ECDSA signature as DER, from the two 32-byte numbers used in tokens.
+fn der(raw: [u8]) -> std.bytes.Bytes {
+    let numbers = std.bytes.Bytes.new()
+    push_der_number(mut numbers, raw[0..32])
+    push_der_number(mut numbers, raw[32..64])
+    let out = std.bytes.Bytes.new()
+    out.push_byte(48)
+    out.push_byte(numbers.len().to_u8())
+    out.push_bytes(numbers)
+    out
+}
+
+fn push_der_number(mut out: std.bytes.Bytes, n: [u8]) {
+    let start: u64 = 0
+    while start + 1 < n.len && n[start] == 0 { start += 1 }
+    let pad: u64 = if n[start] >= 128 { 1 } else { 0 }
+    out.push_byte(2)
+    out.push_byte((n.len - start + pad).to_u8())
+    if pad == 1 { out.push_byte(0) }
+    out.push_bytes(n[start..n.len])
+}

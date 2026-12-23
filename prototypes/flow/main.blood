@@ -1,0 +1,60 @@
+namespace flow
+
+pub struct StepError { why: str }
+
+pub shareable service Journal {
+    fn load(key: str) -> Option<str>
+    fn save(key: str, value: str)
+}
+
+pub layer Journal.Memory(entries: std.sync.Shared<std.sync.Mutex<Map<str, str>>>): Journal {
+    fn load(key: str) -> Option<str> { std.sync.Shared.with_mutex(entries, { m => m.lookup(key) }) }
+    fn save(key: str, value: str) { std.sync.Shared.with_mutex(entries, { mut m => m.insert(key.clone(), value.clone()) }) }
+}
+
+/// Runs `body` once; later runs of the same workflow read its saved result instead.
+pub fn step<T: std.Json>(key: str, body: () -> T fails E) -> T needs { Journal } fails E {
+    let saved: Option<T> = match Journal.load(key) {
+        .Some(text) => (try std.json.decode<T>(text)).ok()
+        .None => .None
+    }
+    if move saved is .Some(old) { return old }
+    let fresh = body()?
+    Journal.save(key, std.json.encode(fresh))
+    fresh
+}
+
+pub service Counter { fn hit() -> u64 }
+
+@derive(std.Json, Eq)
+pub struct Draft { text: str, score: u64 }
+
+fn write_draft(topic: str) -> Draft { Draft { text: "draft about $topic", score: 7 } }
+fn review(d: Draft, who: str, down: bool) -> str fails { StepError } {
+    if down { fail StepError { why: "$who offline" } }
+    "$who liked ${d.text}"
+}
+
+fn pipeline(topic: str, down: bool) -> str needs { Journal, std.tasks.Tasks } fails { StepError } {
+    let draft: Draft = step("draft", { => write_draft(topic) })
+    let (a, b) = all {
+        step<str>("review/ann", { => review(draft, "ann", false)? })?,
+        step<str>("review/bo", { => review(draft, "bo", down)? })?,
+    }
+    "$a; $b"
+}
+
+pub fn main() {}
+
+test "a failed workflow resumes from its journal" {
+    provide { std.tasks.PoolTasks } {
+        let entries: std.sync.Shared<std.sync.Mutex<Map<str, str>>> = std.sync.Shared.new_mutex(Map.new())
+        defer std.sync.Shared.release_mutex(move entries)
+        provide { Journal.Memory(entries) } {
+            let first = try pipeline("tea", true)
+            assert first.is_err()
+            assert Journal.load("draft").is_some() && Journal.load("review/bo").is_none()
+            assert pipeline("tea", false)? == "ann liked draft about tea; bo liked draft about tea"
+        }
+    }
+}

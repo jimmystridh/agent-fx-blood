@@ -1,0 +1,40 @@
+namespace agent
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum Role { user, assistant, tool }
+
+@derive(std.Json, Eq, Show)
+pub enum Part {
+    Text { text: str }
+    ToolCall { id: str, name: str, args: str }
+    ToolResult { id: str, content: str, is_error: bool }
+    /// Provider data that must be sent back unchanged, such as signed reasoning.
+    Opaque { provider: str, json: str }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Message { role: Role, parts: Vec<Part> }
+
+pub fn Message.user(text: str) -> Message { Message { role: .user, parts: [.Text { text: text.clone() }] } }
+
+/// All text parts, joined.
+pub fn Message.text(m: Message) -> str {
+    let out = ""
+    for p in m.parts { if p is .Text { text } { out.push(text) } }
+    out
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct Usage {
+    /// Everything the model read, including what came from the provider's cache.
+    input_tokens: u64 = 0
+    /// Everything it wrote, including reasoning.
+    output_tokens: u64 = 0
+    cached_input_tokens: u64 = 0
+}
+
+pub fn Usage.add(mut total: Usage, more: Usage) {
+    total.input_tokens += more.input_tokens
+    total.output_tokens += more.output_tokens
+    total.cached_input_tokens += more.cached_input_tokens
+}

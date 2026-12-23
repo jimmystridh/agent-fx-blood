@@ -1,0 +1,48 @@
+namespace agent.models
+
+/// Where to trade a Google identity for an Entra token. `login_url` is plain HTTP to a local proxy
+/// for `https://login.microsoftonline.com`.
+pub struct EntraApp { login_url: str, tenant: str, client: str, scope: str = "https://ai.azure.com/.default", identity_url: str = "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/identity" }
+
+@derive(std.Json)
+struct EntraToken { access_token: str, expires_in: u64 }
+
+struct Kept { token: str, until_ms: u64 }
+
+const RENEW_BEFORE_MS: u64 = 120000
+
+/// Signs in to Azure without a stored secret: the Entra app trusts this Google service account.
+/// The token is kept until shortly before it expires.
+pub layer Credentials.Entra(app: EntraApp): Credentials needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let kept: std.sync.Shared<std.sync.Mutex<Kept>> = std.sync.Shared.new_mutex(Kept { token: "", until_ms: 0 })
+
+    fn bearer() -> Option<str> fails { CredentialsError } {
+        let now = std.sys.Clock.now() / 1000000
+        let known = std.sync.Shared.with_mutex(kept, { k => if k.until_ms > now + RENEW_BEFORE_MS { k.token.clone() } else { "" } })
+        if !known.is_empty() { return .Some(known) }
+        let fresh = trade(app)?
+        std.sync.Shared.with_mutex(kept, { mut k => k.token = fresh.access_token.clone(); k.until_ms = now + fresh.expires_in * 1000 })
+        .Some(fresh.access_token.clone())
+    }
+}
+
+fn push_field(mut form: str, name: str, value: str) {
+    form.push("&$name=")
+    std.url.encode_form(mut form, value)
+}
+
+fn trade(app: EntraApp) -> EntraToken needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { CredentialsError } {
+    try {
+        let ask = http.ClientRequest.get("${app.identity_url}?audience=api%3A%2F%2FAzureADTokenExchange").with_header("Metadata-Flavor", "Google")?
+        let identity = fetch_text(ask, "the metadata server")?
+        let form = "grant_type=client_credentials&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer"
+        push_field(mut form, "client_id", app.client)
+        push_field(mut form, "scope", app.scope)
+        push_field(mut form, "client_assertion", identity.trim())
+        let sent = http.ClientRequest.post("${app.login_url}/${app.tenant}/oauth2/v2.0/token").with_text_body(form).with_header("Content-Type", "application/x-www-form-urlencoded")?
+        std.json.decode<EntraToken>(fetch_text(sent, "Microsoft Entra")?)?
+    } catch {
+        CredentialsError { why } => fail CredentialsError { why }
+        _ => fail CredentialsError { why: "Microsoft Entra's answer was not a token" }
+    }
+}

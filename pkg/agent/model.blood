@@ -1,0 +1,111 @@
+namespace agent
+
+/// How long the model thinks before it answers.
+@derive(Eq, Show, std.Name, Copy)
+pub enum Effort { low, medium, high }
+
+@derive(Eq, Show)
+pub struct Request {
+    model: str
+    /// Named in traces. See [[Config]].
+    provider: str = ""
+    system: str
+    messages: Vec<Message>
+    tools: Vec<ToolSpec>
+    max_output_tokens: u64
+    /// The provider's own default if not set.
+    effort: Option<Effort> = .None
+    /// JSON Schema that the final answer must follow, if it isn't meant to be read as text.
+    answer: Option<str> = .None
+    /// The step in which text is reported. See [[Events]].
+    step: str = ""
+}
+
+@derive(Eq, Show, Copy)
+pub enum Stop { EndTurn, ToolUse, MaxTokens }
+
+@derive(Eq, Show)
+pub struct Reply { parts: Vec<Part>, stop: Stop, usage: Usage = Usage {} }
+
+@derive(Eq, Show)
+pub enum ModelError {
+    RateLimited { retry_after_ms: Option<u64> }
+    Overloaded
+    Timeout
+    Transport { why: str }
+    ContextTooLong
+    Refused { why: str }
+    Auth
+    /// The provider doesn't have the model, or doesn't offer it to this account.
+    UnknownModel
+    BadRequest { why: str }
+}
+
+/// `text_sent` is true once any of the answer has been emitted, so a retry would repeat it.
+@derive(Eq, Show)
+pub struct ModelFailure { error: ModelError, text_sent: bool = false }
+
+pub fn ModelError.is_temporary(e: ModelError) -> bool {
+    e is .RateLimited { .. } | .Overloaded | .Timeout | .Transport { .. }
+}
+
+/// Whether a different model could still answer the same request.
+fn ModelError.is_about_the_model(e: ModelError) -> bool {
+    e is .UnknownModel | .Auth | .Refused { .. } | .Overloaded | .RateLimited { .. } | .Timeout
+}
+
+/// One model API. A layer emits `Event.TextDelta` in the request's step while text arrives, and returns the whole reply.
+pub shareable service Model { fn reply(request: Request) -> Reply fails { ModelFailure } }
+
+@derive(Eq, Copy)
+pub struct RetryPolicy { max_retries: u64 = 4, first_delay_ms: u64 = 500, longest_delay_ms: u64 = 30000 }
+
+fn RetryPolicy.delay_ms(p: RetryPolicy, attempt: u64, e: ModelError) -> u64 {
+    if e is .RateLimited { retry_after_ms: .Some(ms) } { return ms }
+    let delay = p.first_delay_ms
+    for _ in 0..attempt { delay = std.num.min(delay * 2, p.longest_delay_ms) }
+    delay
+}
+
+/// Tries again after temporary failures, unless the user has already seen part of the answer.
+pub layer Model.Retry(policy: RetryPolicy): Model needs { Model, std.sys.Clock } {
+    fn reply(request: Request) -> Reply fails { ModelFailure } {
+        let attempt: u64 = 0
+        loop {
+            let outcome = try Model.reply(request)
+            match outcome {
+                .Ok(reply) => return reply
+                .Err(failure) => {
+                    if failure.text_sent || attempt == policy.max_retries || !failure.error.is_temporary() { fail failure }
+                    std.sys.Clock.sleep(std.time.millis(policy.delay_ms(attempt, failure.error).to_i64()))
+                    attempt += 1
+                }
+            }
+        }
+    }
+}
+
+/// Asks the next of `others` when a model is missing, blocked or overloaded, or refuses, unless the
+/// user has already seen part of its answer. The models must share one API. Later requests start
+/// with the model that answered, so a run doesn't go back and forth.
+pub layer Model.Fallback(others: Vec<str>): Model needs { Model, Events } {
+    let given_up: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+
+    fn reply(request: Request) -> Reply fails { ModelFailure } {
+        let at = std.sync.Shared.with_mutex(given_up, { g => g + 0 })
+        loop {
+            let asked = request.clone()
+            if at > 0 {
+                asked.model = others[at - 1].clone()
+                Events.emit(request.step, .ModelAsked { provider: request.provider.clone(), model: asked.model.clone() })
+            }
+            let outcome = try Model.reply(asked)
+            match outcome {
+                .Ok(reply) => return reply
+                .Err(failure) => if failure.text_sent || at == others.len() || !failure.error.is_about_the_model() { fail failure }
+            }
+            std.sync.Shared.with_mutex(given_up, { mut g => g = std.num.max(g + 0, at + 1) })
+            at += 1
+        }
+    }
+}

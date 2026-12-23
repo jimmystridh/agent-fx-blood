@@ -1,0 +1,71 @@
+namespace agent.mcp
+
+pub enum Reach {
+    /// Started when first needed, with only the environment given here, and stopped with the run.
+    Program { command: str, args: Vec<str> = [], env: Vec<(str, str)> = [] }
+    /// Plain HTTP to a local proxy that handles TLS and adds the server's key. An empty address
+    /// switches the server off.
+    Address { url: str }
+}
+
+pub struct Server {
+    /// Comes before the name of each of its tools: `search` on `docs` becomes `docs_search`.
+    name: str
+    reach: Reach
+    /// The tools to offer, by the server's own names. Offers all of them if empty.
+    only: Vec<str> = []
+    start_ms: u64 = 15000
+    call_ms: u64 = 60000
+    /// Longer results are cut, and the model is told so.
+    max_result_bytes: u64 = 50000
+    /// Where the list of tools is kept between runs, so that a run can start without the server.
+    cache_folder: str = "/tmp/agent-mcp"
+    cache_ms: u64 = 3600000
+}
+
+/// Offers the tools of an MCP server next to those of the toolbox below it. If the server can't be
+/// reached, the run goes on without its tools and the reason is written to standard error.
+pub layer agent.Toolbox.Mcp(server: Server): agent.Toolbox
+    needs { agent.Toolbox, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup }
+{
+    let link: std.sync.Shared<std.sync.Mutex<Link>> = new_link()
+    defer close_link(move link)
+
+    fn specs() -> Vec<agent.ToolSpec> {
+        let specs = agent.Toolbox.specs()
+        for t in std.sync.Shared.with_mutex(link, { mut l => tools_of(mut l, server) }) {
+            specs.push(agent.ToolSpec { name: t.offered.clone(), description: t.description.clone(), schema: t.schema.clone(), safe_to_retry: t.read_only })
+        }
+        specs
+    }
+
+    fn call(name: str, args: str) -> str fails { agent.ToolError } {
+        let tools = std.sync.Shared.with_mutex(link, { mut l => tools_of(mut l, server) })
+        let .Some(at) = tools.find_index({ t => t.offered == name }) else { return agent.Toolbox.call(name, args)? }
+        let request = tool_request(tools[at], args)?
+        let answer = match server.reach {
+            .Program { .. } => std.sync.Shared.with_mutex(link, { mut l => try ask(mut l, server, request, server.call_ms) })
+            // Calls over HTTP may run side by side, so only connecting takes the lock.
+            .Address { url } => try call_address(link, server, url, request)
+        }
+        match answer {
+            .Ok(.Result { value }) => result_text(value, server.max_result_bytes)?
+            .Ok(.Refused { message, .. }) => fail agent.ToolError { why: message.clone() }
+            .Err(e) => fail e.clone()
+        }
+    }
+}
+
+fn call_address(link: std.sync.Shared<std.sync.Mutex<Link>>, server: Server, url: str, request: Ask) -> Answer
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.ToolError }
+{
+    for _ in 0..2 {
+        let connected = std.sync.Shared.with_mutex(link, { mut l => try { connect(mut l, server)?; l.passage() } })
+        let passage = match connected { .Ok(p) => p.clone(), .Err(e) => fail e.clone() }
+        let got = post(url, passage, request, server.call_ms, server.name)?
+        if got.answer is .Some(a) { return a.clone() }
+        if !got.session_ended { break }
+        std.sync.Shared.with_mutex(link, { mut l => if l.session == passage.session { l.ready = false; l.session = "" } })
+    }
+    fail agent.ToolError { why: "The ${server.name} server gave no answer." }
+}

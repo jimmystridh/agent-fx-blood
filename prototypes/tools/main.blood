@@ -1,0 +1,36 @@
+namespace demo
+
+@derive(agent.Tools)
+pub service Weather {
+    /// Current temperature in a city.
+    fn current(city: str, celsius: bool) -> str
+}
+
+@derive(agent.Tools)
+pub service Math {
+    /// Adds two whole numbers.
+    fn add(a: u64, b: u64) -> u64
+}
+
+pub layer Weather.Fixed(temp: u64): Weather needs { std.sys.Clock } {
+    fn current(city: str, celsius: bool) -> str { "$city $temp ${if celsius { "C" } else { "F" }} at ${std.sys.Clock.now()}" }
+}
+
+pub layer Math.Live: Math { fn add(a: u64, b: u64) -> u64 { a + b } }
+
+pub fn main() {}
+
+test "two services become one toolbox, with schemas, dispatch and typed errors" {
+    provide { std.sys.Clock.Fixed, Weather.Fixed(21), Math.Live, agent.Toolbox.Empty, Weather.Tools, Math.Tools } {
+        let specs = agent.Toolbox.specs()
+        assert specs.len() == 2
+        let add = specs[specs.find_index({ t => t.name == "add" }) ?? 99].clone()
+        assert add.description == "Adds two whole numbers."
+        assert add.schema == "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}},\"required\":[\"a\",\"b\"]}"
+        assert agent.Toolbox.call("add", "{\"a\":2,\"b\":40}")? == "42"
+        assert agent.Toolbox.call("current", "{\"city\":\"Oslo\",\"celsius\":true}")? == "\"Oslo 21 C at 0\""
+        let missing = try agent.Toolbox.call("add", "{\"a\":2}")
+        assert missing is .Err(e) && e.why == "missing argument b"
+        assert (try agent.Toolbox.call("nope", "{}")).is_err()
+    }
+}

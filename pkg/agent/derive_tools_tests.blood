@@ -1,0 +1,119 @@
+namespace agent.derive_tests
+
+@derive(std.Json, agent.Schema, Eq, Copy)
+enum Unit { celsius, fahrenheit }
+
+@derive(std.Json, agent.Schema, Eq)
+struct Place {
+    /// City name, "Oslo" for example.
+    city: str
+    country: Option<str> = .None
+}
+
+@derive(agent.Tools)
+shareable service Weather {
+    /// Current temperature in a place.
+    @agent.tool(safe_to_retry: true)
+    fn current(place: Place, unit: Option<Unit>) -> str
+
+    /// Average of some readings.
+    fn average(readings: Vec<f64>) -> f64
+}
+
+@derive(agent.Tools)
+shareable service Notes {
+    /// Saves a note.
+    fn save(text: str, urgent: bool) -> () fails { agent.ToolError }
+
+    /// Finds saved places.
+    fn places(limit: u8) -> Vec<Place>
+}
+
+layer Weather.Fixed: Weather {
+    fn current(place: Place, unit: Option<Unit>) -> str {
+        let u = unit ?? .celsius
+        "${place.city} (${place.country ?? "?"}) 21 ${if u is .celsius { "C" } else { "F" }}"
+    }
+    fn average(readings: Vec<f64>) -> f64 {
+        let sum: f64 = 0.0
+        for r in readings { sum += r }
+        sum / readings.len().to_f64()
+    }
+}
+
+layer Notes.Picky: Notes {
+    fn save(text: str, urgent: bool) -> () fails { agent.ToolError } {
+        if text.is_empty() { fail agent.ToolError { why: "a note needs some text" } }
+    }
+    fn places(limit: u8) -> Vec<Place> { [Place { city: "Oslo" }] }
+}
+
+bundle Both = { Weather.Fixed, Notes.Picky, agent.Toolbox.Empty, Weather.Tools, Notes.Tools }
+
+fn spec(name: str) -> agent.ToolSpec needs { agent.Toolbox } fails { NotFound } {
+    for s in agent.Toolbox.specs() { if s.name == name { return s.clone() } }
+    fail NotFound {}
+}
+
+fn error_of(name: str, args: str) -> str needs { agent.Toolbox } {
+    let r = try agent.Toolbox.call(name, args)
+    match r {
+        .Ok(text) => "no error: $text"
+        .Err(e) => e.why.clone()
+    }
+}
+
+test "schemas describe nested, optional, list and enum parameters" {
+    provide { Both } {
+        assert agent.Toolbox.specs().len() == 4
+        let current = spec("current")?
+        assert current.description == "Current temperature in a place."
+        assert current.schema == r#"{"type":"object","properties":{"place":{"type":"object","properties":{"city":{"type":"string","description":"City name, \"Oslo\" for example."},"country":{"type":"string"}},"required":["city"],"additionalProperties":false},"unit":{"type":"string","enum":["celsius","fahrenheit"]}},"required":["place"],"additionalProperties":false}"#
+        assert spec("average")?.schema == r#"{"type":"object","properties":{"readings":{"type":"array","items":{"type":"number"}}},"required":["readings"],"additionalProperties":false}"#
+        assert spec("places")?.schema == r#"{"type":"object","properties":{"limit":{"type":"integer"}},"required":["limit"],"additionalProperties":false}"#
+    }
+}
+
+test "every schema is valid JSON" {
+    provide { Both } {
+        for s in agent.Toolbox.specs() { let _ = std.json.Value.parse(s.schema)? }
+    }
+}
+
+test "only marked tools are safe to retry" {
+    provide { Both } {
+        assert spec("current")?.safe_to_retry
+        assert !spec("save")?.safe_to_retry
+    }
+}
+
+test "arguments reach the service, and results come back as text or JSON" {
+    provide { Both } {
+        assert agent.Toolbox.call("current", r#"{"place":{"city":"Oslo","country":"NO"},"unit":"fahrenheit"}"#)? == "Oslo (NO) 21 F"
+        assert agent.Toolbox.call("current", r#"{"place":{"city":"Oslo"}}"#)? == "Oslo (?) 21 C"
+        assert agent.Toolbox.call("current", r#"{"place":{"city":"Oslo"},"unit":null}"#)? == "Oslo (?) 21 C"
+        assert agent.Toolbox.call("average", r#"{"readings":[1.5,2.5]}"#)? == "2.0"
+        assert agent.Toolbox.call("save", r#"{"text":"milk","urgent":false}"#)? == "done"
+        assert agent.Toolbox.call("places", r#"{"limit":3}"#)? == r#"[{"city":"Oslo","country":null}]"#
+    }
+}
+
+test "mistakes become messages the model can act on" {
+    provide { Both } {
+        assert error_of("save", r#"{"text":"","urgent":true}"#) == "a note needs some text"
+        assert error_of("save", r#"{"text":"milk"}"#) == "missing argument urgent"
+        assert error_of("save", "{not json") == "the arguments are not valid JSON"
+        assert error_of("places", r#"{"limit":300}"#).starts_with("argument limit: expected")
+        assert error_of("places", r#"{"limit":-1}"#).starts_with("argument limit: expected")
+        assert error_of("current", r#"{"place":{"city":"Oslo"},"unit":"kelvin"}"#).starts_with("argument unit: expected")
+        assert error_of("nope", "{}") == "unknown tool nope"
+    }
+}
+
+test "Allow hides and refuses every other tool" {
+    provide { Both, agent.Toolbox.Allow(["save"]) } {
+        assert agent.Toolbox.specs().len() == 1
+        assert agent.Toolbox.call("save", r#"{"text":"milk","urgent":false}"#)? == "done"
+        assert error_of("places", r#"{"limit":3}"#) == "unknown tool places"
+    }
+}

@@ -1,0 +1,92 @@
+namespace agent
+
+/// Describes a type to a model as JSON Schema. `@derive(agent.Schema)` covers structs, whose field
+/// comments become descriptions, and enums without data.
+@deriver(
+    derive_schema,
+    uses: [agent.internal.schema, agent.internal.no_params, agent.internal.with_param, agent.internal.object_schema],
+)
+pub trait Schema { fn json_schema() -> str }
+
+const TEXT: str = "{\"type\":\"string\"}"
+const BOOLEAN: str = "{\"type\":\"boolean\"}"
+const NUMBER: str = "{\"type\":\"number\"}"
+const INTEGER: str = "{\"type\":\"integer\"}"
+
+impl Schema for str { fn json_schema() -> str { TEXT.clone() } }
+impl Schema for bool { fn json_schema() -> str { BOOLEAN.clone() } }
+impl Schema for f32 { fn json_schema() -> str { NUMBER.clone() } }
+impl Schema for f64 { fn json_schema() -> str { NUMBER.clone() } }
+impl Schema for i8 { fn json_schema() -> str { INTEGER.clone() } }
+impl Schema for i16 { fn json_schema() -> str { INTEGER.clone() } }
+impl Schema for i32 { fn json_schema() -> str { INTEGER.clone() } }
+impl Schema for i64 { fn json_schema() -> str { INTEGER.clone() } }
+impl Schema for u8 { fn json_schema() -> str { INTEGER.clone() } }
+impl Schema for u16 { fn json_schema() -> str { INTEGER.clone() } }
+impl Schema for u32 { fn json_schema() -> str { INTEGER.clone() } }
+impl Schema for u64 { fn json_schema() -> str { INTEGER.clone() } }
+impl<T: Schema> Schema for Vec<T> { fn json_schema() -> str { "{\"type\":\"array\",\"items\":${T.json_schema()}}" } }
+impl<T: Schema> Schema for Option<T> { fn json_schema() -> str { T.json_schema() } }
+
+pub struct agent.internal.Params { props: Vec<str>, required: Vec<str> }
+
+pub fn agent.internal.schema<T: Schema>() -> str { T.json_schema() }
+pub fn agent.internal.no_params() -> agent.internal.Params { agent.internal.Params { props: [], required: [] } }
+
+pub fn agent.internal.with_param(move params: agent.internal.Params, name: str, schema: str, doc: str, required: bool) -> agent.internal.Params {
+    let described = if doc.is_empty() { schema.clone() } else { "${schema[0..schema.len() - 1]},\"description\":${std.json.encode(doc)}}" }
+    params.props.push("\"$name\":$described")
+    if required { params.required.push("\"$name\"") }
+    params
+}
+
+pub fn agent.internal.object_schema(move params: agent.internal.Params) -> str {
+    "{\"type\":\"object\",\"properties\":{${std.text.join(params.props, ",")}},\"required\":[${std.text.join(params.required, ",")}],\"additionalProperties\":false}"
+}
+
+const DEEPEST_NESTING: u64 = 8
+
+/// Whether `ty` is made of more than `DEEPEST_NESTING` types inside each other, as a type that
+/// contains itself always is.
+fn nests_too_deeply(s: std.meta.Schema, ty: std.meta.Ty, depth: u64) -> bool {
+    if depth > DEEPEST_NESTING { return true }
+    if s.types[ty.id] is .Named { def, args } {
+        for a in args { if nests_too_deeply(s, a, depth + 1) { return true } }
+        if std.meta.def_info(s, def).shape is std.meta.DefShape.Struct { fields, .. } && args.is_empty() {
+            for f in fields { if nests_too_deeply(s, f.ty, depth + 1) { return true } }
+        }
+    }
+    false
+}
+
+@budget(max_steps: 2000000)
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let body: std.meta.Expr = match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Struct { fields, .. } => {
+            let schema = std.meta.declared_use(s, "agent.internal.schema")?
+            let no_params = std.meta.declared_use(s, "agent.internal.no_params")?
+            let with_param = std.meta.declared_use(s, "agent.internal.with_param")?
+            let object_schema = std.meta.declared_use(s, "agent.internal.object_schema")?
+            let params: std.meta.Expr = quote { $no_params() }
+            for f in fields {
+                if nests_too_deeply(s, f.ty, 0) { fail std.meta.Refused { field: f.name.clone(), reason: "nests too deeply, or contains itself" } }
+                let name = std.meta.str_lit(mut b, f.name)
+                let doc = std.meta.str_lit(mut b, f.doc.trim())
+                let required = std.meta.bool_lit(mut b, f.default is .Required)
+                params = quote { $with_param(move $params, $name, $schema::<$(f.ty)>(), $doc, $required) }
+            }
+            quote { $object_schema(move $params) }
+        }
+        std.meta.DefShape.Enum { variants, .. } => {
+            let names: Vec<str> = []
+            for v in variants {
+                if v.fields.len() > 0 { fail std.meta.Refused { field: v.name.clone(), reason: "carries data: only plain enums can be described to a model" } }
+                names.push("\"${v.name}\"")
+            }
+            std.meta.str_lit(mut b, "{\"type\":\"string\",\"enum\":[${std.text.join(names, ",")}]}")
+        }
+        _ => fail std.meta.Refused { field: "", reason: "agent.Schema needs a struct or an enum" }
+    }
+    std.meta.emit_one(b, "json_schema", std.meta.OverflowMode.Default, body)
+}

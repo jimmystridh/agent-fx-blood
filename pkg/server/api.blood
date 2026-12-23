@@ -1,0 +1,229 @@
+namespace agent.server
+
+const PAGE: u32 = 1
+const SCRIPT: u32 = 2
+const STYLE: u32 = 3
+const HEALTH: u32 = 4
+const NEW_SESSION: u32 = 5
+const SESSION: u32 = 6
+const NEW_RUN: u32 = 7
+const RUN_EVENTS: u32 = 8
+const CANCEL: u32 = 9
+const ME: u32 = 10
+const ICON: u32 = 11
+const CONVERSATIONS: u32 = 12
+const FORGET: u32 = 13
+const PAST_RUNS: u32 = 14
+const RESUME: u32 = 15
+
+const LARGEST_INPUT_BYTES: u64 = 262144
+
+/// Answers static files and health checks at once, and leaves everything else to [[Api]].
+layer Front: http.Exchange needs { Hub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", PAGE)?
+        b.add(.Get, "/app.js", SCRIPT)?
+        b.add(.Get, "/app.css", STYLE)?
+        b.add(.Get, "/icon.svg", ICON)?
+        b.add(.Get, "/health", HEALTH)?
+        let waits = http.BodyPlan.Worker { max_bytes: .Some(LARGEST_INPUT_BYTES) }
+        b.add_with_plan(.Get, "/v1/me", ME, waits)?
+        b.add_with_plan(.Get, "/v1/sessions", CONVERSATIONS, waits)?
+        b.add_with_plan(.Post, "/v1/sessions", NEW_SESSION, waits)?
+        b.add_with_plan(.Get, "/v1/sessions/{id}", SESSION, waits)?
+        b.add_with_plan(.Delete, "/v1/sessions/{id}", FORGET, waits)?
+        b.add_with_plan(.Get, "/v1/sessions/{id}/runs", PAST_RUNS, waits)?
+        b.add_with_plan(.Post, "/v1/sessions/{id}/runs", NEW_RUN, waits)?
+        b.add_with_plan(.Get, "/v1/runs/{id}/events", RUN_EVENTS, waits)?
+        b.add_with_plan(.Delete, "/v1/runs/{id}", CANCEL, waits)?
+        b.add_with_plan(.Post, "/v1/runs/{id}/resume", RESUME, waits)?
+    }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(match meta.route_id {
+            PAGE => http.Response.text(200, PAGE_HTML.clone()).with_content_type("text/html; charset=utf-8")
+            SCRIPT => http.Response.text(200, PAGE_SCRIPT.clone()).with_content_type("text/javascript; charset=utf-8")
+            STYLE => http.Response.text(200, PAGE_STYLE.clone()).with_content_type("text/css; charset=utf-8")
+            ICON => http.Response.text(200, PAGE_ICON.clone()).with_content_type("image/svg+xml")
+            HEALTH => http.Response.text(200, "ok, ${Hub.viewers()} viewers\n")
+            _ => http.Response.status(meta.match_status)
+        })
+    }
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        head = add_header(add_header(add_header(move head, "Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'"), "X-Content-Type-Options", "nosniff"), "Cache-Control", "no-store")
+    }
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { Hub.drain(flight.raw(), mut out) }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { Hub.leave(meta.request_id) }
+}
+
+fn add_header(move head: http.ResponseHead, name: str, value: str) -> http.ResponseHead {
+    let before = head.clone()
+    http.ResponseHead.with_header(move head, name, value) ?? before
+}
+
+@derive(std.Json)
+struct NewRun { agent: str, input: str }
+
+@derive(std.Json)
+struct NewSession { id: str }
+
+@derive(std.Json)
+struct SessionBody { id: str, messages: Vec<agent.Message>, active_run: Option<str> }
+
+@derive(std.Json)
+struct MeBody { email: str, agents: Vec<AgentInfo> }
+
+@derive(std.Json)
+struct Conversation { id: str, title: str, updated_ms: i64 }
+
+@derive(std.Json)
+struct Conversations { sessions: Vec<Conversation> }
+
+const LONGEST_TITLE: u64 = 80
+
+fn title_of(question: agent.Message) -> str {
+    let line = question.text().trim().replace("\n", " ")
+    if line.len() <= LONGEST_TITLE { line } else { "${line[0..line.floor_char_boundary(LONGEST_TITLE)]}…" }
+}
+
+/// Every run with its events, in the form that [[Hub]] streams them.
+fn past_runs(runs: Vec<PastRun>, events: Vec<PastEvent>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"earlier\":${!runs.is_empty() && runs[0].has_earlier},\"runs\":[")
+    for i in 0..runs.len() {
+        let r = runs[i].clone()
+        out.push_str("${if i == 0 { "" } else { "," }}{\"id\":\"${r.id}\",\"agent\":${std.json.encode(r.agent)},\"status\":\"${r.status}\",\"events\":[")
+        let between = ""
+        // A run may have ended since `runs` was read. The page follows it from the start instead.
+        if r.has_ended() {
+            for e in events {
+                if e.run != r.id { continue }
+                out.push_str("$between{\"id\":${e.seq},\"type\":\"${e.kind}\",\"data\":${public_body(Saved { seq: e.seq, kind: e.kind.clone(), body: e.body.clone() })}}")
+                between = ","
+            }
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"earlier\":false,\"runs\":[]}"
+}
+
+fn problem(status: u16, code: str, message: str) -> http.Outcome { .Reply(http.Response.error_json(status, code, message)) }
+
+/// Answers requests that need the database, on the server's small pool of blocking workers.
+layer Api(jobs: std.sync.Channel<str>, pool: sql.pg.Pool, agents: Vec<AgentInfo>): http.WorkerHandler
+    needs { Hub, SignIn, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let caller = SignIn.caller(req.header("x-goog-iap-jwt-assertion")) catch {
+            Denied { why } => {
+                std.sys.Stdio.eprintln("sign-in refused: $why")
+                return problem(401, "not_signed_in", "Sign in to use this service.")
+            }
+        }
+        provide { sql.pg.Pooled(pool) } {
+            let answered = try answer(meta, req, caller, jobs, agents)
+            match answered {
+                .Ok(outcome) => return move outcome
+                .Err(e) => std.sys.Stdio.eprintln("request failed: database error: $e")
+            }
+        }
+        problem(503, "unavailable", "The database can't be reached. Try again in a moment.")
+    }
+}
+
+/// Browsers only send this type across sites after asking first, and this server never agrees.
+fn is_json(req: http.Request) -> bool { (req.header("content-type") ?? "").starts_with("application/json") }
+
+fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>) -> http.Outcome
+    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error }
+{
+    let id = req.param(0) ?? ""
+    match meta.route_id {
+        ME => .Reply(http.Response.json(200, MeBody { email: caller.email.clone(), agents: agents.clone() }))
+        NEW_SESSION => {
+            if !is_json(req) { return problem(415, "json_only", "Send application/json.") }
+            let session = new_id()?
+            create_session(session, caller.id)?
+            .Reply(http.Response.json(201, NewSession { id: session }))
+        }
+        SESSION => {
+            if !session_exists(id, caller.id)? { return problem(404, "no_session", "There is no such conversation.") }
+            let active = active_run(id)?
+            let messages: Vec<agent.Message> = []
+            for m in history(id, active ?? "")? { messages.push(public_message(m)) }
+            .Reply(http.Response.json(200, SessionBody { id, messages, active_run: active }))
+        }
+        CONVERSATIONS => {
+            let listed: Vec<Conversation> = []
+            for c in conversations(caller.id)? { listed.push(Conversation { id: c.id.clone(), title: title_of(body_as<agent.Message>(c.question)?), updated_ms: c.updated_ms }) }
+            .Reply(http.Response.json(200, Conversations { sessions: listed }))
+        }
+        FORGET => if delete_session(id, caller.id)? { .Reply(http.Response.status(204)) } else { problem(404, "no_session", "There is no such conversation.") }
+        PAST_RUNS => {
+            if !session_exists(id, caller.id)? { return problem(404, "no_session", "There is no such conversation.") }
+            let runs = runs_of(id, query_param(req, "before") ?? "")?
+            .Reply(http.Response.text(200, past_runs(runs, past_events(runs)?)).with_content_type("application/json"))
+        }
+        RESUME => {
+            if !is_json(req) { return problem(415, "json_only", "Send application/json.") }
+            let resumed = try resume_run(id, caller.id)
+            if resumed is .Err(.UniqueViolation) { return problem(409, "busy", "This conversation is still being answered.") }
+            let .Some(last) = resumed? else { return problem(409, "not_resumable", "Only the latest answer can be continued, if it failed or was stopped.") }
+            let stream = watch(meta.request_id, id, last)?
+            let _ = jobs.try_send(id)
+            move stream
+        }
+        NEW_RUN => {
+            if !is_json(req) { return problem(415, "json_only", "Send application/json.") }
+            let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let wanted = std.json.decode<NewRun>(text) catch { std.json.Bad { .. } => return problem(400, "bad_request", "Send an agent and an input.") }
+            if !agents.any({ a => a.name == wanted.agent }) { return problem(400, "no_agent", "There is no such agent.") }
+            if wanted.input.trim().is_empty() { return problem(400, "no_input", "Write something first.") }
+            let run = new_id()?
+            match create_run(run, id, caller, wanted.agent, std.json.encode(agent.Message.user(wanted.input)))? {
+                .Queued => {
+                    let stream = watch(meta.request_id, run, 0)?
+                    let _ = jobs.try_send(run)
+                    move stream
+                }
+                .NoSession => problem(404, "no_session", "There is no such conversation.")
+                .Busy => problem(409, "busy", "This conversation is still being answered.")
+                .Full => problem(503, "full", "Too many conversations are waiting. Try again in a minute.")
+            }
+        }
+        RUN_EVENTS => {
+            let .Some(status) = status_of(id, caller.id)? else { return problem(404, "no_run", "There is no such run.") }
+            let stream = watch(meta.request_id, id, std.num.min(number(query_param(req, "after") ?? req.header("last-event-id") ?? "0"), last_seq(id)?))?
+            if status != "queued" && status != "running" { Hub.end(meta.request_id) }
+            move stream
+        }
+        CANCEL => {
+            if status_of(id, caller.id)?.is_none() { return problem(404, "no_run", "There is no such run.") }
+            if request_cancel(id, caller.id)? { Hub.hurry(id) }
+            .Reply(http.Response.status(202))
+        }
+        _ => .Reply(http.Response.status(404))
+    }
+}
+
+/// Streams the run's events after `cursor`, starting with the saved ones.
+fn watch(viewer: u64, run: str, cursor: i64) -> http.Outcome needs { sql.Db, Hub } fails { sql.Error } {
+    Hub.join(viewer, run, cursor)
+    let missed = try events_after(run, cursor)
+    if missed is .Err(e) { Hub.leave(viewer); fail e }
+    if missed is .Ok(events) { for e in events { Hub.saved(run, e, false) } }
+    .Pull { head: add_header(http.ResponseHead.sse(), "X-Run-Id", run), flight: http.FlightId.new(viewer) }
+}
+
+fn query_param(req: http.Request, name: str) -> Option<str> {
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    for pair in query.split("&") {
+        if pair.starts_with("$name=") { return .Some(pair[name.len() + 1..pair.len()].clone()) }
+    }
+    .None
+}
+
+fn number(s: str) -> i64 {
+    let n: Option<i64> = try std.num.parse_i64(s)
+    std.num.max(n ?? 0, 0)
+}

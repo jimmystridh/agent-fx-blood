@@ -1,0 +1,106 @@
+# Stands between the agent server and the network, in both directions.
+{
+	admin off
+	auto_https off
+	persist_config off
+	log {
+		level ERROR
+	}
+	# Cloud Run stops all containers at once, and answers in progress still need this one.
+	shutdown_delay 6s
+	grace_period 2s
+}
+
+# In: the agent server accepts 32 headers of 8 KB in total, and IAP and browsers send more. It
+# needs none of these. The signed x-goog-iap-jwt-assertion is what identifies the user.
+http://:{$PORT:8080} {
+	request_body {
+		max_size 256KB
+	}
+	reverse_proxy 127.0.0.1:{$SERVER_PORT:8090} {
+		flush_interval -1
+		header_up -Cookie
+		header_up -Authorization
+		header_up -X-Serverless-*
+		header_up -X-Goog-Authenticated-*
+		header_up -X-Forwarded-*
+		header_up -Forwarded
+		header_up -X-Cloud-*
+		header_up -Traceparent
+		header_up -Via
+		header_up -Sec-*
+		header_up -Accept-*
+		header_up -User-Agent
+		header_up -Referer
+		header_up -Origin
+		header_up -Priority
+		header_up -Upgrade-Insecure-Requests
+	}
+}
+
+# Out: TLS to the sites below and no others.
+http://127.0.0.1:{$EGRESS_PORT:8081} {
+	handle_path /model/* {
+		reverse_proxy https://aiplatform.eu.rep.googleapis.com {
+			header_up Host {upstream_hostport}
+			flush_interval -1
+		}
+	}
+	# Used only when the server is given OPENAI_URL or AZURE_URL. The OpenAI key stays in here.
+	handle_path /openai/* {
+		reverse_proxy https://api.openai.com {
+			header_up Host {upstream_hostport}
+			header_up Authorization "Bearer {$OPENAI_API_KEY}"
+			flush_interval -1
+		}
+	}
+	handle_path /azure/* {
+		reverse_proxy https://{$AZURE_HOST:azure.invalid} {
+			header_up Host {upstream_hostport}
+			flush_interval -1
+		}
+	}
+	handle_path /entra/* {
+		reverse_proxy https://login.microsoftonline.com {
+			header_up Host {upstream_hostport}
+		}
+	}
+	# MCP servers. The GitHub token can only read, and this asks for nothing but reading tools too.
+	handle /mcp/learn {
+		rewrite * /api/mcp
+		reverse_proxy https://learn.microsoft.com {
+			header_up Host {upstream_hostport}
+			flush_interval -1
+		}
+	}
+	handle /mcp/github {
+		rewrite * /mcp/
+		reverse_proxy https://api.githubcopilot.com {
+			header_up Host {upstream_hostport}
+			header_up Authorization "Bearer {$GITHUB_TOKEN}"
+			header_up X-MCP-Readonly true
+			flush_interval -1
+		}
+	}
+	# Traces, used only when the server is given TRACES_URL.
+	handle /traces/google {
+		rewrite * /v1/traces
+		reverse_proxy https://telemetry.googleapis.com {
+			header_up Host {upstream_hostport}
+		}
+	}
+	handle /traces/datadog {
+		rewrite * /v1/traces
+		reverse_proxy https://otlp.datadoghq.eu {
+			header_up Host {upstream_hostport}
+			header_up Dd-Api-Key {$DD_API_KEY}
+			header_up Compute_stats true
+		}
+	}
+	handle_path /iap/* {
+		reverse_proxy https://www.gstatic.com {
+			header_up Host {upstream_hostport}
+		}
+	}
+	respond 404
+}

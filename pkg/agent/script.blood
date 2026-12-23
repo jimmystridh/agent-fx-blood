@@ -1,0 +1,48 @@
+namespace agent
+
+pub enum ScriptStep { Reply { reply: Reply }, Fail { failure: ModelFailure } }
+
+/// A reply that ends the turn with `text`.
+pub fn ScriptStep.say(text: str) -> ScriptStep {
+    .Reply { reply: Reply { parts: [.Text { text: text.clone() }], stop: .EndTurn, usage: Usage { input_tokens: 10, output_tokens: 5 } } }
+}
+
+/// A reply that asks for one tool call.
+pub fn ScriptStep.use_tool(id: str, name: str, args: str) -> ScriptStep {
+    .Reply { reply: Reply {
+        parts: [.ToolCall { id: id.clone(), name: name.clone(), args: args.clone() }]
+        stop: .ToolUse
+        usage: Usage { input_tokens: 10, output_tokens: 5 }
+    } }
+}
+
+struct ScriptState { steps: std.VecDeque<ScriptStep>, requests: Vec<Request> }
+
+pub shareable service Script { fn requests() -> Vec<Request> }
+
+fn script_state(move steps: Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<ScriptState>> {
+    let queue = std.VecDeque.new<ScriptStep>()
+    for s in steps { queue.push_back(s.clone()) }
+    std.sync.Shared.new_mutex(ScriptState { steps: queue, requests: [] })
+}
+
+/// Plays back fixed replies in order and records what it was asked.
+pub layer Model.Script(move steps: Vec<ScriptStep>): Model, Script needs { Events } {
+    let state: std.sync.Shared<std.sync.Mutex<ScriptState>> = script_state(move steps)
+
+    fn reply(request: Request) -> Reply fails { ModelFailure } {
+        let next = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(request.clone())
+            s.steps.pop_front()
+        })
+        match next {
+            .Some(.Reply { reply }) => {
+                for p in reply.parts { if p is .Text { text } { Events.emit(request.step, .TextDelta { text: text.clone() }) } }
+                reply.clone()
+            }
+            .Some(.Fail { failure }) => fail failure.clone()
+            .None => fail ModelFailure { error: .BadRequest { why: "the script has no more replies" } }
+        }
+    }
+    fn requests() -> Vec<Request> { std.sync.Shared.with_mutex(state, { s => s.requests.clone() }) }
+}

@@ -1,0 +1,100 @@
+namespace agent
+
+@derive(Eq, Show)
+pub struct ToolSpec { name: str, description: str, schema: str }
+
+pub struct ToolError { why: str }
+
+pub service Toolbox {
+    fn specs() -> Vec<ToolSpec>
+    fn call(name: str, args: str) -> str fails { ToolError }
+}
+
+pub layer Toolbox.Empty: Toolbox {
+    fn specs() -> Vec<ToolSpec> { [] }
+    fn call(name: str, args: str) -> str fails { ToolError } { fail ToolError { why: "unknown tool $name" } }
+}
+
+pub fn agent.internal.arg<T: std.Json>(args: str, key: str) -> T fails { ToolError } {
+    try {
+        let v = std.json.Value.parse(args)?
+        let found = v.get(key)?
+        std.json.decode<T>(found.encode())?
+    } catch {
+        std.json.Bad { expected, .. } => fail ToolError { why: "argument $key: expected $expected" }
+        NotFound { .. } => fail ToolError { why: "missing argument $key" }
+    }
+}
+
+pub fn agent.internal.result<T: std.Json>(value: T) -> str { std.json.encode(value) }
+
+pub fn agent.internal.with_spec(move specs: Vec<ToolSpec>, name: str, description: str, schema: str) -> Vec<ToolSpec> {
+    specs.push(ToolSpec { name: name.clone(), description: description.clone(), schema: schema.clone() })
+    specs
+}
+
+@deriver(
+    derive_tools,
+    outputs: ["layer {T}.Tools"],
+    uses: [agent.Toolbox, agent.internal.arg, agent.internal.result, agent.internal.with_spec],
+)
+pub trait Tools {}
+
+priv fn json_type(s: std.meta.Schema, ty: std.meta.Ty) -> str fails { std.meta.Refused } {
+    match s.types[ty.id] {
+        .Str => "\"string\""
+        .Bool => "\"boolean\""
+        .Scalar { kind } => if kind is .F64 | .F32 { "\"number\"" } else { "\"integer\"" }
+        _ => fail std.meta.Refused { field: "", reason: "tool parameters must be str, bool or numbers in this prototype" }
+    }
+}
+
+@budget(max_steps: 500000)
+pub fn derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let ops = match info.shape {
+        std.meta.DefShape.Service { ops, .. } => ops
+        _ => fail std.meta.Refused { field: "", reason: "agent.Tools needs a service" }
+    }
+    let toolbox = std.meta.declared_use(s, "agent.Toolbox")?
+    let arg = std.meta.declared_use(s, "agent.internal.arg")?
+    let result = std.meta.declared_use(s, "agent.internal.result")?
+    let with_spec = std.meta.declared_use(s, "agent.internal.with_spec")?
+    let b = std.meta.builder(s)
+    let target = s.target
+    let target_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: target, args: [] })
+    let toolbox_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: toolbox, args: [] })
+    let name_p = std.meta.param(mut b, 0u32)
+    let args_p = std.meta.param(mut b, 1u32)
+    let specs: std.meta.Expr = quote { $toolbox.specs() }
+    let call: std.meta.Expr = quote { $toolbox.call($name_p, $args_p)? }
+    for op in ops {
+        let props = ""
+        let required = ""
+        let values: Vec<std.meta.CallArg> = []
+        for p in op.sig.params {
+            if props.len() > 0 { props.push(","); required.push(",") }
+            props.push("\"${p.name}\":{\"type\":${json_type(s, p.ty)?}}")
+            required.push("\"${p.name}\"")
+            let key = std.meta.str_lit(mut b, p.name)
+            let value: std.meta.Expr = quote { $arg::<$(p.ty)>($args_p, $key)? }
+            values.push(std.meta.read_arg(value))
+        }
+        let op_name = std.meta.str_lit(mut b, op.sig.name)
+        let doc = std.meta.str_lit(mut b, op.doc)
+        let schema = std.meta.str_lit(mut b, "{\"type\":\"object\",\"properties\":{$props},\"required\":[$required]}")
+        specs = quote { $with_spec(move $specs, $op_name, $doc, $schema) }
+        let invoke = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: target, type_args: [], has_member: true, member: op.sig.name.clone(), args: values })
+        call = quote { if $name_p == $op_name { $result::<$(op.sig.return_type)>($invoke) } else { $call } }
+    }
+    std.meta.items(b, [std.meta.Item.Layer {
+        name: "${info.name}.Tools"
+        params: []
+        needs: [target_ty, toolbox_ty]
+        ops: [
+            std.meta.ImplFn { name: "specs", overflow: .Default, body: specs }
+            std.meta.ImplFn { name: "call", overflow: .Default, body: call }
+        ]
+        target: .Some(toolbox)
+    }])
+}

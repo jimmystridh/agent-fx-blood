@@ -1,0 +1,114 @@
+namespace agent.models_tests
+
+// Recorded from gemini-3.8-flash on Google Cloud's EU endpoint, with the signatures shortened.
+fn two_calls() -> Vec<str> { [
+    r#"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"extra_content":{"google":{"thought_signature":"sig1+/=="}},"function":{"arguments":"{\"place\":{\"city\":\"Oslo\"}}","name":"current"},"id":"call_8391915427322516982","index":0,"type":"function"}]},"index":0,"logprobs":null}],"created":1798026242,"id":"ArQra-HcFcuBndYPnLORoQI","model":"google/gemini-3.8-flash","object":"chat.completion.chunk","system_fingerprint":""}"#
+    r#"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"function":{"arguments":"{\"place\":{\"city\":\"Bergen\"}}","name":"current"},"id":"call_8391915427322516175","index":1,"type":"function"}]},"index":0,"logprobs":null}],"created":1798026242,"id":"ArQra-HcFcuBndYPnLORoQI","model":"google/gemini-3.8-flash","object":"chat.completion.chunk","system_fingerprint":""}"#
+    r#"{"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":"tool_calls","index":0,"logprobs":null}],"created":1798026242,"id":"ArQra-HcFcuBndYPnLORoQI","model":"google/gemini-3.8-flash","object":"chat.completion.chunk","system_fingerprint":"","usage":{"completion_tokens":34,"completion_tokens_details":{"reasoning_tokens":46},"extra_properties":{"google":{"traffic_type":"ON_DEMAND"}},"prompt_tokens":60,"total_tokens":140}}"#
+] }
+
+fn answer() -> Vec<str> { [
+    r#"{"choices":[{"delta":{"content":"It is currently 21","role":"assistant"},"index":0,"logprobs":null}],"created":1798026246,"id":"BrQra9nGDPyCwdYPz4DtyAM","model":"google/gemini-3.8-flash","object":"chat.completion.chunk","system_fingerprint":""}"#
+    r#"{"choices":[{"delta":{"content":"\u00b0C in both Oslo and Bergen.","role":"assistant"},"index":0,"logprobs":null}],"created":1798026246,"id":"BrQra9nGDPyCwdYPz4DtyAM","model":"google/gemini-3.8-flash","object":"chat.completion.chunk","system_fingerprint":""}"#
+    r#"{"choices":[{"delta":{"content":"","extra_content":{"google":{"thought_signature":"sig2+/=="}},"role":"assistant"},"finish_reason":"stop","index":0,"logprobs":null}],"created":1798026246,"id":"BrQra9nGDPyCwdYPz4DtyAM","model":"google/gemini-3.8-flash","object":"chat.completion.chunk","system_fingerprint":"","usage":{"completion_tokens":14,"completion_tokens_details":{"reasoning_tokens":16},"extra_properties":{"google":{"traffic_type":"ON_DEMAND"}},"prompt_tokens":142,"total_tokens":172}}"#
+] }
+
+fn assembled(chunks: Vec<str>) -> agent.models.ChatReply fails { std.json.Bad } {
+    let a = agent.models.ChatReply {}
+    for c in chunks { let _ = a.add(std.json.Value.parse(c)?) }
+    a
+}
+
+fn request(messages: Vec<agent.Message>, tools: Vec<agent.ToolSpec>) -> agent.Request {
+    agent.Request { model: "google/gemini-3.8-flash", system: "Be \"brief\".", messages: messages.clone(), tools: tools.clone(), max_output_tokens: 100 }
+}
+
+test "parallel tool calls are read from a Gemini stream" {
+    let reply = assembled(two_calls())?.finish()?
+    assert reply.stop is .ToolUse
+    let calls: Vec<agent.Part> = []
+    for p in reply.parts { if p is .ToolCall { .. } { calls.push(p.clone()) } }
+    assert calls.len() == 2
+    assert calls[0] is .ToolCall { id, name, args } && id == "call_8391915427322516982" && name == "current" && args.contains("Oslo")
+    assert calls[1] is .ToolCall { id, name, args } && id == "call_8391915427322516175" && name == "current" && args.contains("Bergen")
+}
+
+test "reasoning tokens count as output" {
+    let usage = assembled(answer())?.finish()?.usage
+    assert usage.input_tokens == 142 && usage.output_tokens == 30
+}
+
+test "text arrives piece by piece and adds up to the reply" {
+    let a = agent.models.ChatReply {}
+    let pieces: Vec<str> = []
+    for c in answer() {
+        let piece = a.add(std.json.Value.parse(c)?)
+        if !piece.is_empty() { pieces.push(piece) }
+    }
+    let reply = a.finish()?
+    assert pieces.len() > 1
+    assert reply.stop is .EndTurn
+    assert agent.Message { role: .assistant, parts: reply.parts }.text() == std.text.join(pieces, "")
+}
+
+test "signatures go back on the same tool call, unchanged, even after being stored" {
+    let reply = assembled(two_calls())?.finish()?
+    let stored = std.json.encode(agent.Message { role: .assistant, parts: reply.parts })
+    let message: agent.Message = std.json.decode(stored)?
+    let sent = std.json.Value.parse(agent.models.chat_body(request([message], [])))?
+    let calls = sent.get("messages")?.at(1)?.get("tool_calls")?
+    assert calls.at(0)?.get("extra_content")?.get("google")?.get("thought_signature")?.as_str() == .Some("sig1+/==")
+    assert calls.at(1)?.get_view("extra_content").is_none()
+}
+
+test "a signature on the text goes back on the message" {
+    let reply = assembled(answer())?.finish()?
+    let sent = std.json.Value.parse(agent.models.chat_body(request([agent.Message { role: .assistant, parts: reply.parts }], [])))?
+    let extra = sent.get("messages")?.at(1)?.get("extra_content")?
+    assert extra.get("google")?.get("thought_signature")?.as_str() == .Some("sig2+/==")
+}
+
+test "requests are valid JSON with every kind of message" {
+    let messages: Vec<agent.Message> = [
+        agent.Message.user("line\n\"quoted\"")
+        agent.Message { role: .assistant, parts: [agent.Part.ToolCall { id: "a", name: "t", args: r#"{"x":"y"}"# }, agent.Part.ToolCall { id: "b", name: "t", args: "{}" }] }
+        agent.Message { role: .tool, parts: [agent.Part.ToolResult { id: "a", content: "ok", is_error: false }, agent.Part.ToolResult { id: "b", content: "no", is_error: true }] }
+    ]
+    let tool = agent.ToolSpec { name: "t", description: "Does it.", schema: r#"{"type":"object","properties":{}}"#, safe_to_retry: false }
+    let sent = std.json.Value.parse(agent.models.chat_body(request(messages, [tool])))?
+    let list = sent.get("messages")?
+    assert list.len() == 5
+    assert list.at(0)?.get("content")?.as_str() == .Some("Be \"brief\".")
+    assert list.at(1)?.get("content")?.as_str() == .Some("line\n\"quoted\"")
+    assert list.at(2)?.get("content")?.is_null()
+    assert list.at(2)?.get("tool_calls")?.at(0)?.get("function")?.get("arguments")?.as_str() == .Some(r#"{"x":"y"}"#)
+    assert list.at(3)?.get("tool_call_id")?.as_str() == .Some("a")
+    assert list.at(4)?.get("content")?.as_str() == .Some("Error: no")
+    assert sent.get("tools")?.at(0)?.get("function")?.get("parameters")?.get("type")?.as_str() == .Some("object")
+}
+
+test "arguments split over several chunks are joined" {
+    let reply = assembled([
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"t","arguments":"{\"x\""}}]}}]}"#
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":":1}"}}]}}]}"#
+        r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#
+        r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4}}"#
+    ])?.finish()?
+    assert reply.parts == [agent.Part.ToolCall { id: "a", name: "t", args: r#"{"x":1}"# }]
+    assert reply.usage.output_tokens == 4
+}
+
+test "a stream that stops early is an error, not a short answer" {
+    let r = try assembled([answer()[0].clone()])?.finish()
+    assert r is .Err(e) && e is .Transport { .. }
+}
+
+test "status codes become errors the agent can act on" {
+    assert agent.models.error_for(429, .Some("7"), "") == agent.ModelError.RateLimited { retry_after_ms: .Some(7000) }
+    assert agent.models.error_for(429, .Some("soon"), "") == agent.ModelError.RateLimited { retry_after_ms: .None }
+    assert agent.models.error_for(503, .None, "") == agent.ModelError.Overloaded
+    assert agent.models.error_for(403, .None, "") == agent.ModelError.Auth
+    assert agent.models.error_for(404, .None, "") == agent.ModelError.UnknownModel
+    assert agent.models.error_for(400, .None, r#"[{"error":{"code":400,"message":"Function call is missing a thought_signature"}}]"#) == agent.ModelError.BadRequest { why: "Function call is missing a thought_signature" }
+    assert agent.models.error_for(400, .None, r#"{"error":{"message":"The input token count exceeds the maximum"}}"#) == agent.ModelError.ContextTooLong
+}

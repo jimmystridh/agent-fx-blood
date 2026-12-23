@@ -1,0 +1,10 @@
+namespace agent.server.traces_tests
+
+test "a clock that is set back does no harm" {
+    let claim = agent.server.Claim { epoch: 1, takeovers: 0, cancel: false, session: "s", agent: "a", owner: "o", owner_email: "" }
+    let trace = agent.server.RunTrace.begin("r", claim, otel.IdGenerator.seeded(1), 5000)
+    trace.saw("", .ModelAsked { provider: "p", model: "m" }, 4000)
+    trace.saw("", .TextDelta { text: "hi" }, 3000)
+    trace.saw("", .TokensUsed { usage: agent.Usage {} }, 2000)
+    assert trace.end("", 1000).len() == 2
+}

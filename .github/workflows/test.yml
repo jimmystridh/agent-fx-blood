@@ -1,0 +1,33 @@
+name: Test
+on:
+  push: {branches: [main]}
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env: {POSTGRES_USER: agent, POSTGRES_PASSWORD: testpw}
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U agent" --health-interval 2s --health-retries 30
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: 5432
+      PGUSER: agent
+      PGPASSWORD: testpw
+      BLOOD_CC: /usr/bin/clang-19
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with: {persist-credentials: false}
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+    - name: Install Clang, Blood and Caddy
+      run: tools/install_linux.sh "$HOME/tools" && echo "$HOME/tools" >> "$GITHUB_PATH"
+    - run: CADDY=$HOME/tools/caddy tools/test.sh
+    - run: blood lint

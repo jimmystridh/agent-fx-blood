@@ -1,0 +1,78 @@
+namespace agent.model_tests
+
+fn request() -> agent.Request { agent.Request { model: "m", system: "", messages: [agent.Message.user("hi")], tools: [], max_output_tokens: 100 } }
+fn failing(error: agent.ModelError, text_sent: bool) -> agent.ScriptStep { .Fail { failure: agent.ModelFailure { error: error.clone(), text_sent } } }
+fn waited_ms() -> u64 needs { std.sys.Clock.TestControl } { std.sys.Clock.TestControl.reading() / 1000000 }
+
+test "temporary failures are retried, waiting longer each time" {
+    provide { std.sys.Clock.Test, agent.Events.Ignore, agent.Model.Script([failing(.Overloaded, false), failing(.Timeout, false), failing(.Overloaded, false), .say("ok")]), agent.Model.Retry(agent.RetryPolicy {}) } {
+        let before = waited_ms()
+        assert agent.Model.reply(request())?.parts.len() == 1
+        assert waited_ms() - before == 500 + 1000 + 2000
+    }
+}
+
+test "the provider's own waiting time wins" {
+    provide { std.sys.Clock.Test, agent.Events.Ignore, agent.Model.Script([failing(.RateLimited { retry_after_ms: .Some(7000) }, false), .say("ok")]), agent.Model.Retry(agent.RetryPolicy {}) } {
+        let before = waited_ms()
+        let _ = agent.Model.reply(request())?
+        assert waited_ms() - before == 7000
+    }
+}
+
+test "nothing is retried once text has reached the user" {
+    provide { std.sys.Clock.Test, agent.Events.Ignore, agent.Model.Script([failing(.Overloaded, true), .say("again")]), agent.Model.Retry(agent.RetryPolicy {}) } {
+        assert (try agent.Model.reply(request())).is_err()
+        assert agent.Script.requests().len() == 1
+    }
+}
+
+test "permanent failures are not retried" {
+    provide { std.sys.Clock.Test, agent.Events.Ignore, agent.Model.Script([failing(.Auth, false), .say("ok")]), agent.Model.Retry(agent.RetryPolicy {}) } {
+        let r = try agent.Model.reply(request())
+        assert r is .Err(f) && f.error == agent.ModelError.Auth
+        assert agent.Script.requests().len() == 1
+    }
+}
+
+test "retries stop at the limit and return the last failure" {
+    provide { std.sys.Clock.Test, agent.Events.Ignore, agent.Model.Script([failing(.Overloaded, false), failing(.Overloaded, false), failing(.Timeout, false), .say("late")]), agent.Model.Retry(agent.RetryPolicy { max_retries: 2 }) } {
+        let r = try agent.Model.reply(request())
+        assert r is .Err(f) && f.error == agent.ModelError.Timeout
+        assert agent.Script.requests().len() == 3
+    }
+}
+
+fn models_asked() -> Vec<str> needs { agent.Script } {
+    let names: Vec<str> = []
+    for r in agent.Script.requests() { names.push(r.model.clone()) }
+    names
+}
+
+test "another model answers when the first one can't, and keeps the run" {
+    for error in [agent.ModelError.UnknownModel, .Auth, .Refused { why: "" }, .Overloaded] {
+        provide { agent.Events.Record, agent.Model.Script([failing(error, false), .say("from b"), .say("again")]), agent.Model.Fallback(["b", "c"]) } {
+            assert agent.Model.reply(request())?.parts == [agent.Part.Text { text: "from b" }]
+            let _ = agent.Model.reply(request())?
+            assert models_asked() == ["m", "b", "b"]
+            assert agent.Recorded.events("")[0] == agent.Event.ModelAsked { provider: "", model: "b" }
+        }
+    }
+}
+
+test "no other model is asked if the request is wrong or the answer has begun" {
+    for (error, text_sent) in [(agent.ModelError.BadRequest { why: "" }, false), (.ContextTooLong, false), (.Overloaded, true)] {
+        provide { agent.Events.Ignore, agent.Model.Script([failing(error, text_sent), .say("no")]), agent.Model.Fallback(["b"]) } {
+            assert (try agent.Model.reply(request())).is_err()
+            assert models_asked() == ["m"]
+        }
+    }
+}
+
+test "the last model's failure is the one reported" {
+    provide { agent.Events.Ignore, agent.Model.Script([failing(.UnknownModel, false), failing(.Refused { why: "no" }, false)]), agent.Model.Fallback(["b"]) } {
+        let r = try agent.Model.reply(request())
+        assert r is .Err(f) && f.error == agent.ModelError.Refused { why: "no" }
+        assert models_asked() == ["m", "b"]
+    }
+}

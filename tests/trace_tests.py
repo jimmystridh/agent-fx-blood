@@ -1,0 +1,141 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["opentelemetry-proto>=1.30"]
+# ///
+"""Runs the testbed server with a stand-in for a trace receiver, which checks everything it gets
+against OpenTelemetry's own types. Needs the same Postgres settings as server_tests.py.
+
+    uv run tests/trace_tests.py TESTBED_PROGRAM
+"""
+import base64, collections, concurrent.futures, http.server, json, os, threading, time
+from google.protobuf.json_format import ParseDict
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+os.environ.setdefault("FIRST_PORT", "19600")
+from server_tests import MODEL_PORT, Server, free_port, mock_model, outcome, psql, until
+
+class Receiver(http.server.ThreadingHTTPServer):
+    """`mood` is "well", "refusing" or "hanging"."""
+    daemon_threads = True
+
+    def __init__(self, mood="well"):
+        self.mood, self.bodies, self.spans, self.headers, self.problems = mood, [], [], [], []
+        super().__init__(("127.0.0.1", free_port()), Handler)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    @property
+    def url(self): return f"http://127.0.0.1:{self.server_address[1]}/v1/traces"
+
+    def of(self, run): return [s for s in self.spans if s["traceId"] == run]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_): pass
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        if self.server.mood == "hanging": time.sleep(60); return
+        if self.server.mood == "refusing": self.send_response(403); self.end_headers(); return
+        try:
+            request = json.loads(body)
+            spans = [s for r in request["resourceSpans"] for scope in r["scopeSpans"] for s in scope["spans"]]
+            self.server.bodies.append(body); self.server.headers.append(dict(self.headers)); self.server.spans += json.loads(json.dumps(spans))
+            for s in spans:
+                for key in ("traceId", "spanId", "parentSpanId"):
+                    if s.get(key): s[key] = base64.b64encode(bytes.fromhex(s[key])).decode()
+            ParseDict(request, ExportTraceServiceRequest())
+        except Exception as problem: self.server.problems.append(f"{type(problem).__name__}: {problem}")
+        self.send_response(202); self.send_header("Content-Length", "0"); self.end_headers()
+
+def attributes(span): return {a["key"]: next(iter(a["value"].values())) for a in span["attributes"]}
+def named(spans): return collections.Counter(s["name"] for s in spans)
+
+def asked(server, order):
+    run, stream = server.start(server.session(), order)
+    return run, list(stream)
+
+def a_run_becomes_one_trace(database):
+    receiver = Receiver()
+    s = Server(database, TRACES_URL=receiver.url, OTEL_SERVICE_NAME="tested", OTEL_RESOURCE_ATTRIBUTES="deployment.environment.name=test", TRACES_SIGN_IN="google", GOOGLE_TOKEN="t0k3n").ready()
+    try:
+        run, _ = asked(s, 'tools [["note_safely", {"path": "/tmp/s3cret-path", "line": "s3cret", "wait_ms": 300}], ["whoami", {}]]')
+        until(lambda: any(not x.get("parentSpanId") for x in receiver.of(run)), 15)
+        spans = receiver.of(run)
+        [root] = [x for x in spans if not x.get("parentSpanId")]
+        model = attributes(next(x for x in spans if x["name"].startswith("chat ")))["gen_ai.request.model"]
+        assert named(spans) == {"invoke_agent trouble": 1, f"chat {model}": 2, "execute_tool note_safely": 1, "execute_tool whoami": 1}, named(spans)
+        assert all(x["parentSpanId"] == root["spanId"] for x in spans if x is not root)
+        assert all(int(root["startTimeUnixNano"]) <= int(x["startTimeUnixNano"]) <= int(x["endTimeUnixNano"]) <= int(root["endTimeUnixNano"]) for x in spans)
+        note = next(x for x in spans if "note" in x["name"])
+        assert 0.3 <= (int(note["endTimeUnixNano"]) - int(note["startTimeUnixNano"])) / 1e9 < 3
+        assert int(attributes(root)["gen_ai.usage.input_tokens"]) == 20 and int(attributes(root)["gen_ai.usage.output_tokens"]) == 10, attributes(root)
+        assert all(int(a["endTimeUnixNano"]) > int(a["startTimeUnixNano"]) + 50000 for a in spans if a["name"].startswith("chat"))
+        assert sum("gen_ai.response.time_to_first_chunk" in attributes(x) for x in spans) == 1
+        for secret in ("s3cret", "ada@example.com", "done", "t0k3n"): assert not any(secret in b for b in receiver.bodies), secret
+        assert all('"tested"' in b and "deployment.environment.name" in b for b in receiver.bodies)
+        assert all(h.get("authorization", h.get("Authorization")) == "Bearer t0k3n" for h in receiver.headers), receiver.headers
+        assert not receiver.problems, receiver.problems
+    finally: s.kill()
+
+def failures_show_what_failed(database):
+    receiver = Receiver()
+    s = Server(database, TRACES_URL=receiver.url).ready()
+    try:
+        crash, _ = asked(s, 'tools [["crash", {}]]'); refused, _ = asked(s, "status 400")
+        until(lambda: all(any(not x.get("parentSpanId") for x in receiver.of(r)) for r in (crash, refused)), 15)
+        problem = lambda run, name: next(attributes(x).get("error.type") for x in receiver.of(run) if x["name"].startswith(name))
+        assert problem(crash, "execute_tool crash") == "crashed" and problem(crash, "invoke_agent") is None and len(receiver.of(crash)) == 4
+        assert problem(refused, "invoke_agent") == problem(refused, "chat ") == "failed"
+        assert all(x.get("status", {}).get("code") in (2, "STATUS_CODE_ERROR") for x in receiver.of(refused)), receiver.of(refused)
+        assert not receiver.problems, receiver.problems
+    finally: s.kill()
+
+def a_workflow_shows_its_steps(database):
+    receiver = Receiver()
+    s = Server(database, TRACES_URL=receiver.url).ready()
+    try:
+        run, _ = asked(s, "flow " + json.dumps({"questions": ["say a", 'tools [["whoami", {}]]', "status 400"]}))
+        until(lambda: any(not x.get("parentSpanId") for x in receiver.of(run)), 15)
+        spans = receiver.of(run); names = {x["spanId"]: x["name"] for x in spans}
+        inside = lambda parent: sorted(x["name"] for x in spans if names.get(x.get("parentSpanId")) == parent)
+        assert inside("invoke_agent flow") == ["chat mock", "invoke_agent look/1", "invoke_agent look/2", "invoke_agent look/3", "invoke_agent plan", "step gather"], inside("invoke_agent flow")
+        assert inside("invoke_agent look/2") == ["chat mock", "chat mock", "execute_tool whoami"], inside("invoke_agent look/2")
+        assert attributes(next(x for x in spans if x["name"] == "invoke_agent look/3")).get("error.type") == "failed", spans
+        assert int(attributes(next(x for x in spans if x["name"] == "invoke_agent flow"))["gen_ai.usage.input_tokens"]) == 50
+        assert not receiver.problems, receiver.problems
+    finally: s.kill()
+
+def stopping_sends_the_last_traces(database):
+    receiver = Receiver()
+    s = Server(database, TRACES_URL=receiver.url).ready()
+    run, _ = asked(s, "say hello"); s.stop()
+    assert s.process.wait(9) == 0
+    assert len(receiver.of(run)) == 2, receiver.spans
+
+def a_bad_receiver_harms_nothing(database):
+    refusing, hanging = Receiver("refusing"), Receiver("hanging")
+    servers = [Server(database, TRACES_URL=url).ready() for url in (refusing.url, hanging.url, f"http://127.0.0.1:{free_port()}/v1/traces")]
+    try:
+        for _ in range(3):
+            for s in servers: assert outcome(asked(s, "say a b c")[1])["status"] == "completed"
+            time.sleep(2)
+        assert "status 403" in servers[0].output(), servers[0].output()
+        assert "can't be reached" in servers[2].output(), servers[2].output()
+        began = time.monotonic()
+        for s in servers: s.stop()
+        assert [s.process.wait(10) for s in servers] == [0, 0, 0]
+        return f"stopped in {time.monotonic() - began:.1f} s"
+    finally:
+        for s in servers: s.kill()
+
+def main():
+    mock_model.start(MODEL_PORT)
+    tests = [a_run_becomes_one_trace, failures_show_what_failed, a_workflow_shows_its_steps, stopping_sends_the_last_traces, a_bad_receiver_harms_nothing]
+    def attempt(i):
+        database = f"agent_traces_{os.getpid()}_{i}"; psql(f"CREATE DATABASE {database}")
+        try: return None, tests[i](database)
+        except Exception as problem: return f"{type(problem).__name__}: {problem} (line {problem.__traceback__.tb_next.tb_lineno})"[:900], None
+        finally: psql(f"DROP DATABASE {database} WITH (FORCE)")
+    with concurrent.futures.ThreadPoolExecutor(5) as pool: results = list(pool.map(attempt, range(len(tests))))
+    for test, (problem, note) in zip(tests, results): print("FAIL" if problem else "ok  ", test.__name__.replace("_", " ") + (f": {problem or note}" if problem or note else ""))
+    print(f"{sum(not p for p, _ in results)} passed, {sum(bool(p) for p, _ in results)} failed"); raise SystemExit(any(p for p, _ in results))
+
+if __name__ == "__main__": main()

@@ -1,0 +1,48 @@
+namespace agent
+
+@derive(std.Json, Eq, Show)
+pub enum Event {
+    TextDelta { text: str }
+    ToolStarted { id: str, name: str, args: str }
+    ToolFinished { id: str, content: str, is_error: bool }
+    MessageAdded { message: Message }
+    /// The model's turn has begun. `provider` and `model` are the names in the run's [[Config]].
+    ModelAsked { provider: str, model: str }
+    /// The model's turn has ended with an answer.
+    TokensUsed { usage: Usage }
+    StepStarted { step: str }
+    /// `result` is JSON.
+    StepFinished { step: str, result: str }
+    /// The workflow may go on without it. A resumed run tries it again.
+    StepFailed { step: str }
+}
+
+/// Where a run reports its progress, including text while the model is still writing. `step` is the
+/// step of a workflow in which it happened, or empty for the conversation itself.
+pub shareable service Events {
+    fn emit(step: str, event: Event)
+    /// Returns once every event so far is saved, wherever that matters. Called before a tool that
+    /// must not run twice.
+    fn commit()
+}
+
+pub layer Events.Ignore: Events {
+    fn emit(step: str, event: Event) {}
+    fn commit() {}
+}
+
+pub shareable service Recorded { fn events(step: str) -> Vec<Event> }
+
+/// Keeps every event, for tests.
+pub layer Events.Record: Events, Recorded {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<(str, Event)>>> = std.sync.Shared.new_mutex([])
+
+    fn emit(step: str, event: Event) { std.sync.Shared.with_mutex(log, { mut l => l.push((step.clone(), event.clone())) }) }
+    fn commit() {}
+    fn events(step: str) -> Vec<Event> {
+        let all = std.sync.Shared.with_mutex(log, { l => l.clone() })
+        let found: Vec<Event> = []
+        for (at, event) in all { if at == step { found.push(event.clone()) } }
+        found
+    }
+}

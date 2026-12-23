@@ -1,0 +1,208 @@
+namespace agent.server
+
+/// Finished parts of traces that wait to be sent.
+pub shareable service Traces {
+    fn keep(spans: Vec<otel.SpanData>)
+    /// Sends what has been kept. Called now and then, and once more before the server stops.
+    fn send()
+}
+
+/// Traces go nowhere.
+pub layer Traces.Off: Traces {
+    fn keep(spans: Vec<otel.SpanData>) {}
+    fn send() {}
+}
+
+const MOST_WAITING_SPANS: u64 = 4096
+const SPANS_AT_ONCE: u64 = 512
+/// Cloud Run allows ten seconds for stopping, and runs take four of them.
+const LONGEST_SEND_MS: u64 = 2500
+
+/// Sends traces as OTLP JSON. `url` is plain HTTP to a local proxy that handles TLS and may add a
+/// key. Spans that can't be sent are dropped: a trace is never worth holding up a run.
+pub layer Traces.Otlp(url: str, resource: otel.Resource): Traces
+    needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup }
+{
+    let waiting: std.sync.Shared<std.sync.Mutex<Vec<otel.SpanData>>> = std.sync.Shared.new_mutex([])
+
+    fn keep(spans: Vec<otel.SpanData>) {
+        std.sync.Shared.with_mutex(waiting, { mut w => for s in spans { if w.len() < MOST_WAITING_SPANS { w.push(s.clone()) } } })
+    }
+    fn send() {
+        let spans = std.sync.Shared.with_mutex(waiting, { mut w => std.mem.replace(mut w, []) })
+        let from = 0
+        while from < spans.len() {
+            let to = std.num.min(from + SPANS_AT_ONCE, spans.len())
+            let sent = try send_spans(url, resource, spans.slice(from, to))
+            if sent is .Err(Untraced { why }) { std.sys.Stdio.eprintln("traces: ${spans.len() - from} spans dropped: $why"); return }
+            from = to
+        }
+    }
+}
+
+struct Untraced { why: str }
+
+fn send_spans(url: str, resource: otel.Resource, spans: Vec<otel.SpanData>)
+    needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Untraced }
+{
+    provide { http.TlsNone } {
+        try {
+            let request = http.ClientRequest.post(url).with_json_body(otel.encode_spans_json(resource, spans))
+            if agent.models.Credentials.bearer()? is .Some(token) { request = request.with_bearer(token)? }
+            request = request.with_timeout(http.ClientTimeout { headers_ms: LONGEST_SEND_MS, idle_ms: LONGEST_SEND_MS, total_ms: LONGEST_SEND_MS })
+            let s = http.HttpStream.open(request, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+            defer http.HttpStream.close(move s)
+            let answer = s.read_all_text()?
+            if !s.is_ok() { fail Untraced { why: "status ${s.status()}: ${answer[0..answer.floor_char_boundary(std.num.min(300, answer.len()))]}" } }
+        } catch {
+            Untraced { why } => fail Untraced { why }
+            agent.models.CredentialsError { why } => fail Untraced { why }
+            _ => fail Untraced { why: "the address can't be reached" }
+        }
+    }
+}
+
+struct Begun { id: str, name: str, at: u64 }
+
+struct Asked { provider: str, model: str, at: u64 }
+
+/// What goes on in one step, or in the conversation itself.
+struct Branch { step: str, span: otel.SpanId, began: u64, asked: Option<Asked> = .None, model: str = "", first_text: Option<u64> = .None, tools: Vec<Begun> = [], usage: agent.Usage = agent.Usage {} }
+
+/// Turns a run's events into a trace: one span for the run, one for each step of its workflow, and
+/// one for each model and tool call within them. It holds names, times and token counts, never
+/// what was said.
+struct RunTrace {
+    trace: otel.TraceId
+    root: otel.SpanId
+    ids: otel.IdGenerator
+    agent: str
+    session: str
+    attempt: i64
+    began: u64
+    branches: Vec<Branch> = []
+    spans: Vec<otel.SpanData> = []
+    usage: agent.Usage = agent.Usage {}
+}
+
+/// Attempts at the same run share a trace, which has the run's ID.
+fn RunTrace.begin(run: str, claim: Claim, move ids: otel.IdGenerator, now: u64) -> RunTrace {
+    let named: Option<otel.TraceId> = try otel.TraceId.from_hex(run)
+    let trace = named ?? ids.next_trace_id()
+    let root = ids.next_span_id()
+    RunTrace { trace, root, ids: move ids, agent: claim.agent.clone(), session: claim.session.clone(), attempt: claim.epoch, began: now, branches: [Branch { step: "", span: root, began: now }] }
+}
+
+fn RunTrace.branch(mut t: RunTrace, step: str, now: u64) -> u64 {
+    let at = t.branches.find_index({ b => b.step == step }) ?? t.branches.len()
+    if at == t.branches.len() {
+        let span = t.ids.next_span_id()
+        t.branches.push(Branch { step: step.clone(), span, began: now })
+    }
+    at
+}
+
+/// The model last asked in a step.
+fn RunTrace.model_in(t: RunTrace, step: str) -> str {
+    for b in t.branches { if b.step == step { return b.model.clone() } }
+    ""
+}
+
+fn RunTrace.add(mut t: RunTrace, id: otel.SpanId, parent: otel.SpanId, name: str, kind: otel.SpanKind, from: u64, to: u64, move attributes: Vec<otel.Attribute>, problem: str) {
+    attributes.push(otel.Attribute.str("gen_ai.conversation.id", t.session))
+    if !problem.is_empty() { attributes.push(otel.Attribute.str("error.type", problem)) }
+    t.spans.push(otel.SpanData {
+        context: otel.SpanContext.new(t.trace, id, otel.TraceFlags.sampled(), false)
+        parent_span_id: parent
+        name: name.clone()
+        kind
+        start_time_unix_nano: from
+        end_time_unix_nano: to
+        attributes: move attributes
+        status: if problem.is_empty() { otel.SpanStatus.unset() } else { otel.SpanStatus.error(problem) }
+        scope: otel.Scope.new("agent.server")
+    })
+}
+
+fn RunTrace.agent_in(t: RunTrace, step: str) -> otel.Attribute { otel.Attribute.str("gen_ai.agent.name", if step.is_empty() { t.agent } else { step }) }
+
+fn usage_attributes(u: agent.Usage) -> Vec<otel.Attribute> {
+    let all = [otel.Attribute.int("gen_ai.usage.input_tokens", u.input_tokens.to_i64()), otel.Attribute.int("gen_ai.usage.output_tokens", u.output_tokens.to_i64())]
+    let attributes = std.slice.to_vec(all)
+    if u.cached_input_tokens > 0 { attributes.push(otel.Attribute.int("gen_ai.usage.cache_read.input_tokens", u.cached_input_tokens.to_i64())) }
+    attributes
+}
+
+fn RunTrace.saw(mut t: RunTrace, step: str, event: agent.Event, now: u64) {
+    let at = t.branch(step, now)
+    match event {
+        .TextDelta { .. } => if t.branches[at].first_text is .None { t.branches[at].first_text = .Some(now) }
+        .ModelAsked { provider, model } => {
+            t.branches[at].asked = .Some(Asked { provider: provider.clone(), model: model.clone(), at: now })
+            t.branches[at].model = model.clone()
+            t.branches[at].first_text = .None
+        }
+        .TokensUsed { usage } => {
+            t.end_turn(at, usage_attributes(usage), "", now)
+            t.branches[at].usage.add(usage)
+            t.usage.add(usage)
+        }
+        .ToolStarted { id, name, .. } => t.branches[at].tools.push(Begun { id: id.clone(), name: name.clone(), at: now })
+        .ToolFinished { id, is_error, .. } => t.end_tool(step, id, if is_error { "tool_error" } else { "" }, now)
+        .StepStarted { step: begun } => { let _ = t.branch(begun, now) }
+        .StepFinished { step: done, .. } => { let which = t.branch(done, now); t.end_step(which, "", now) }
+        .StepFailed { step: failed } => { let which = t.branch(failed, now); t.end_step(which, "failed", now) }
+        .MessageAdded { .. } => {}
+    }
+}
+
+fn RunTrace.end_turn(mut t: RunTrace, at: u64, move attributes: Vec<otel.Attribute>, problem: str, now: u64) {
+    let .Some(asked) = t.branches[at].asked.take() else { return }
+    let b = t.branches[at].clone()
+    attributes.push(otel.Attribute.str("gen_ai.operation.name", "chat"))
+    attributes.push(otel.Attribute.str("gen_ai.provider.name", asked.provider))
+    attributes.push(otel.Attribute.str("gen_ai.request.model", asked.model))
+    attributes.push(t.agent_in(b.step))
+    if b.first_text is .Some(first) { attributes.push(otel.Attribute.float("gen_ai.response.time_to_first_chunk", first.saturating_sub(asked.at).to_f64() / 1000000000.0)) }
+    let id = t.ids.next_span_id()
+    t.add(id, b.span, "chat ${asked.model}", .Client, asked.at, now, move attributes, problem)
+}
+
+/// Ends a tool call, if it hasn't ended before.
+fn RunTrace.end_tool(mut t: RunTrace, step: str, id: str, problem: str, now: u64) {
+    let at = t.branch(step, now)
+    let b = t.branches[at].clone()
+    let .Some(which) = b.tools.find_index({ c => c.id == id }) else { return }
+    let begun = b.tools[which].clone()
+    let others = b.tools.filter({ c => c.id != id })
+    t.branches[at].tools = others
+    let attributes = std.slice.to_vec([otel.Attribute.str("gen_ai.operation.name", "execute_tool"), otel.Attribute.str("gen_ai.tool.name", begun.name), otel.Attribute.str("gen_ai.tool.call.id", id), otel.Attribute.str("gen_ai.tool.type", "function"), t.agent_in(step)])
+    let span = t.ids.next_span_id()
+    t.add(span, b.span, "execute_tool ${begun.name}", .Internal, begun.at, now, move attributes, problem)
+}
+
+fn RunTrace.end_step(mut t: RunTrace, at: u64, problem: str, now: u64) {
+    let unfinished = if problem.is_empty() { "interrupted" } else { problem }
+    while !t.branches[at].tools.is_empty() { t.end_tool(t.branches[at].step.clone(), t.branches[at].tools[0].id.clone(), unfinished, now) }
+    t.end_turn(at, [], unfinished, now)
+    let b = t.branches[at].clone()
+    if b.step.is_empty() { return }
+    t.branches.retain({ other => other.step != b.step })
+    if b.model.is_empty() { t.add(b.span, t.root, "step ${b.step}", .Internal, b.began, now, [], problem); return }
+    let attributes = usage_attributes(b.usage)
+    attributes.push(otel.Attribute.str("gen_ai.operation.name", "invoke_agent"))
+    attributes.push(t.agent_in(b.step))
+    t.add(b.span, t.root, "invoke_agent ${b.step}", .Internal, b.began, now, move attributes, problem)
+}
+
+/// Closes the trace. `problem` is a short, fixed word for what went wrong.
+fn RunTrace.end(mut t: RunTrace, problem: str, now: u64) -> Vec<otel.SpanData> {
+    while t.branches.len() > 1 { t.end_step(1, if problem.is_empty() { "interrupted" } else { problem }, now) }
+    t.end_step(0, problem, now)
+    let attributes = usage_attributes(t.usage)
+    attributes.push(otel.Attribute.str("gen_ai.operation.name", "invoke_agent"))
+    attributes.push(t.agent_in(""))
+    attributes.push(otel.Attribute.int("agent.attempt", t.attempt))
+    t.add(t.root, otel.SpanId.invalid(), "invoke_agent ${t.agent}", .Internal, t.began, now, move attributes, problem)
+    t.spans.clone()
+}

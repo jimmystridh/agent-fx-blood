@@ -1,0 +1,87 @@
+namespace spike
+
+pub struct AgentError { why: str }
+
+@derive(std.Json)
+pub struct ToolCall { id: str, name: str, arguments: str }
+
+@derive(std.Json)
+pub struct Message { role: str, content: str, tool_call_id: str = "", tool_calls: Vec<ToolCall> = [] }
+
+@derive(std.Json)
+struct ChatRequest { model: str, stream: bool, messages: Vec<Message>, tools: Vec<str> }
+
+@derive(std.Json)
+struct Delta { content: str = "", tool_calls: Vec<ToolCall> = [] }
+
+pub struct Turn { text: str, calls: Vec<ToolCall> }
+
+pub service Tools {
+    fn specs() -> Vec<str>
+    fn call(name: str, args: str) -> str fails { AgentError }
+}
+
+pub service Chat {
+    fn stream(messages: Vec<Message>, tools: Vec<str>, on_text: str -> ()) -> Turn fails { AgentError }
+}
+
+pub layer Tools.Weather(unit: str): Tools needs { std.sys.Clock } {
+    fn specs() -> Vec<str> { ["get_weather"] }
+    fn call(name: str, args: str) -> str fails { AgentError } {
+        if name != "get_weather" { fail AgentError { why: "unknown tool $name" } }
+        let started = std.sys.Clock.now()
+        if started == 0 { fail AgentError { why: "no clock" } }
+        "21$unit for $args"
+    }
+}
+
+pub fn run(prompt: str, max_turns: u64, on_text: str -> ()) -> str needs { Chat, Tools } fails { AgentError } {
+    let messages: Vec<Message> = [Message { role: "user", content: prompt.clone() }]
+    let specs = Tools.specs()
+    for _ in 0..max_turns {
+        let turn = Chat.stream(messages, specs, on_text)?
+        if turn.calls.len() == 0 { return turn.text.clone() }
+        messages.push(Message { role: "assistant", content: turn.text.clone(), tool_calls: turn.calls.clone() })
+        for c in turn.calls {
+            let out = Tools.call(c.name, c.arguments) catch { AgentError { why } => "error: $why" }
+            messages.push(Message { role: "tool", content: out, tool_call_id: c.id.clone() })
+        }
+    }
+    fail AgentError { why: "too many turns" }
+}
+
+pub layer Chat.OpenAi(url: str, model: str): Chat needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    fn stream(messages: Vec<Message>, tools: Vec<str>, on_text: str -> ()) -> Turn fails { AgentError } {
+        let body = ChatRequest { model: model.clone(), stream: true, messages: messages.clone(), tools: tools.clone() }
+        let req = http.ClientRequest.post(url).with_json(body)
+        let config = http.StreamConfig { allow_http: true, allow_private_ips: true }
+        let turn = Turn { text: "", calls: [] }
+        try {
+            let s = http.HttpStream.open(req, config)?
+            defer http.HttpStream.close(move s)
+            let parser = http.SseParser.new()
+            while s.next_sse(mut parser)? is .Some(ev) {
+                if ev.data == "[DONE]" { break }
+                let d: Delta = std.json.decode(ev.data)?
+                if d.content.len() > 0 {
+                    on_text(d.content)
+                    turn.text.push(d.content)
+                }
+                for c in d.tool_calls { turn.calls.push(c.clone()) }
+            }
+        } catch {
+            std.json.Bad { at, expected, .. } => fail AgentError { why: "bad json at $at: expected $expected" }
+            e => fail AgentError { why: "http: ${std.text.show(e)}" }
+        }
+        turn
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, http.TlsNone, Tools.Weather("C"), Chat.OpenAi("http://127.0.0.1:18765/v1/chat", "mock") } {
+        let started = std.sys.Clock.now()
+        let answer = run("weather in Oslo?", 5, { t => std.sys.Stdio.eprintln("chunk @${(std.sys.Clock.now() - started) / 1000000}ms: $t") }) catch { AgentError { why } => "FAILED: $why" }
+        std.sys.Stdio.eprintln("answer: $answer")
+        0
+    }
+}

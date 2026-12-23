@@ -1,0 +1,9 @@
+/// Tools from MCP servers, over HTTP or as child processes.
+Package {
+    name: "agent.mcp"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "agent", caps: [.Clock] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

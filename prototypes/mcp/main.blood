@@ -1,0 +1,87 @@
+namespace mcpdemo
+
+pub struct ToolError { why: str }
+
+pub shareable service Toolbox {
+    fn specs() -> Vec<str>
+    fn call(name: str, args: str) -> str fails { ToolError }
+}
+
+pub layer Toolbox.Empty: Toolbox {
+    fn specs() -> Vec<str> { [] }
+    fn call(name: str, args: str) -> str fails { ToolError } { fail ToolError { why: "unknown tool $name" } }
+}
+
+pub layer Toolbox.Clock: Toolbox needs { Toolbox } {
+    fn specs() -> Vec<str> { let v = Toolbox.specs(); v.push("clock"); v }
+    fn call(name: str, args: str) -> str fails { ToolError } { if name == "clock" { "noon" } else { Toolbox.call(name, args)? } }
+}
+
+fn rpc(mut c: std.sys.IoChild, method: str, params: str) -> std.json.Value fails { ToolError } {
+    try {
+        c.write_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}\n")?
+        let buf = std.bytes.Bytes.new()
+        while buf.len() == 0 || buf.view_of()[buf.len() - 1] != '\n' {
+            if c.read_stdout_within(mut buf, 5_000_000_000)? == 0 { fail ToolError { why: "mcp server closed or timed out" } }
+        }
+        std.json.Value.parse(buf.to_str()?)?.get("result")?
+    } catch {
+        ToolError { why } => fail ToolError { why }
+        _ => fail ToolError { why: "mcp $method failed" }
+    }
+}
+
+fn open(script: str) -> std.sync.Shared<std.sync.Mutex<std.sys.IoChild>> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-I")
+    std.sys.arg(mut cmd, script)
+    std.sync.Shared.new_mutex(std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?)
+}
+
+fn close(move s: std.sync.Shared<std.sync.Mutex<std.sys.IoChild>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move s, { move c => std.sys.IoChild.abort(move c) })
+}
+
+pub layer Toolbox.Mcp(script: str): Toolbox needs { Toolbox, std.sys.Process } fails { std.sys.IoError } {
+    let child: std.sync.Shared<std.sync.Mutex<std.sys.IoChild>> = open(script)?
+    defer close(move child)
+
+    fn specs() -> Vec<str> {
+        let v = Toolbox.specs()
+        let listed = std.sync.Shared.with_mutex(child, { mut c => try rpc(mut c, "tools/list", "{}") })
+        if listed is .Ok(r) && r.get_view("tools") is .Some(tools) {
+            for i in 0..tools.len() {
+                if tools.at_view(i) is .Some(t) && t.get_view("name") is .Some(n) { v.push(n.as_str() ?? "") }
+            }
+        }
+        v
+    }
+    fn call(name: str, args: str) -> str fails { ToolError } {
+        if name != "echo" { return Toolbox.call(name, args)? }
+        let reply = std.sync.Shared.with_mutex(child, { mut c => try rpc(mut c, "tools/call", "{\"name\":\"$name\",\"arguments\":$args}") })
+        match reply {
+            .Ok(r) => r.encode()
+            .Err(e) => fail ToolError { why: e.why.clone() }
+        }
+    }
+}
+
+fn agent(tool: str, args: str) -> str needs { Toolbox } { Toolbox.call(tool, args) catch { ToolError { why } => "error: $why" } }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ok: Option<()> = try {
+            provide { Toolbox.Empty, Toolbox.Clock, Toolbox.Mcp("../mock/mcp_tools.py") } {
+                std.sys.Stdio.eprintln(std.text.join(Toolbox.specs(), ","))
+                std.sys.Stdio.eprintln(agent("echo", "{\"text\":\"hi\"}"))
+                std.sys.Stdio.eprintln(agent("clock", "{}"))
+            }
+        }
+        let (a, b) = all {
+            provide { Toolbox.Empty, Toolbox.Clock } { agent("clock", "{}") },
+            provide { Toolbox.Empty } { agent("clock", "{}") },
+        }
+        std.sys.Stdio.eprintln("parallel agents with different tools: $a | $b")
+        if ok.is_some() { 0 } else { 1 }
+    }
+}

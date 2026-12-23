@@ -1,0 +1,309 @@
+namespace agent.server
+
+@derive(std.Copy)
+pub struct Limits { active_runs: u64 = 50, run_ms: u64 = 900000, tool_ms: u64 = 90000, takeovers: i64 = 3, repairs: u64 = 3, line_bytes: u64 = 1048576, grace_ms: u64 = 4000, keep_days: u64 = 90 }
+
+const FLUSH_EVERY_MS: u64 = 500
+const RENEW_EVERY_MS: u64 = 5000
+/// How long before its lease ends an instance stops trying to save.
+const LEASE_MARGIN_MS: u64 = 2000
+
+/// Everything a task needs to run agents on this instance.
+struct Desk { program: str, limits: Limits, handle: http.ServerHandle, jobs: std.sync.Channel<str> }
+
+fn Desk.release(move desk: Desk) {
+    let Desk { handle, jobs, .. } = move desk
+    handle.release()
+    std.sync.Channel.release(move jobs)
+}
+
+/// A tool call that has started but not finished.
+struct OpenCall { step: str, id: str, since: u64 }
+
+/// The one place a run's events are written, by the instance that holds its lease.
+struct RunLog { run: str, epoch: i64, seq: i64, began: u64, lease_until: u64, trace: RunTrace, open: Vec<OpenCall> = [], text: str = "", text_since: u64 = 0 }
+
+enum Ending { Completed, Failed { why: str }, Crashed { why: str }, Stuck { why: str }, Cancelled, LostToAnother, GivenBack }
+
+@derive(std.Json)
+struct StartedBody { id: str, name: str, args: str }
+
+@derive(std.Json)
+struct ResultBody { id: str, content: str, is_error: bool }
+
+@derive(std.Json)
+struct StepBody { step: str, result: Option<str> = .None, data: Option<std.json.Value> = .None }
+
+@derive(std.Json)
+struct FinishedBody { status: str, error: str }
+
+fn wall_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() }
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+fn may_pass(e: sql.Error) -> bool { e is .Connection | .Busy | .Timeout | .Transaction | .Internal }
+
+/// Repeats a statement while the database is away, for as long as no other instance can have taken
+/// the run. The statement must be safe to repeat.
+fn insist<T>(lease_until: u64, statement: () -> Result<T, sql.Error>) -> T needs { std.sys.Clock } fails { sql.Error } {
+    let pause_ms: i64 = 50
+    loop {
+        let done = statement()
+        if done is .Ok(_) { return done? }
+        if done is .Err(e) && (!may_pass(e) || now_ms() + LEASE_MARGIN_MS >= lease_until) { fail e }
+        std.sys.Clock.sleep(std.time.millis(pause_ms))
+        pause_ms = std.num.min(pause_ms * 2, 1000)
+    }
+}
+
+fn RunLog.save(mut log: RunLog, kind: str, body: str) -> bool needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+    let event = Saved { seq: log.seq + 1, kind: kind.clone(), body: body.clone() }
+    if !insist(log.lease_until, { => try append(log.run, log.epoch, event) })? { return false }
+    log.seq += 1
+    Hub.saved(log.run, event, true)
+    true
+}
+
+fn RunLog.flush(mut log: RunLog) -> bool needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+    if log.text.is_empty() { return true }
+    let body = std.json.encode(TextBody { text: log.text.clone() })
+    log.text = ""
+    log.save("text.delta", body)?
+}
+
+fn RunLog.finish(mut log: RunLog, status: str, error: str) needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+    let event = Saved { seq: log.seq + 1, kind: "run.finished", body: std.json.encode(FinishedBody { status: status.clone(), error: error.clone() }) }
+    if insist(log.lease_until, { => try close_run(log.run, log.epoch, status, event) })? { Hub.saved(log.run, event, true) } else { Hub.moved(log.run) }
+}
+
+@derive(std.Json)
+struct UsageBody { model: str, input_tokens: u64, output_tokens: u64, cached_input_tokens: u64 }
+
+/// What happened in a step is saved apart from the conversation: `tool.started` as
+/// `step.tool.started`, with the same body under `data`.
+fn in_step(step: str, kind: str, body: str) -> (str, str) {
+    if step.is_empty() { return (kind.clone(), body.clone()) }
+    ("step.$kind", "{\"step\":${std.json.encode(step)},\"data\":$body}")
+}
+
+fn RunLog.record(mut log: RunLog, step: str, event: agent.Event, at: u64) -> bool needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+    log.trace.saw(step, event, at)
+    match event {
+        .TextDelta { text } => {
+            let (kind, body) = in_step(step, "text.delta", std.json.encode(TextBody { text: text.clone() }))
+            Hub.live(log.run, kind, body)
+            if step.is_empty() {
+                if log.text.is_empty() { log.text_since = now_ms() }
+                log.text.push(text)
+            }
+            return true
+        }
+        .ModelAsked { .. } => return true
+        .ToolStarted { id, .. } => log.open.push(OpenCall { step: step.clone(), id: id.clone(), since: now_ms() })
+        .ToolFinished { id, .. } => log.open.retain({ c => !(c.id == id && c.step == step) })
+        _ => {}
+    }
+    if !log.flush()? { return false }
+    let (kind, body) = match event {
+        .MessageAdded { message } => ("message", std.json.encode(message))
+        .ToolStarted { id, name, args } => ("tool.started", std.json.encode(StartedBody { id: id.clone(), name: name.clone(), args: args.clone() }))
+        .ToolFinished { id, content, is_error } => ("tool.finished", std.json.encode(ResultBody { id: id.clone(), content: content.clone(), is_error }))
+        .TokensUsed { usage: u } => ("usage", std.json.encode(UsageBody { model: log.trace.model_in(step), input_tokens: u.input_tokens, output_tokens: u.output_tokens, cached_input_tokens: u.cached_input_tokens }))
+        .StepStarted { step: name } => ("step.started", std.json.encode(StepBody { step: name.clone() }))
+        .StepFinished { step: name, result } => ("step.finished", std.json.encode(StepBody { step: name.clone(), result: .Some(result.clone()) }))
+        .StepFailed { step: name } => ("step.failed", std.json.encode(StepBody { step: name.clone() }))
+        .TextDelta { .. } | .ModelAsked { .. } => return true
+    }
+    let (saved_kind, saved_body) = in_step(step, kind, body)
+    log.save(saved_kind, saved_body)?
+}
+
+/// Moves the complete lines out of `input`.
+fn take_lines(mut input: std.bytes.Bytes) -> Option<str> {
+    let end = input.len()
+    while end > 0 && input.view_of()[end - 1] != '\n' { end -= 1 }
+    if end == 0 { return .Some("") }
+    let lines: Option<str> = try std.text.from_utf8_slice(input.view_of()[0..end])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(input.view_of()[end..input.len()])
+    input = move rest
+    lines
+}
+
+/// Follows the worker until its output ends or it has to be stopped.
+fn follow(mut child: std.sys.PipeChild, mut log: RunLog, desk: Desk) -> Ending
+    needs { sql.Db, Hub, std.sys.Process, std.sys.Clock } fails { sql.Error }
+{
+    let renewed = now_ms()
+    let give_back_at: Option<u64> = .None
+    let ending: Option<Ending> = .None
+    let input = std.bytes.Bytes.new()
+    loop {
+        let read = try child.read_within(mut input, 100000000)
+        if read is .Ok(0) { break }
+        if read is .Err(e) && !(e.kind is .TimedOut) { return .Failed { why: "The worker's output could not be read." } }
+        let .Some(lines) = take_lines(mut input) else { return .Failed { why: "The worker wrote something unreadable." } }
+        for text in lines.lines() {
+            let line = std.json.decode<Line>(text) catch { std.json.Bad { .. } => return .Failed { why: "The worker wrote something unexpected." } }
+            match line {
+                .Happened { step, event, at } => if !log.record(step, event, at)? { return .LostToAnother }
+                .Finished => ending = .Some(.Completed)
+                .Failed { why } => ending = .Some(.Failed { why: why.clone() })
+                .Committing => {
+                    if !log.flush()? { return .LostToAnother }
+                    let _ = try child.write_all("saved\n")
+                }
+            }
+        }
+        if !lines.is_empty() { desk.handle.wake() }
+        if input.len() > desk.limits.line_bytes { return .Failed { why: "The worker sent too much at once." } }
+        let now = now_ms()
+        if !log.text.is_empty() && now - log.text_since >= FLUSH_EVERY_MS {
+            if !log.flush()? { return .LostToAnother }
+            desk.handle.wake()
+        }
+        if now - renewed >= RENEW_EVERY_MS || Hub.hurried(log.run) {
+            let cancelled = insist(log.lease_until, { => try renew(log.run, log.epoch) })?
+            if cancelled is .None { return .LostToAnother }
+            if cancelled == .Some(true) { return .Cancelled }
+            renewed = now
+            log.lease_until = now + LEASE_MS
+        }
+        if now - log.began > desk.limits.run_ms { return .Failed { why: "The run took too long." } }
+        for c in log.open { if now - c.since > desk.limits.tool_ms { return .Stuck { why: c.id.clone() } } }
+        if desk.handle.is_stopping() {
+            if give_back_at is .Some(at) { if now >= at { return .GivenBack } } else { give_back_at = .Some(now + desk.limits.grace_ms) }
+        }
+    }
+    if !log.flush()? { return .LostToAnother }
+    ending ?? .Crashed { why: "" }
+}
+
+fn supervise(job: str, mut log: RunLog, desk: Desk) -> Ending needs { sql.Db, Hub, std.sys.Process, std.sys.Clock } fails { sql.Error } {
+    let command = std.sys.command(desk.program)
+    std.sys.arg(mut command, "worker")
+    command.stderr = .Inherit
+    let child = std.sys.spawn_stdin(command) catch { std.sys.IoError { kind, .. } => return .Failed { why: "The worker could not be started: $kind" } }
+    let handed_over = try child.write_all("$job\n")
+    let followed: Result<Ending, sql.Error> = if handed_over.is_ok() { try follow(mut child, mut log, desk) } else { .Ok(.Crashed { why: "" }) }
+    if followed is .Ok(.Crashed { .. }) {
+        let exit = try std.sys.PipeChild.close_exit(move child)
+        return .Crashed { why: if exit is .Ok(.Code(code)) { "The worker crashed (exit code $code)." } else { "The worker crashed." } }
+    }
+    std.sys.PipeChild.abort(move child)
+    match followed { .Ok(e) => e.clone(), .Err(e) => fail e }
+}
+
+fn run_one(run: str, desk: Desk) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let lease_until = now_ms() + LEASE_MS
+    let .Some(claimed) = claim(run)? else { return }
+    let events = insist(lease_until, { => try events_after(run, 0) })?
+    let ids = otel.IdGenerator.from_random() catch { std.os.Errno { .. } => otel.IdGenerator.seeded(wall_ns()) }
+    let log = RunLog { run: run.clone(), epoch: claimed.epoch, seq: events.len().to_i64(), began: now_ms(), lease_until, trace: RunTrace.begin(run, claimed, move ids, wall_ns()) }
+    if claimed.cancel { log.finish("cancelled", "")?; return }
+    if claimed.takeovers > desk.limits.takeovers { log.finish("failed", "The run was interrupted too many times.")?; return }
+    if !log.save(if claimed.epoch == 1 { "run.started" } else { "turn.restarted" }, "{}")? { return }
+    desk.handle.wake()
+    let job = Job {
+        agent: claimed.agent.clone()
+        caller: Caller { id: claimed.owner.clone(), email: claimed.owner_email.clone() }
+        history: insist(lease_until, { => try history(claimed.session, run) })?
+        progress: progress(events)?
+    }
+    let ending = supervise(std.json.encode(job), mut log, desk)?
+    let repairs: u64 = 0
+    while (ending is .Crashed { .. } | .Stuck { .. }) && !log.open.is_empty() && repairs < desk.limits.repairs {
+        repairs += 1
+        if !log.repair(ending)? { ending = .LostToAnother; break }
+        desk.handle.wake()
+        job.progress = progress(insist(log.lease_until, { => try events_after(run, 0) })?)?
+        ending = supervise(std.json.encode(job), mut log, desk)?
+    }
+    let problem = match ending { .Completed => "", .Failed { .. } => "failed", .Crashed { .. } => "crashed", .Stuck { .. } => "timeout", .Cancelled => "cancelled", .LostToAnother => "taken_over", .GivenBack => "handed_over" }
+    Traces.keep(log.trace.end(problem, wall_ns()))
+    match ending {
+        .Completed => log.finish("completed", "")?
+        .Failed { why } | .Crashed { why } => log.finish("failed", why)?
+        .Stuck { .. } => log.finish("failed", "Its tools kept taking too long.")?
+        .Cancelled => log.finish("cancelled", "")?
+        .LostToAnother => Hub.moved(run)
+        .GivenBack => { let _ = log.flush()?; give_back(run, claimed.epoch)?; Hub.moved(run) }
+    }
+}
+
+/// After a worker died in the middle of tool calls, answers them with an error, so that a new worker
+/// can go on from there. False if another instance has the run now.
+fn RunLog.repair(mut log: RunLog, ending: Ending) -> bool needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+    let blamed = log.open.clone()
+    for c in blamed {
+        if ending is .Stuck { why: id } && c.id != id { continue }
+        let (what, problem) = if ending is .Stuck { .. } { ("The tool took too long and was stopped.", "timeout") } else { ("The tool crashed.", "crashed") }
+        log.trace.end_tool(c.step, c.id, problem, wall_ns())
+        if !log.record(c.step, .ToolFinished { id: c.id.clone(), content: "$what It isn't known whether it took effect.", is_error: true }, wall_ns())? { return false }
+    }
+    log.open.clear()
+    log.save("turn.restarted", "{}")?
+}
+
+/// Runs queued agents until the job channel closes.
+fn run_queued(desk: Desk, pool: sql.pg.Pool)
+    needs { Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } {
+        while (try desk.jobs.recv()) is .Ok(run) {
+            if desk.handle.is_stopping() { continue }
+            let done = try run_one(run, desk)
+            if done is .Err(e) {
+                std.sys.Stdio.eprintln("run $run: database error: $e")
+                Hub.moved(run)
+            }
+            desk.handle.wake()
+        }
+    }
+}
+
+const TICK_MS: i64 = 500
+const TRACES_EVERY_MS: i64 = 5000
+const FORGET_EVERY_TICKS: u64 = 1200
+
+/// Sends traces until the job channel closes, apart from everything else since the receiver may be slow.
+fn send_traces(jobs: std.sync.Channel<str>) needs { Traces, std.sys.Clock } {
+    let waited: i64 = 0
+    while !jobs.is_closed() {
+        std.sys.Clock.sleep(std.time.millis(TICK_MS))
+        waited += TICK_MS
+        if waited >= TRACES_EVERY_MS { Traces.send(); waited = 0 }
+    }
+}
+
+/// Finds runs that wait for an instance, and feeds viewers of runs that other instances have.
+fn keep_house(desk: Desk, pool: sql.pg.Pool)
+    needs { Hub, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } {
+        let tick: u64 = 0
+        while !desk.jobs.is_closed() {
+            let done: Result<(), sql.Error> = try {
+                for l in Hub.lagging() {
+                    for e in events_after(l.run, l.cursor)? { Hub.saved(l.run, e, false) }
+                }
+                if tick % 10 == 0 && desk.jobs.len() == 0 && !desk.handle.is_stopping() {
+                    for run in claimable(desk.limits.active_runs)? { let _ = desk.jobs.try_send(run.clone()) }
+                }
+            }
+            if done is .Err(e) { std.sys.Stdio.eprintln("housekeeping: database error: $e") }
+            if tick % 30 == 29 {
+                Hub.ping()
+                let checked: Result<(), sql.Error> = try { for l in Hub.lagging() { if !run_exists(l.run)? { Hub.moved(l.run) } } }
+                if checked is .Err(e) { std.sys.Stdio.eprintln("housekeeping: database error: $e") }
+            }
+            if tick % FORGET_EVERY_TICKS == 0 && desk.limits.keep_days > 0 {
+                let forgotten = try forget_older_than(desk.limits.keep_days)
+                if forgotten is .Err(e) { std.sys.Stdio.eprintln("deleting old conversations: database error: $e") }
+            }
+            desk.handle.wake()
+            tick += 1
+            std.sys.Clock.sleep(std.time.millis(TICK_MS))
+        }
+    }
+}

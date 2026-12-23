@@ -1,0 +1,140 @@
+namespace agent.models
+
+const GOOGLE: str = "google"
+
+/// The provider data Gemini attached to a tool call, or to the reply itself when `call` is empty.
+@derive(std.Json)
+struct Attachment { call: str, extra_content: str }
+
+fn attachment_for(parts: [agent.Part], call: str) -> Option<str> {
+    for p in parts {
+        if p is .Opaque { provider, json } && provider == GOOGLE {
+            let decoded = try std.json.decode<Attachment>(json)
+            if decoded is .Ok(a) && a.call == call { return .Some(a.extra_content.clone()) }
+        }
+    }
+    .None
+}
+
+fn with_extra(json: str, extra: Option<str>) -> str {
+    match extra {
+        .Some(e) => "${json[0..json.len() - 1]},\"extra_content\":$e}"
+        .None => json.clone()
+    }
+}
+
+fn assistant_message(m: agent.Message) -> str {
+    let calls: Vec<str> = []
+    for p in m.parts {
+        if p is .ToolCall { id, name, args } {
+            calls.push(with_extra("{\"id\":${quoted(id)},\"type\":\"function\",\"function\":{\"name\":${quoted(name)},\"arguments\":${quoted(args)}}}", attachment_for(m.parts, id)))
+        }
+    }
+    let text = m.text()
+    let content = if text.is_empty() && calls.len() > 0 { "null" } else { quoted(text) }
+    let tool_calls = if calls.is_empty() { "" } else { ",\"tool_calls\":[${std.text.join(calls, ",")}]" }
+    with_extra("{\"role\":\"assistant\",\"content\":$content$tool_calls}", attachment_for(m.parts, ""))
+}
+
+fn push_message(mut out: Vec<str>, m: agent.Message) {
+    match m.role {
+        .user => out.push("{\"role\":\"user\",\"content\":${quoted(m.text())}}"),
+        .assistant => out.push(assistant_message(m)),
+        .tool => {
+            for p in m.parts {
+                if p is .ToolResult { id, content, is_error } {
+                    let shown = if is_error { "Error: $content" } else { content.clone() }
+                    out.push("{\"role\":\"tool\",\"tool_call_id\":${quoted(id)},\"content\":${quoted(shown)}}")
+                }
+            }
+        }
+    }
+}
+
+fn chat_body(r: agent.Request) -> str {
+    let messages: Vec<str> = []
+    if !r.system.is_empty() { messages.push("{\"role\":\"system\",\"content\":${quoted(r.system)}}") }
+    for m in r.messages { push_message(mut messages, m) }
+    let tools: Vec<str> = []
+    for t in r.tools {
+        tools.push("{\"type\":\"function\",\"function\":{\"name\":${quoted(t.name)},\"description\":${quoted(t.description)},\"parameters\":${t.schema}}}")
+    }
+    let tool_list = if tools.is_empty() { "" } else { ",\"tools\":[${std.text.join(tools, ",")}]" }
+    let effort = if r.effort is .Some(e) { ",\"reasoning_effort\":\"${e.name()}\"" } else { "" }
+    let format = if r.answer is .Some(schema) { ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"answer\",\"strict\":true,\"schema\":$schema}}" } else { "" }
+    "{\"model\":${quoted(r.model)},\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":${r.max_output_tokens},\"messages\":[${std.text.join(messages, ",")}]$tool_list$effort$format}"
+}
+
+struct PartialCall { index: u64, id: str, name: str, args: str, extra: Option<str> }
+
+/// A reply under construction from stream chunks.
+struct ChatReply { text: str = "", calls: Vec<PartialCall> = [], extra: Option<str> = .None, finish: Option<str> = .None, usage: agent.Usage = agent.Usage {} }
+
+fn extra_of(v: std.json.Value) -> Option<str> {
+    if v.get_view("extra_content") is .Some(extra) && !extra.is_null() { .Some(extra.encode()) } else { .None }
+}
+
+fn ChatReply.add_call(mut a: ChatReply, call: std.json.Value) {
+    let index = number_at(call, "index")
+    let at = a.calls.find_index({ c => c.index == index }) ?? a.calls.len()
+    if at == a.calls.len() { a.calls.push(PartialCall { index, id: "", name: "", args: "", extra: .None }) }
+    let c = a.calls[at].clone()
+    let id = text_at(call, "id")
+    if !id.is_empty() { c.id = id }
+    if call.get_view("function") is .Some(f) {
+        c.name.push(text_at(f, "name"))
+        c.args.push(text_at(f, "arguments"))
+    }
+    if extra_of(call) is .Some(extra) { c.extra = .Some(extra.clone()) }
+    a.calls[at] = c
+}
+
+/// Takes in one chunk and returns the text it added.
+fn ChatReply.add(mut a: ChatReply, chunk: std.json.Value) -> str {
+    if chunk.get_view("usage") is .Some(u) && !u.is_null() {
+        let input = number_at(u, "prompt_tokens")
+        let total = number_at(u, "total_tokens")
+        let output = if total > input { total - input } else { number_at(u, "completion_tokens") }
+        let cached = if u.get_view("prompt_tokens_details") is .Some(d) { number_at(d.to_owned(), "cached_tokens") } else { 0 }
+        a.usage = agent.Usage { input_tokens: input, output_tokens: output, cached_input_tokens: cached }
+    }
+    if chunk.get_view("choices") is .Some(choices) && choices.at_view(0) is .Some(choice) {
+        let finish = text_at(choice, "finish_reason")
+        if !finish.is_empty() { a.finish = .Some(finish) }
+        if choice.get_view("delta") is .Some(delta) {
+            if extra_of(delta) is .Some(extra) { a.extra = .Some(extra.clone()) }
+            if delta.get_view("tool_calls") is .Some(calls) {
+                for i in 0..calls.len() { if calls.at_view(i) is .Some(call) { a.add_call(call.to_owned()) } }
+            }
+            let text = text_at(delta, "content")
+            a.text.push(text)
+            return text
+        }
+    }
+    ""
+}
+
+fn attach(mut parts: Vec<agent.Part>, call: str, extra: Option<str>) {
+    if extra is .Some(e) { parts.push(.Opaque { provider: GOOGLE.clone(), json: std.json.encode(Attachment { call: call.clone(), extra_content: e.clone() }) }) }
+}
+
+fn ChatReply.finish(a: ChatReply) -> agent.Reply fails { agent.ModelError } {
+    let stop: agent.Stop = match a.finish {
+        .None => fail .Transport { why: "the stream ended early" }
+        .Some(reason) => match reason {
+            "length" => .MaxTokens
+            "content_filter" => fail .Refused { why: "the provider's content filter stopped the reply" }
+            _ => if a.calls.is_empty() { .EndTurn } else { .ToolUse }
+        }
+    }
+    let parts: Vec<agent.Part> = []
+    if !a.text.is_empty() { parts.push(.Text { text: a.text.clone() }) }
+    attach(mut parts, "", a.extra)
+    let calls = a.calls.clone()
+    calls.sort_by { x, y => x.index.cmp(y.index) }
+    for c in calls {
+        attach(mut parts, c.id, c.extra)
+        parts.push(.ToolCall { id: c.id.clone(), name: c.name.clone(), args: if c.args.is_empty() { "{}" } else { c.args.clone() } })
+    }
+    agent.Reply { parts, stop, usage: a.usage }
+}

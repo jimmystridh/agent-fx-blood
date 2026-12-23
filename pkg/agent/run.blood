@@ -1,0 +1,171 @@
+namespace agent
+
+pub struct Config {
+    model: str
+    /// Named in traces, in the words of OpenTelemetry: `gcp.vertex_ai`, `anthropic`, `openai`.
+    provider: str = ""
+    system: str = ""
+    max_turns: u64 = 20
+    /// Reasoning counts too, so a low limit can cut an answer off before it starts.
+    max_output_tokens: u64 = 16000
+    effort: Option<Effort> = .None
+}
+
+@derive(Eq, Show)
+pub enum RunError {
+    Model { error: ModelError }
+    TooManyTurns { limit: u64 }
+    /// The reply hit the output limit inside a tool call, whose arguments may be incomplete.
+    CutOff
+    DuplicateTool { name: str }
+    UnknownAgent { name: str }
+    /// Two steps of a workflow have the same name, or one has none.
+    RepeatedStep { step: str }
+    /// The model's answer, or a saved one, doesn't have the type that the workflow asked for.
+    Unusable { step: str, why: str }
+}
+
+@derive(Eq, Show)
+pub struct Outcome { text: str, stop: Stop, added: Vec<Message>, usage: Usage, turns: u64 }
+
+fn check_unique(specs: [ToolSpec]) fails { RunError } {
+    let seen: std.Set<str> = std.Set.new()
+    for s in specs { if !seen.insert(s.name.clone()) { fail .DuplicateTool { name: s.name.clone() } } }
+}
+
+fn add(step: str, mut messages: Vec<Message>, move message: Message) needs { Events } {
+    Events.emit(step, .MessageAdded { message: message.clone() })
+    messages.push(message)
+}
+
+/// How far an interrupted run got: its messages so far, what is known about the tool calls in the
+/// last one, and the steps of its workflow if it is one. `turns_forgiven` don't count towards
+/// `max_turns`, because the user asked to continue after them.
+@derive(std.Json)
+pub struct Progress { added: Vec<Message>, started: Vec<str> = [], results: Vec<Part> = [], turns_forgiven: u64 = 0, steps: Vec<StepProgress> = [] }
+
+/// How many turns the model has had in `messages`.
+pub fn turns_in(messages: [Message]) -> u64 {
+    let turns: u64 = 0
+    for m in messages { if m.role is .assistant { turns += 1 } }
+    turns
+}
+
+/// What the user asked in this run.
+pub fn Progress.question(p: Progress) -> str { if p.added.is_empty() { "" } else { p.added[0].text() } }
+
+const OUTCOME_UNKNOWN: str = "This call was interrupted, and it isn't known whether it took effect. Check before trying again."
+
+fn earlier_result(progress: Progress, id: str) -> Option<Part> {
+    for r in progress.results { if r is .ToolResult { id: done, .. } && done == id { return .Some(r.clone()) } }
+    .None
+}
+
+fn may_run_again(specs: [ToolSpec], name: str) -> bool { specs.any({ s => s.name == name && s.safe_to_retry }) }
+
+fn run_tool(step: str, c: Call, safe_to_retry: bool) -> Part needs { Toolbox, Events } {
+    Events.emit(step, .ToolStarted { id: c.id.clone(), name: c.name.clone(), args: c.args.clone() })
+    if !safe_to_retry { Events.commit() }
+    let outcome = try Toolbox.call(c.name, c.args)
+    let (content, is_error) = match outcome {
+        .Ok(content) => (content.clone(), false)
+        .Err(e) => (e.why.clone(), true)
+    }
+    .ToolResult { id: c.id.clone(), content, is_error }
+}
+
+struct Call { id: str, name: str, args: str }
+
+fn settle(step: str, c: Call, specs: [ToolSpec], progress: Progress) -> Part needs { Toolbox, Events } {
+    if earlier_result(progress, c.id) is .Some(done) { return done.clone() }
+    let safe = may_run_again(specs, c.name)
+    let result = if progress.started.contains(c.id) && !safe {
+        Part.ToolResult { id: c.id.clone(), content: OUTCOME_UNKNOWN.clone(), is_error: true }
+    } else {
+        run_tool(step, c, safe)
+    }
+    if result is .ToolResult { id, content, is_error } { Events.emit(step, .ToolFinished { id: id.clone(), content: content.clone(), is_error }) }
+    result
+}
+
+/// Runs calls that change nothing side by side, up to eight at once, and all others one at a time in the order asked.
+fn run_tools(step: str, parts: [Part], specs: [ToolSpec], progress: Progress) -> Vec<Part> needs { Toolbox, Events, std.tasks.Tasks } {
+    let calls: Vec<Call> = []
+    for p in parts { if p is .ToolCall { id, name, args } { calls.push(Call { id: id.clone(), name: name.clone(), args: args.clone() }) } }
+    let results: Vec<Part> = []
+    while results.len() < calls.len() {
+        let from = results.len()
+        let to = from
+        while to < calls.len() && may_run_again(specs, calls[to].name) { to += 1 }
+        if to <= from + 1 {
+            results.push(settle(step, calls[from], specs, progress))
+            continue
+        }
+        scope(max_concurrency = 8) {
+            let running = Vec.new_linear<std.tasks.Task<Part, std.tasks.NoError>>()
+            for i in from..to { running.push_linear(fork { settle(step, calls[i], specs, progress) }) }
+            running.drain_with({ move t => results.push(std.tasks.Task.join_ok(move t)) })
+        }
+    }
+    results
+}
+
+fn wants_tools(m: Message) -> bool { m.parts.any({ p => p is .ToolCall { .. } }) }
+
+/// Answers `input`, calling tools until the model has nothing more to ask for.
+pub fn run(config: Config, history: [Message], input: str) -> Outcome needs { Model, Toolbox, Events, std.tasks.Tasks } fails { RunError } {
+    let question = Message.user(input)
+    Events.emit("", .MessageAdded { message: question.clone() })
+    resume(config, history, Progress { added: [question] })?
+}
+
+/// Continues a run from `progress`. Finished tool calls are not repeated, and calls that may have
+/// taken effect run again only if they are marked as safe to.
+pub fn resume(config: Config, history: [Message], progress: Progress) -> Outcome needs { Model, Toolbox, Events, std.tasks.Tasks } fails { RunError } {
+    work("", config, history, progress, .None)?
+}
+
+fn work(step: str, config: Config, history: [Message], progress: Progress, answer: Option<str>) -> Outcome needs { Model, Toolbox, Events, std.tasks.Tasks } fails { RunError } {
+    let specs = Toolbox.specs()
+    check_unique(specs)?
+    let messages: Vec<Message> = []
+    for m in history { messages.push(m.clone()) }
+    for i in 0..progress.added.len() {
+        // An answer that was thrown away and asked for again.
+        let replaced = i + 1 < progress.added.len() && progress.added[i].role is .assistant && progress.added[i + 1].role is .assistant
+        if !replaced { messages.push(progress.added[i].clone()) }
+    }
+    let usage = Usage {}
+    let turns = turns_in(progress.added).saturating_sub(progress.turns_forgiven)
+    let stop: Stop = .EndTurn
+    loop {
+        let last = messages[messages.len() - 1].clone()
+        if last.role is .assistant {
+            if !wants_tools(last) {
+                return Outcome { text: last.text(), stop, added: messages.slice(history.len, messages.len()), usage, turns }
+            }
+            add(step, mut messages, Message { role: .tool, parts: run_tools(step, last.parts, specs, progress) })
+        }
+        if turns == config.max_turns { fail .TooManyTurns { limit: config.max_turns } }
+        turns += 1
+        let request = Request {
+            model: config.model.clone()
+            provider: config.provider.clone()
+            system: config.system.clone()
+            messages: messages.clone()
+            tools: specs.clone()
+            max_output_tokens: config.max_output_tokens
+            effort: config.effort
+            answer: answer.clone()
+            step: step.clone()
+        }
+        Events.emit(step, .ModelAsked { provider: config.provider.clone(), model: config.model.clone() })
+        let reply = Model.reply(request) catch { ModelFailure { error, .. } => fail .Model { error } }
+        usage.add(reply.usage)
+        Events.emit(step, .TokensUsed { usage: reply.usage })
+        stop = reply.stop
+        let said = Message { role: .assistant, parts: reply.parts.clone() }
+        if wants_tools(said) && stop is .MaxTokens { fail .CutOff }
+        add(step, mut messages, move said)
+    }
+}

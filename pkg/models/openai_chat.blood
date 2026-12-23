@@ -1,0 +1,20 @@
+namespace agent.models
+
+/// The OpenAI Chat Completions format, also spoken by Gemini on Google Cloud. `url` is plain HTTP
+/// to a local proxy that handles TLS.
+pub layer agent.Model.OpenAiChat(url: str): agent.Model
+    needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+{
+    fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
+        let so_far = ChatReply {}
+        let outcome: Result<agent.Reply, agent.ModelError> = try {
+            stream(Call { url: url.clone(), body: chat_body(request) }, { chunk =>
+                let text = so_far.add(chunk)
+                if !text.is_empty() { agent.Events.emit(request.step, .TextDelta { text }) }
+                Step.More
+            })?
+            so_far.finish()?
+        }
+        match outcome { .Ok(reply) => reply.clone(), .Err(error) => fail failure(error, !so_far.text.is_empty()) }
+    }
+}

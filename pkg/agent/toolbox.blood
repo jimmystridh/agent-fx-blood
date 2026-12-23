@@ -1,0 +1,27 @@
+namespace agent
+
+@derive(Eq, Show)
+pub struct ToolSpec { name: str, description: str, schema: str, safe_to_retry: bool = false }
+
+/// What the model is told when a tool fails.
+@derive(Eq, Show)
+pub struct ToolError { why: str }
+
+pub shareable service Toolbox {
+    fn specs() -> Vec<ToolSpec>
+    fn call(name: str, args: str) -> str fails { ToolError }
+}
+
+pub layer Toolbox.Empty: Toolbox {
+    fn specs() -> Vec<ToolSpec> { [] }
+    fn call(name: str, args: str) -> str fails { ToolError } { fail ToolError { why: "unknown tool $name" } }
+}
+
+/// Offers only the named tools from the toolboxes below it.
+pub layer Toolbox.Allow(names: Vec<str>): Toolbox needs { Toolbox } {
+    fn specs() -> Vec<ToolSpec> { Toolbox.specs().filter({ s => names.contains(s.name) }) }
+    fn call(name: str, args: str) -> str fails { ToolError } {
+        if !names.contains(name) { fail ToolError { why: "unknown tool $name" } }
+        Toolbox.call(name, args)?
+    }
+}

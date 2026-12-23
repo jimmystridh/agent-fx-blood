@@ -1,0 +1,78 @@
+namespace iap
+@derive(std.Json)
+struct Cases { point: str, good: Vec<str>, bad: Vec<str> }
+@derive(std.Json)
+struct Header { alg: str, kid: str }
+@derive(std.Json)
+struct Claims { iss: str, aud: str, sub: str, exp: u64 }
+
+pub struct Rejected { why: str }
+
+fn b64(s: str) -> Vec<u8> fails { Rejected } {
+    try { std.enc.base64_decode_vec(std.bytes.of_str(s), .UrlNoPad)? } catch { std.Malformed { .. } => fail Rejected { why: "base64" } }
+}
+
+fn text(s: str) -> str fails { Rejected } {
+    let raw = b64(s)?
+    try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => fail Rejected { why: "utf8" } }
+}
+
+fn push_der_int(mut out: std.bytes.Bytes, n: [u8]) {
+    let start: u64 = 0
+    while start + 1 < n.len && n[start] == 0 { start += 1 }
+    let pad: u64 = if n[start] >= 128 { 1 } else { 0 }
+    out.push_byte(2)
+    out.push_byte((n.len - start + pad).to_u8())
+    if pad == 1 { out.push_byte(0) }
+    out.push_bytes(n[start..n.len])
+}
+
+fn der(raw: [u8]) -> std.bytes.Bytes {
+    let ints = std.bytes.Bytes.new()
+    push_der_int(mut ints, raw[0..32])
+    push_der_int(mut ints, raw[32..64])
+    let out = std.bytes.Bytes.new()
+    out.push_byte(48)
+    out.push_byte(ints.len().to_u8())
+    out.push_bytes(ints)
+    out
+}
+
+/// The caller's stable user ID, once the token is proven to come from IAP for this service.
+fn verify(token: str, point: [u8], aud: str, now_s: u64) -> str fails { Rejected } {
+    let parts = token.split(".")
+    if parts.len() != 3 { fail Rejected { why: "shape" } }
+    let head = text(parts[0])?
+    let header: Header = try { std.json.decode<Header>(head)? } catch { std.json.Bad { .. } => fail Rejected { why: "header" } }
+    if header.alg != "ES256" { fail Rejected { why: "alg" } }
+    let sig = b64(parts[2])?
+    if sig.len() != 64 { fail Rejected { why: "signature size" } }
+    let digest = std.crypto.sha256(std.bytes.of_str("${parts[0]}.${parts[1]}"))
+    try { tls.ecdsa_verify(.P256, point, digest, der(sig))? } catch { tls.BadSignature { .. } => fail Rejected { why: "signature" } }
+    let body = text(parts[1])?
+    let claims: Claims = try { std.json.decode<Claims>(body)? } catch { std.json.Bad { .. } => fail Rejected { why: "claims" } }
+    if claims.iss != "https://cloud.google.com/iap" { fail Rejected { why: "issuer" } }
+    if claims.aud != aud { fail Rejected { why: "audience" } }
+    if claims.exp <= now_s { fail Rejected { why: "expired" } }
+    claims.sub.clone()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let cases: Option<Cases> = (try std.json.decode<Cases>((try std.sys.Fs.read_text("cases.json")).ok() ?? "")).ok()
+        let .Some(c) = move cases else { return 1 }
+        let point = (try b64(c.point)).ok() ?? []
+        let now_s = (std.sys.Clock.wall().ns / 1000000000).to_u64()
+        let ok: u64 = 0
+        for t in c.good { if (try verify(t, point, "/projects/123/locations/europe-north1/services/agents", now_s)).is_ok() { ok += 1 } }
+        std.sys.Stdio.eprintln("genuine tokens accepted: $ok of ${c.good.len()}")
+        for t in c.bad {
+            let r = try verify(t, point, "/projects/123/locations/europe-north1/services/agents", now_s)
+            match r {
+                .Ok(sub) => std.sys.Stdio.eprintln("WRONGLY ACCEPTED $sub")
+                .Err(e) => std.sys.Stdio.eprintln("refused: ${e.why}")
+            }
+        }
+        0
+    }
+}
