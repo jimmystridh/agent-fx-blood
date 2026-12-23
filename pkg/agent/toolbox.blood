@@ -47,6 +47,12 @@ pub layer Toolbox.Without(names: Vec<str>): Toolbox needs { Toolbox } {
     }
 }
 
+/// Leaves out the tools that only the caller can run, for work that can't stop halfway and wait.
+layer Toolbox.WithoutCallers: Toolbox needs { Toolbox } {
+    fn specs() -> Vec<ToolSpec> { Toolbox.specs().filter({ s => !s.is_callers }) }
+    fn call(name: str, args: str) -> str fails { ToolError } { Toolbox.call(name, args)? }
+}
+
 /// Offers only the named tools from the toolboxes below it.
 pub layer Toolbox.Allow(names: Vec<str>): Toolbox needs { Toolbox } {
     fn specs() -> Vec<ToolSpec> { Toolbox.specs().filter({ s => names.contains(s.name) }) }

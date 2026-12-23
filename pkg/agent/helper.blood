@@ -19,7 +19,7 @@ struct HelperQuestion { question: str }
 pub layer Toolbox.Agent(name: str, about: str, config: Config): Toolbox needs { Toolbox, Model, Events, std.tasks.Tasks } {
     fn specs() -> Vec<ToolSpec> {
         let all = Toolbox.specs()
-        let safe = all.all({ s => s.safe_to_retry })
+        let safe = all.all({ s => s.safe_to_retry || s.is_callers })
         all.push(ToolSpec {
             name: name.clone()
             description: about.clone()
@@ -31,7 +31,7 @@ pub layer Toolbox.Agent(name: str, about: str, config: Config): Toolbox needs { 
     fn call(asked: str, args: str) -> str fails { ToolError } {
         if asked != name { return Toolbox.call(asked, args)? }
         let q = std.json.decode<HelperQuestion>(args) catch { std.json.Bad { .. } => fail ToolError { why: "write your question as text" } }
-        provide { Events.OfHelper } {
+        provide { Events.OfHelper, Toolbox.WithoutCallers } {
             let outcome = try run(config, [], q.question)
             match outcome {
                 .Ok(o) => o.text.clone()

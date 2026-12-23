@@ -132,16 +132,13 @@ fn settle(step: str, c: Call, specs: [ToolSpec], progress: Progress) -> Part nee
 
 fn is_callers(specs: [ToolSpec], name: str) -> bool { specs.any({ s => s.name == name && s.is_callers }) }
 
-/// Tells the caller of the calls that only it can do. Returns whether there were any.
-fn leave_to_caller(step: str, parts: [Part], specs: [ToolSpec]) -> bool needs { Events } {
-    let any = false
+fn needs_caller(parts: [Part], specs: [ToolSpec]) -> bool { parts.any({ p => p is .ToolCall { name, .. } && is_callers(specs, name) }) }
+
+/// Tells the caller of the calls that only it can do.
+fn leave_to_caller(step: str, parts: [Part], specs: [ToolSpec]) needs { Events } {
     for p in parts {
-        let .ToolCall { id, name, args } = p else { continue }
-        if !is_callers(specs, name) { continue }
-        Events.emit(step, .ToolLeft { id: id.clone(), name: name.clone(), args: args.clone() })
-        any = true
+        if p is .ToolCall { id, name, args } && is_callers(specs, name) { Events.emit(step, .ToolLeft { id: id.clone(), name: name.clone(), args: args.clone() }) }
     }
-    any
 }
 
 /// Runs calls that change nothing side by side, up to eight at once, and all others one at a time in the order asked.
@@ -205,12 +202,12 @@ fn with_all_results(messages: [Message]) -> Vec<Message> {
         i += 1
         if m.role is .tool { out.push(in_words(m)); continue }
         if !(m.role is .assistant) || !wants_tools(m) { out.push(move m); continue }
+        let is_last = i == messages.len
         let results: Vec<Part> = []
         while i < messages.len && messages[i].role is .tool {
-            for r in messages[i].parts { results.push(r.clone()) }
+            for r in messages[i].parts { if r is .ToolResult { id, .. } && has_call(m.parts, id) && !has_result(results, id) { results.push(r.clone()) } }
             i += 1
         }
-        let is_last = i == messages.len && results.is_empty()
         if !is_last { for c in m.parts { if c is .ToolCall { id, .. } && !has_result(results, id) { results.push(.ToolResult { id: id.clone(), content: NEVER_DONE.clone(), is_error: true }) } } }
         out.push(move m)
         if !results.is_empty() { out.push(Message { role: .tool, parts: results }) }
@@ -224,6 +221,8 @@ fn in_words(results: Message) -> Message {
     for r in results.parts { if r is .ToolResult { content, .. } { text.push("\n$content") } }
     Message.user(text)
 }
+
+fn has_call(parts: [Part], id: str) -> bool { parts.any({ p => p is .ToolCall { id: of, .. } && of == id }) }
 
 fn has_result(results: [Part], id: str) -> bool { results.any({ r => r is .ToolResult { id: of, .. } && of == id }) }
 
@@ -272,7 +271,7 @@ pub fn run_for<T: std.Json + Schema>(config: Config, history: [Message], input: 
     let outcome = work("", config, before, Progress { added: [question.clone()] }, .Some(schema.clone()))?
     let value = decoded<T>("answer", outcome.text) catch {
         RunError.Unusable { .. } => {
-            let again = work("", config, before, Progress { added: [question] }, .Some(schema))?
+            let again = work("", config, before, Progress { added: without_answer(outcome.added) }, .Some(schema))?
             again.usage.add(outcome.usage)
             outcome = again
             decoded<T>("answer", outcome.text)?
@@ -280,6 +279,12 @@ pub fn run_for<T: std.Json + Schema>(config: Config, history: [Message], input: 
         _ => ?
     }
     Answer { value, outcome }
+}
+
+/// The messages up to an answer that can't be used. What tools have done stays, so nothing is done twice.
+fn without_answer(added: Vec<Message>) -> Vec<Message> {
+    let last = added.len().saturating_sub(1)
+    if added.len() > 1 && added[last].role is .assistant && !wants_tools(added[last]) { added.slice(0, last) } else { added.clone() }
 }
 
 /// Continues a run from `progress`, and takes in what the user adds while it goes on. Finished tool calls are not repeated, and calls that may have
@@ -304,8 +309,11 @@ fn work(step: str, config: Config, history: [Message], progress: Progress, answe
     loop {
         let last = messages[messages.len() - 1].clone()
         // Interrupted after the other tools' results were saved, and before the run could end.
-        let was_left = last.role is .tool && messages.len() > history.len + 1 && leave_to_caller(step, messages[messages.len() - 2].parts, specs)
-        if was_left { return Outcome { text: "", stop: .LeftToCaller, added: messages.slice(history.len, messages.len()), usage, turns } }
+        let was_left = last.role is .tool && messages.len() > history.len + 1 && needs_caller(messages[messages.len() - 2].parts, specs)
+        if was_left && !listen(step, mut messages) {
+            leave_to_caller(step, messages[messages.len() - 2].parts, specs)
+            return Outcome { text: "", stop: .LeftToCaller, added: messages.slice(history.len, messages.len()), usage, turns }
+        }
         if last.role is .assistant {
             if !wants_tools(last) && !listen(step, mut messages) {
                 return Outcome { text: last.text(), stop, added: messages.slice(history.len, messages.len()), usage, turns }
@@ -314,7 +322,11 @@ fn work(step: str, config: Config, history: [Message], progress: Progress, answe
                 let results = run_tools(step, last.parts, specs, progress, messages.slice(history.len, messages.len() - 1))
                 let handed_over = hands_over(last.parts, results)
                 if !results.is_empty() { add(step, mut messages, Message { role: .tool, parts: results }) }
-                if leave_to_caller(step, last.parts, specs) { return Outcome { text: last.text(), stop: .LeftToCaller, added: messages.slice(history.len, messages.len()), usage, turns } }
+                // Whoever says something now wants an answer to that, and not to do the calls first.
+                if needs_caller(last.parts, specs) && !listen(step, mut messages) {
+                    leave_to_caller(step, last.parts, specs)
+                    return Outcome { text: last.text(), stop: .LeftToCaller, added: messages.slice(history.len, messages.len()), usage, turns }
+                }
                 if handed_over { return Outcome { text: "", stop: .HandedOver, added: messages.slice(history.len, messages.len()), usage, turns } }
                 let _ = listen(step, mut messages)
             }

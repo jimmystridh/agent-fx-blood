@@ -53,7 +53,7 @@ pub fn ask(step: str, config: Config, input: str) -> str needs { Model, Toolbox,
     let before = Steps.begin(step)?
     if before.result is .Some(saved) { return decoded<str>(step, saved)? }
     errdefer Events.emit("", .StepFailed { step: step.clone() })
-    let text = work_in(step, config, input, before, .None)?
+    let text = work_in(step, config, input, before, .None)?.text
     finish_step(step, text)
     text
 }
@@ -66,9 +66,9 @@ pub fn ask_for<T: std.Json + Schema>(step: str, config: Config, input: str) -> T
     errdefer Events.emit("", .StepFailed { step: step.clone() })
     let schema = agent.internal.answer_schema<T>()
     while before.added.len() > 1 && is_unusable<T>(before.added[before.added.len() - 1]) { let _ = before.added.pop() ?? Message.user("") }
-    let text = work_in(step, config, input, before, .Some(schema.clone()))?
-    let value = decoded<T>(step, text) catch {
-        RunError.Unusable { .. } => decoded<T>(step, work(step, config, [], Progress { added: [Message.user_with(config.files, input)] }, .Some(schema))?.text)?
+    let outcome = work_in(step, config, input, before, .Some(schema.clone()))?
+    let value = decoded<T>(step, outcome.text) catch {
+        RunError.Unusable { .. } => provide { Toolbox.WithoutCallers } { decoded<T>(step, work(step, config, [], Progress { added: without_answer(outcome.added) }, .Some(schema))?.text)? }
         _ => ?
     }
     finish_step(step, value)
@@ -94,7 +94,8 @@ pub fn ask_each(step: str, config: Config, inputs: [str]) -> Vec<Result<str, Run
     answers
 }
 
-fn work_in(step: str, config: Config, input: str, before: StepProgress, answer: Option<str>) -> str needs { Model, Toolbox, Events, std.tasks.Tasks } fails { RunError } {
+/// The caller's own tools are left out, since a step can't end halfway and wait for the caller.
+fn work_in(step: str, config: Config, input: str, before: StepProgress, answer: Option<str>) -> Outcome needs { Model, Toolbox, Events, std.tasks.Tasks } fails { RunError } {
     Events.emit("", .StepStarted { step: step.clone() })
     let progress = Progress { added: before.added.clone(), started: before.started.clone(), results: before.results.clone(), turns_forgiven: before.turns_forgiven }
     if progress.added.is_empty() {
@@ -102,5 +103,5 @@ fn work_in(step: str, config: Config, input: str, before: StepProgress, answer: 
         Events.emit(step, .MessageAdded { message: question.clone() })
         progress.added.push(question)
     }
-    work(step, config, [], progress, answer)?.text
+    provide { Toolbox.WithoutCallers } { work(step, config, [], progress, answer)? }
 }
