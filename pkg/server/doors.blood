@@ -101,8 +101,13 @@ fn ag_ui(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sy
     notes.push(ag_ui_context(input))
     let asking = caller.clone()
     asking.brought = Brought { tools, notes: std.text.join(notes, "\n\n").trim().clone(), state: ag_ui_state(input) }
-    let place = place_for(turns, session_called(thread, "ag-ui:$thread", caller.id)? ?? "", asking, who.name, new_id()?, "ag-ui:$thread")?
-    begin_as(new_id()?, meta.request_id, place.session, asking, who.name, place.messages, jobs, Listener { style: .AgUi, thread, its_run })?
+    let known = session_called(thread, "ag-ui:$thread", caller.id)? ?? ""
+    let waiting = if known.is_empty() { "" } else { waiting_run(known)? ?? "" }
+    let listener = Listener { style: .AgUi, thread: thread.clone(), its_run }
+    if !list_at(input, "resume").is_empty() { return ag_ui_go_on(meta.request_id, input, waiting, .None, caller, jobs, listener)? }
+    let place = place_for(turns, known, asking, who.name, new_id()?, "ag-ui:$thread")?
+    if !waiting.is_empty() { return ag_ui_go_on(meta.request_id, input, waiting, .Some(place), caller, jobs, listener)? }
+    begin_as(new_id()?, meta.request_id, place.session, asking, who.name, place.messages, jobs, listener)?
 }
 
 /// The conversation as the client has it, and what its system messages say.
@@ -243,8 +248,6 @@ fn a2a_call(viewer: u64, id: str, method: str, params: std.json.Value, who: Agen
     }
 }
 
-fn is_going(status: str) -> bool { status == "queued" || status == "running" }
-
 fn task_status(run: str, caller: Caller) -> str needs { sql.Db } fails { sql.Error, Refused } {
     let .Some(status) = status_of(run, caller.id)? else { fail Refused { why: "There is no such task.", rpc: NO_TASK } }
     status
@@ -257,16 +260,25 @@ fn a2a_send(viewer: u64, id: str, params: std.json.Value, who: AgentInfo, caller
     let message = if params.get_view("message") is .Some(m) { m.to_owned() } else { fail Refused { why: "Send a message." } }
     let said = a2a_content(message)?
     let task = text_at(message, "taskId")
+    let wanted = brief(text_at(message, "contextId"))?
+    // A new message in a conversation that waits for approval can only be about that.
+    if task.is_empty() && !wanted.is_empty() && session_called(wanted, "a2a:$wanted", caller.id)? is .Some(known) { task = waiting_run(known)? ?? "" }
     if !task.is_empty() {
-        if !is_going(task_status(task, caller)?) { fail Refused { why: "That task is already finished. Send the message without a taskId.", rpc: UNSUPPORTED } }
+        let status = task_status(task, caller)?
+        if !is_going(status) { fail Refused { why: "That task is already finished. Send the message without a taskId.", rpc: UNSUPPORTED } }
+        let answers = if status == "waiting" { a2a_answers(message, left_open(task)?, has_waited(task)?)? } else { [] }
+        if !answers.is_empty() {
+            settle_all(task, caller, answers, jobs)?
+            return a2a_follow(viewer, id, task, style, caller)?
+        }
         let words = acceptable(session_of(task, caller.id)? ?? "", said)?
         if !say_in_run(task, caller.id, std.json.encode(words))? {
             forget_files(words)?
             fail Refused { why: "That task is already finished. Send the message without a taskId.", rpc: UNSUPPORTED }
         }
+        let _ = jobs.try_send(task.clone())
         return a2a_follow(viewer, id, task, style, caller)?
     }
-    let wanted = brief(text_at(message, "contextId"))?
     let fresh = new_id()?
     let session = if wanted.is_empty() { create_session(fresh, caller.id)?; fresh } else { session_known_as(wanted, "a2a:$wanted", caller.id, fresh)? }
     let thread = if wanted.is_empty() { session } else { wanted }
@@ -305,7 +317,7 @@ fn heard_so_far(run: str, id: str, style: Style, caller: Caller) -> (Listener, s
         seq = e.seq
         let said = l.frame(e.kind, e.body, false)
         // A run that failed and was continued has ended before.
-        last = if e.kind == "run.finished" { said } else { "" }
+        last = if e.kind == "run.finished" || e.kind == "run.waiting" { said } else { "" }
     }
     (l, last, seq)
 }
@@ -355,7 +367,7 @@ fn mcp(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync
             for a in agents { tools.push(mcp_tool(a)) }
             rpc_result(id, "{\"tools\":[${std.text.join(tools, ",")}],$FOR_EVERYONE_AWHILE}")
         }
-        "tools/call" => mcp_ask(meta.request_id, id, params, caller, jobs, agents) catch { Refused { status: 503, why, .. } => rpc_result(id, failed_tool(why)), Refused { status: 409, why, .. } => rpc_result(id, failed_tool(why)), Refused { why, rpc, .. } => rpc_error(id, Refused { why, rpc }), _ => ? }
+        "tools/call" => mcp_ask(meta.request_id, id, params, caller, jobs, agents, can_elicit(version, params)) catch { Refused { status: 503, why, .. } => rpc_result(id, failed_tool(why)), Refused { status: 409, why, .. } => rpc_result(id, failed_tool(why)), Refused { why, rpc, .. } => rpc_error(id, Refused { why, rpc }), _ => ? }
         _ => rpc_error(id, Refused { why: "Method not found", rpc: NO_METHOD })
     }
 }
@@ -367,7 +379,7 @@ fn mcp_tool(a: AgentInfo) -> str {
     "{\"name\":\"ask_${slug(a.name, "_")}\",\"title\":${json("Ask ${a.name}")},\"description\":${json(about)},\"inputSchema\":$input,\"outputSchema\":$output,\"annotations\":{\"openWorldHint\":true}}"
 }
 
-fn mcp_ask(viewer: u64, id: str, params: std.json.Value, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>) -> http.Outcome
+fn mcp_ask(viewer: u64, id: str, params: std.json.Value, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>, can_be_asked: bool) -> http.Outcome
     needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     let name = text_at(params, "name")
@@ -376,11 +388,16 @@ fn mcp_ask(viewer: u64, id: str, params: std.json.Value, caller: Caller, jobs: s
     let .Some(found) = who else { fail Refused { why: "There is no tool $name." } }
     let args = if params.get_view("arguments") is .Some(a) { a.to_owned() } else { std.json.Value.Null }
     let progress = if params.get_view("_meta") is .Some(m) && m.get_view("progressToken") is .Some(t) { brief(t.encode())? } else { "" }
+    if !text_at(params, "requestState").is_empty() { return mcp_go_on(viewer, params, caller, jobs, Listener { style: .Mcp, request: id.clone(), progress, can_be_asked })? }
     let conversation = text_at(args, "conversation")
     if conversation.is_empty() {
         conversation = new_id()?
         create_session(conversation, caller.id)?
     } else if !session_exists(conversation, caller.id)? { return rpc_result(id, failed_tool("There is no such conversation. Leave it out to begin a new one.")) }
     let message = acceptable(conversation, Words { text: text_at(args, "question") })?
-    begin(viewer, conversation, caller, found.name, message, jobs, Listener { style: .Mcp, thread: conversation.clone(), request: id.clone(), progress })?
+    let asking = caller.clone()
+    asking.brought.nobody_to_ask = !can_be_asked
+    let listener = Listener { style: .Mcp, thread: conversation.clone(), request: id.clone(), progress, can_be_asked }
+    if waiting_run(conversation)? is .Some(run) { return mcp_say(viewer, run, message, caller, jobs, listener)? }
+    begin(viewer, conversation, asking, found.name, message, jobs, listener)?
 }

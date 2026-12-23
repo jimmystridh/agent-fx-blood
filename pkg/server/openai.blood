@@ -76,7 +76,9 @@ fn turns_in(items: Vec<std.json.Value>) -> (Vec<Turn>, str) fails { Refused } {
                 let output = if m.get_view("output") is .Some(o) { openai_content(o)? } else { Words {} }
                 turns.push(Turn { role: .tool, done: [Done { id: text_at(m, "call_id"), content: output.text }] })
             }
-            "reasoning" => {}
+            // The agent spoke last when it asked for approval.
+            "mcp_approval_request" => turns.push(Turn { role: .assistant })
+            "reasoning" | "mcp_approval_response" => {}
             other => fail Refused { why: "Input of the type \"$other\" can't be used here." }
         }
     }
@@ -137,6 +139,7 @@ fn chat_completions(meta: http.RequestMeta, req: http.Request, caller: Caller, j
     let (turns, notes) = turns_in(list_at(request, "messages"))?
     let asking = caller.clone()
     asking.brought = openai_brought(request, notes, "")?
+    asking.brought.nobody_to_ask = true
     let with_usage = if request.get_view("stream_options") is .Some(o) { yes_at(o, "include_usage") } else { false }
     let asked = OpenAiRequest { model: text_at(request, "model"), at: now, with_usage }
     let fresh = new_id()?
@@ -161,10 +164,10 @@ fn responses(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: st
     let store = if request.get_view("store") is .Some(kept) && kept.as_bool() == .Some(false) { false } else { true }
     let outside = "${if store { "openai:" } else { BRIEF }}$fresh"
     if !previous.is_empty() {
-        let run = if previous.starts_with("resp_") { previous[5..previous.len()].clone() } else { previous }
+        let (run, part) = run_and_part(previous)
         known = session_of(run, caller.id)? ?? ""
         if known.is_empty() { fail Refused { status: 404, code: "previous_response_not_found", why: "There is no response $previous." } }
-        if latest_run(known)? != .Some(run) { fail Refused { status: 409, code: "not_latest", why: "The conversation has gone on after that response, and only its latest one can be followed." } }
+        if latest_run(known)? != .Some(run.clone()) || latest_part(run)? != part { fail Refused { status: 409, code: "not_latest", why: "The conversation has gone on after that response, and only its latest one can be followed." } }
     } else if request.get_view("conversation") is .Some(c) && !c.is_null() {
         let name = brief(c.as_str() ?? text_at(c, "id"))?
         if name.is_empty() { fail Refused { why: "The conversation has no id." } }
@@ -173,20 +176,38 @@ fn responses(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: st
     }
     let asked = OpenAiRequest { model: text_at(request, "model"), at: now, previous, tools: json_at(request, "tools", "[]"), metadata: json_at(request, "metadata", "{}"), instructions: json_at(request, "instructions", "null"), store }
     if asked.tools.len() + asked.metadata.len() + asked.instructions.len() > MOST_BROUGHT_BYTES { fail Refused { why: "The tools, the metadata and the instructions are too long together." } }
-    let place = place_for(turns, known, asking, who.name, fresh, outside)?
     let later = yes_at(request, "background")
     let style: Style = if yes_at(request, "stream") && !later { .Responses } else { .ResponsesWhole }
-    openai_begin(meta.request_id, place, asking, who, jobs, Listener { style, asked, is_data: !asking.brought.answer_schema.is_empty() }, later)?
+    let listener = Listener { style, asked, is_data: !asking.brought.answer_schema.is_empty() }
+    let (waiting, answers) = approvals_sent(list_at(request, "input"))?
+    if !waiting.is_empty() {
+        let session = session_of(waiting, caller.id)? ?? ""
+        if session.is_empty() || (!known.is_empty() && known != session) { fail NOT_OPEN }
+        let besides = said_since(turns)
+        let place: Option<Place> = if besides.text.is_empty() && besides.files.is_empty() { .None } else { .Some(Place { session: session.clone(), messages: [acceptable(session, besides)?] }) }
+        return responses_go_on(meta.request_id, waiting, answers, place, caller, jobs, listener, later)?
+    }
+    let place = place_for(turns, known, asking, who.name, fresh, outside)?
+    if !known.is_empty() && waiting_run(known)? is .Some(run) { return responses_go_on(meta.request_id, run, [], .Some(place), caller, jobs, listener, later)? }
+    openai_begin(meta.request_id, place, asking, who, jobs, listener, later)?
 }
 
 /// A response as it is now.
 fn response_now(name: str, caller: Caller) -> http.Outcome needs { sql.Db } fails { sql.Error, Refused } {
-    let run = if name.starts_with("resp_") { name[5..name.len()].clone() } else { name.clone() }
+    let (run, part) = run_and_part(name)
     let .Some(about) = about_run(run, caller.id)? else { fail Refused { status: 404, code: "not_found", why: "There is no response $name." } }
-    let l = Listener { style: .ResponsesWhole, run: run.clone(), began: true, asked: OpenAiRequest { model: slug(about.agent, "-"), at: about.at } }
+    let from = if part.is_empty() { 0 } else { number(part[1..part.len()]) }
+    if !part.is_empty() && sql.scalar<i64>("SELECT count(*) FROM events WHERE run = ? AND seq = ? AND kind = 'run.continued'", [sql.text(run), sql.int(from)])? == 0 { fail Refused { status: 404, code: "not_found", why: "There is no response $name." } }
+    let l = Listener { style: .ResponsesWhole, run: run.clone(), part, began: true, asked: OpenAiRequest { model: slug(about.agent, "-"), at: about.at } }
     let whole = ""
-    for e in events_after(run, 0)? {
-        let said = l.frame(e.kind, e.body, false)
+    let events = events_after(run, from)?
+    for i in 0..events.len() {
+        let e = events[i].clone()
+        // It was cancelled instead of answered.
+        if e.kind == "run.continued" && i + 2 == events.len() && events[i + 1].kind == "run.finished" { continue }
+        let said = l.frame(if e.kind == "run.continued" { "run.waiting" } else { e.kind }, e.body, false)
+        // What came after the user had decided is another response.
+        if e.kind == "run.continued" || e.kind == "run.waiting" { return json_reply(said) }
         whole = if e.kind == "run.finished" { said } else { "" }
     }
     json_reply(if whole.is_empty() { l.response(about.status, "") } else { whole })
@@ -243,7 +264,7 @@ fn output_text(text: str) -> str { "{\"type\":\"output_text\",\"text\":${json(te
 /// The `n`th text as an item of the output.
 fn Listener.text_item(l: Listener, n: u64, status: str) -> str {
     let content = if status == "in_progress" { "" } else { output_text(l.texts[n]) }
-    "{\"id\":${json("msg_${l.run}-${n + 1}")},\"type\":\"message\",\"role\":\"assistant\",\"status\":\"$status\",\"content\":[$content]}"
+    "{\"id\":${json("msg_${l.run}${l.part}-${n + 1}")},\"type\":\"message\",\"role\":\"assistant\",\"status\":\"$status\",\"content\":[$content]}"
 }
 
 fn Listener.call_item(l: Listener, t: ToolStart, status: str) -> str {
@@ -253,7 +274,7 @@ fn Listener.call_item(l: Listener, t: ToolStart, status: str) -> str {
 
 fn Listener.responses_text(mut l: Listener, text: str, first: bool) -> str {
     let n = l.texts.len() - 1
-    let place = "\"item_id\":${json("msg_${l.run}-${n + 1}")},\"output_index\":$n,\"content_index\":0"
+    let place = "\"item_id\":${json("msg_${l.run}${l.part}-${n + 1}")},\"output_index\":$n,\"content_index\":0"
     let out = ""
     if first {
         out.push(l.told("response.output_item.added", "\"output_index\":$n,\"item\":${l.text_item(n, "in_progress")}"))
@@ -265,7 +286,7 @@ fn Listener.responses_text(mut l: Listener, text: str, first: bool) -> str {
 
 fn Listener.responses_text_done(mut l: Listener) -> str {
     let n = l.texts.len() - 1
-    let place = "\"item_id\":${json("msg_${l.run}-${n + 1}")},\"output_index\":$n,\"content_index\":0"
+    let place = "\"item_id\":${json("msg_${l.run}${l.part}-${n + 1}")},\"output_index\":$n,\"content_index\":0"
     let out = l.told("response.output_text.done", "$place,\"text\":${json(l.texts[n])},\"logprobs\":[]")
     out.push(l.told("response.content_part.done", "$place,\"part\":${output_text(l.texts[n])}"))
     out.push(l.told("response.output_item.done", "\"output_index\":$n,\"item\":${l.text_item(n, "completed")}"))
@@ -293,9 +314,10 @@ fn Listener.response(l: Listener, status: str, why: str) -> str {
     let items: Vec<str> = []
     for n in 0..l.texts.len() { items.push(l.text_item(n, "completed")) }
     for t in l.left { items.push(l.call_item(t, "completed")) }
+    for a in l.asks { items.push(a.responses_item(l.run)) }
     let state = if status == "running" { "in_progress" } else { status }
     let error = if why.is_empty() || status == "cancelled" { "null" } else { "{\"code\":\"server_error\",\"message\":${json(why)}}" }
     let usage = if l.used.input_tokens == 0 { "null" } else { "{\"input_tokens\":${l.used.input_tokens},\"input_tokens_details\":{\"cached_tokens\":${l.used.cached_input_tokens},\"cache_write_tokens\":0},\"output_tokens\":${l.used.output_tokens},\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":${l.used.input_tokens + l.used.output_tokens}}" }
     let previous = if l.asked.previous.is_empty() { "null" } else { json(l.asked.previous) }
-    "{\"id\":${json("resp_${l.run}")},\"object\":\"response\",\"created_at\":${l.asked.at},\"status\":\"$state\",\"error\":$error,\"incomplete_details\":null,\"instructions\":${l.asked.instructions},\"max_output_tokens\":null,\"model\":${json(l.asked.model)},\"output\":[${std.text.join(items, ",")}],\"parallel_tool_calls\":true,\"previous_response_id\":$previous,\"store\":${l.asked.store},\"temperature\":null,\"tool_choice\":\"auto\",\"tools\":${l.asked.tools},\"top_p\":null,\"truncation\":\"disabled\",\"usage\":$usage,\"metadata\":${l.asked.metadata}}"
+    "{\"id\":${json("resp_${l.run}${l.part}")},\"object\":\"response\",\"created_at\":${l.asked.at},\"status\":\"$state\",\"error\":$error,\"incomplete_details\":null,\"instructions\":${l.asked.instructions},\"max_output_tokens\":null,\"model\":${json(l.asked.model)},\"output\":[${std.text.join(items, ",")}],\"parallel_tool_calls\":true,\"previous_response_id\":$previous,\"store\":${l.asked.store},\"temperature\":null,\"tool_choice\":\"auto\",\"tools\":${l.asked.tools},\"top_p\":null,\"truncation\":\"disabled\",\"usage\":$usage,\"metadata\":${l.asked.metadata}}"
 }

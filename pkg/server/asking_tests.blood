@@ -1,0 +1,51 @@
+namespace agent.server
+
+fn asked_about(numbers: [i64]) -> Vec<OpenApproval> {
+    let all: Vec<OpenApproval> = []
+    for n in numbers { all.push(OpenApproval { approval: n, name: "send" }) }
+    all
+}
+
+/// What the message decides, as text: `+5 -7`, or why it isn't taken.
+fn decided_by(part: str, open: [i64], has_waited: bool) -> str {
+    let message = std.json.Value.parse("{\"parts\":[$part]}") catch { std.json.Bad { .. } => return "not JSON" }
+    let answers = a2a_answers(message, asked_about(open), has_waited) catch { Refused { why, .. } => return why }
+    let all: Vec<str> = []
+    for a in answers { all.push("${if a.approved { "+" } else { "-" }}${a.approval}") }
+    std.text.join(all, " ")
+}
+
+fn text_part(text: str) -> str { "{\"text\":${json(text)}}" }
+
+test "a word over A2A decides about what its sender has seen" {
+    assert decided_by(text_part("Approve!"), [5, 7], false) == "+5 +7"
+    assert decided_by(text_part("no"), [5, 7], false) == "-5 -7"
+    assert decided_by(text_part("approve 5"), [5, 7], true) == "+5"
+    assert decided_by(text_part("approve 7"), [5, 7], true) == "+5 +7"
+    assert decided_by(text_part("approve"), [5, 7], true).starts_with("Say which question")
+    assert decided_by(text_part("approve 4"), [5], true) == NOT_OPEN.why
+    for other in ["", " ", "approve it", "approve -1", "yes please do", "What is this?"] { assert decided_by(text_part(other), [5], false) == "" }
+}
+
+test "an answer to what has just been answered is refused, and other words aren't" {
+    assert decided_by(text_part("approve"), [], true) == NOT_OPEN.why
+    assert decided_by(text_part("approve"), [], false) == NOT_OPEN.why
+    assert decided_by(text_part("say hello"), [], true) == ""
+}
+
+test "data over A2A decides one by one" {
+    assert decided_by(r#"{"data":{"decisions":[{"approval":5.0,"approved":true},{"approval":7}]}}"#, [5, 7], true) == "+5 -7"
+}
+
+test "unusual approval IDs are refused" {
+    let run = ""
+    for _ in 0..RUN_LENGTH { run.push("a") }
+    for id in ["", "mcpr_", "mcpr_${run}", "mcpr_${run}_", "mcpr_${run}_x", "mcpr_${run[1..run.len()]}éx", "mcpr_${run}é5"] {
+        let input = std.json.Value.parse("{\"type\":\"mcp_approval_response\",\"approve\":true,\"approval_request_id\":${json(id)}}")?
+        let taken = try approvals_sent([input])
+        assert taken.is_err()
+    }
+    let good = std.json.Value.parse("{\"type\":\"mcp_approval_response\",\"approve\":true,\"approval_request_id\":\"mcpr_${run}_12\"}")?
+    let (its_run, answers) = approvals_sent([good])?
+    assert its_run == run && answers.len() == 1 && answers[0].approval == 12 && answers[0].approved
+}

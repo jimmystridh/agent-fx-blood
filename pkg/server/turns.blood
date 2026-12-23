@@ -28,6 +28,22 @@ fn run_and_call(name: str) -> (str, str) {
     (name[5..start].clone(), name[start + 1..name.len()].clone())
 }
 
+fn after_last_answer(turns: Vec<Turn>) -> u64 {
+    let start = turns.len()
+    while start > 0 && !(turns[start - 1].role is .assistant) { start -= 1 }
+    start
+}
+
+/// What the user said after the agent's last words.
+fn said_since(turns: Vec<Turn>) -> Words {
+    let said = Words {}
+    for i in after_last_answer(turns)..turns.len() {
+        said.add(turns[i].words.text)
+        for f in turns[i].words.files { said.files.push(f.clone()) }
+    }
+    said
+}
+
 /// Where a question goes on: in a conversation that this server has, or in a new one. `messages` are
 /// what the run begins with.
 struct Place { session: str, messages: Vec<agent.Message> }
@@ -36,15 +52,10 @@ struct Place { session: str, messages: Vec<agent.Message> }
 /// new one here gets the ID `fresh`, and is known by the name `outside`.
 fn place_for(turns: Vec<Turn>, known: str, caller: Caller, who: str, fresh: str, outside: str) -> Place needs { sql.Db, std.sys.Random } fails { sql.Error, Refused } {
     if caller.brought.problem() is .Some(why) { fail Refused { why } }
-    let start = turns.len()
-    while start > 0 && !(turns[start - 1].role is .assistant) { start -= 1 }
-    let said = Words {}
+    let start = after_last_answer(turns)
+    let said = said_since(turns)
     let done: Vec<Done> = []
-    for i in start..turns.len() {
-        said.add(turns[i].words.text)
-        for f in turns[i].words.files { said.files.push(f.clone()) }
-        for d in turns[i].done { done.push(d.clone()) }
-    }
+    for i in start..turns.len() { for d in turns[i].done { done.push(d.clone()) } }
     let says_something = !said.text.is_empty() || !said.files.is_empty()
     let session = known.clone()
     // A run that waits for these results still has all that led to them, also what models only give
@@ -90,6 +101,7 @@ fn past_of(turns: Vec<Turn>) -> Vec<agent.Message> needs { std.sys.Random } fail
     let past: Vec<agent.Message> = []
     for t in turns {
         if past.is_empty() && !(t.role is .user) { continue }
+        if t.role is .assistant && t.words.text.is_empty() && t.calls.is_empty() { continue }
         past.push(if t.role is .user { proper(t.words)? } else if t.role is .tool { tool_message(t.done) } else { t.answer() })
     }
     past

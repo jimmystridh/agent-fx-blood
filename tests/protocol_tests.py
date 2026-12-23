@@ -22,7 +22,7 @@ from mcp.client.client import Client as McpClient
 import openai
 from openai.types.chat import ChatCompletion
 from openai.types.responses import Response
-from server_tests import MODEL_PORT, PNG, Server, asked, conversation, mock_model, psql, system_of
+from server_tests import FOLDER, MODEL_PORT, PNG, Server, asked, conversation, mock_model, psql, system_of
 
 url = lambda s: f"http://127.0.0.1:{s.port}"
 
@@ -259,7 +259,7 @@ async def mcp_offers_the_agents_as_tools(s, http):
     for mode in ("auto", "legacy"):
         async with McpClient(f"{url(s)}/mcp", mode=mode) as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert list(tools) == ["ask_trouble", "ask_artist", "ask_flow", "ask_graph", "ask_brief"] and tools["ask_trouble"].input_schema["required"] == ["question"]
+            assert list(tools) == ["ask_trouble", "ask_artist", "ask_flow", "ask_graph", "ask_brief", "ask_sign"] and tools["ask_trouble"].input_schema["required"] == ["question"]
             heard = []
             async def progress(done, total, what): heard.append(what)
             one = await client.call_tool("ask_trouble", {"question": 'tools [["whoami", {}]]'}, progress_callback=progress)
@@ -271,6 +271,147 @@ async def mcp_offers_the_agents_as_tools(s, http):
     assert (await http.get(f"{url(s)}/mcp")).status_code == 405
     odd = await http.post(f"{url(s)}/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers={"MCP-Protocol-Version": "1999-01-01"})
     assert odd.status_code == 400 and "2026-07-28" in odd.json()["error"]["data"]["supported"]
+
+MODERN = lambda method, name: {"MCP-Protocol-Version": "2026-07-28", "Mcp-Method": method, "Mcp-Name": name, "Accept": "application/json, text/event-stream"}
+
+def ordered(*lines):
+    """Notes that aren't there yet, and an order to write them with a tool that needs approval."""
+    notes = [FOLDER / f"{uuid.uuid4()}" for _ in lines]
+    return notes, "tools " + json.dumps([["send", {"path": str(n), "line": line}] for n, line in zip(notes, lines)])
+
+async def a2a_tasks_ask_for_approval(s, http):
+    for streaming in (True, False):
+        _, client = await a2a_client(s, http, streaming=streaming)
+        status = lambda heard: getattr(heard[-1], heard[-1].WhichOneof("payload")).status
+        async def answer(run, *parts): return status(await collect(client.send_message(a2a.SendMessageRequest(message=a2a.Message(message_id=str(uuid.uuid4()), role=a2a.ROLE_USER, task_id=run, parts=parts)))))
+        async def begin(order):
+            asked_for = status(await collect(client.send_message(message(order)))); assert asked_for.state == a2a.TASK_STATE_INPUT_REQUIRED, asked_for
+            return asked_for.message.task_id, asked_for.message
+        [note], order = ordered("a"); run, question = await begin(order)
+        assert "May the agent use send" in question.parts[0].text and dict(question.parts[1].data.struct_value.fields["approvals"].list_value.values[0].struct_value.fields)["name"].string_value == "send", question
+        assert (await client.get_task(a2a.GetTaskRequest(id=run))).status.state == a2a.TASK_STATE_INPUT_REQUIRED and not note.exists()
+        if streaming: assert (await collect(client.subscribe(a2a.SubscribeToTaskRequest(id=run))))[-1].status_update.status.state == a2a.TASK_STATE_INPUT_REQUIRED
+        assert (await answer(run, a2a.Part(text="Approve."))).state == a2a.TASK_STATE_COMPLETED and note.read_text() == "a\n"
+        [one, two], order = ordered("a", "b"); run, question = await begin(order)
+        numbers = [int(v.struct_value.fields["approval"].number_value) for v in question.parts[1].data.struct_value.fields["approvals"].list_value.values]
+        data = a2a.Part(); data.data.struct_value.update({"decisions": [{"approval": numbers[0], "approved": True}]})
+        try: await answer(run, data); raise SystemError("half an answer is no answer")
+        except SystemError: raise
+        except Exception as problem: assert "Answer everything" in str(problem), problem
+        data.data.struct_value.update({"decisions": [{"approval": numbers[0], "approved": True}, {"approval": numbers[1], "approved": False, "note": "not two"}]})
+        assert (await answer(run, data)).state == a2a.TASK_STATE_COMPLETED and one.exists() and not two.exists() and "not two" in talk(order)[-1]["content"], talk(order)
+        [note], order = ordered("a"); run, _ = await begin(order)
+        assert (await answer(run, a2a.Part(text="say something else"))).state == a2a.TASK_STATE_COMPLETED and not note.exists()
+        async def refused_with(words, run, *parts):
+            try: await answer(run, *parts)
+            except Exception as problem: assert words in str(problem), problem
+            else: raise AssertionError(f"not refused: {words}")
+        trouble, (_, client) = client, await a2a_client(s, http, "sign", streaming); run, _ = await begin("flow twice"); second = await answer(run, a2a.Part(text="approve"))
+        shown = second.message.parts[0].text; assert second.state == a2a.TASK_STATE_INPUT_REQUIRED and "Seal it?" in shown, second
+        await refused_with("Say which question", run, a2a.Part(text="approve")); number = int(shown.split('"approve ')[1].split('"')[0])
+        await refused_with("waiting for an answer", run, a2a.Part(text=f"approve {number - 1}"))
+        assert (await answer(run, a2a.Part(text=f"Approve {number}"))).state == a2a.TASK_STATE_COMPLETED; client = trouble
+        [note], order = ordered("a"); context = str(uuid.uuid4()); assert status(await collect(client.send_message(message(order, context_id=context)))).state == a2a.TASK_STATE_INPUT_REQUIRED
+        assert status(await collect(client.send_message(message("approve", context_id=context)))).state == a2a.TASK_STATE_COMPLETED and note.exists()
+        run, _ = await begin(ordered("a")[1]); assert (await client.cancel_task(a2a.CancelTaskRequest(id=run))).status.state == a2a.TASK_STATE_CANCELED
+
+async def ag_ui_runs_stop_for_approval(s, http):
+    user = lambda text: {"id": str(uuid.uuid4()), "role": "user", "content": text}
+    async def go(thread, *messages, agent="trouble", run="run1", resume=None):
+        body = {"threadId": thread, "runId": run, "state": {}, "messages": list(messages), "tools": [], "context": [], "forwardedProps": {}} | ({"resume": resume} if resume is not None else {})
+        async with http.stream("POST", f"{url(s)}/ag-ui/{agent}", json=body) as reply:
+            if reply.status_code != 200: return reply.status_code
+            events = [json.loads(line[6:]) async for line in reply.aiter_lines() if line.startswith("data: ")]
+        for e in events: EVENTS[e["type"]].model_validate(e)
+        began = [e["stepName"] for e in events if e["type"] == "STEP_STARTED"]; ended = [e["stepName"] for e in events if e["type"] == "STEP_FINISHED"]
+        assert events[0]["type"] == "RUN_STARTED" and events[-1]["type"] == "RUN_FINISHED" and events[-1]["runId"] == run and sorted(began) == sorted(ended), events
+        return events
+    interrupts = lambda events: events[-1].get("outcome", {}).get("interrupts", [])
+    kinds = lambda events: [e["type"] for e in events]
+    thread = str(uuid.uuid4()); [one, two], order = ordered("a", "b"); order = order.replace("tools [", 'tools {"say": "Shall I?", "calls": [') + "}"
+    events = await go(thread, user(order)); asks = interrupts(events)
+    assert [a["reason"] for a in asks] == ["tool_call"] * 2 and [a["toolCallId"] for a in asks] == [e["toolCallId"] for e in events if e["type"] == "TOOL_CALL_START"] and not one.exists(), events
+    assert await go(thread, user(order), resume=[{"interruptId": asks[0]["id"], "status": "resolved", "payload": {"approved": True}}]) == 400
+    assert await go(str(uuid.uuid4()), user(order), resume=[{"interruptId": asks[0]["id"], "status": "resolved", "payload": {"approved": True}}]) == 409
+    rest = await go(thread, user(order), run="run2", resume=[{"interruptId": asks[0]["id"], "status": "resolved", "payload": {"approved": True}}, {"interruptId": asks[1]["id"], "status": "cancelled"}])
+    assert "TOOL_CALL_START" not in kinds(rest) and [e["toolCallId"] for e in rest if e["type"] == "TOOL_CALL_RESULT"] == [a["toolCallId"] for a in asks] and one.exists() and not two.exists(), rest
+    text = lambda events: "".join(e["delta"] for e in events if e["type"] == "TEXT_MESSAGE_CONTENT"); ids = lambda events: {e["messageId"] for e in events if e["type"] == "TEXT_MESSAGE_START"}
+    assert (text(events), text(rest)) == ("Shall I?", "done") and not ids(events) & ids(rest) and not interrupts(rest), rest
+    assert await go(thread, user(order), resume=[{"interruptId": asks[0]["id"], "status": "resolved", "payload": {"approved": True}}]) == 409
+    thread = str(uuid.uuid4()); [note], order = ordered("a"); assert interrupts(await go(thread, user(order)))
+    events = await go(thread, user(order), {"id": "a", "role": "assistant", "content": ""}, user("say never mind then"), run="run2"); assert text(events).split() == ["never", "mind", "then"] and not note.exists(), events
+    thread = str(uuid.uuid4()); events = await go(thread, user("flow on"), agent="sign"); [ask] = interrupts(events)
+    assert (ask["reason"], ask["message"]) == ("confirmation", 'Sign "flow on"?') and "toolCallId" not in ask and kinds(events).count("STEP_STARTED") == 1, events
+    rest = await go(thread, user("flow on"), agent="sign", run="run2", resume=[{"interruptId": ask["id"], "status": "resolved", "payload": {"approved": True, "note": "gladly"}}])
+    assert text(rest) == "notes: signed gladly" and kinds(rest).count("STEP_STARTED") == 1, rest
+
+async def openai_responses_ask_for_approval(s, http):
+    client = openai_client(s, http); respond = client.responses.create
+    says = lambda ask, yes, **more: {"type": "mcp_approval_response", "approval_request_id": ask.id, "approve": yes} | more
+    [one, two], order = ordered("a", "b"); first = await respond(model="trouble", input=order); asks = first.output
+    assert first.status == "completed" and [(a.type, a.name, json.loads(a.arguments)["path"]) for a in asks] == [("mcp_approval_request", "send", str(n)) for n in (one, two)] and not one.exists(), first
+    assert (await client.responses.retrieve(first.id)).output == asks
+    assert "Answer everything" in (await refused(respond(model="trouble", input=[says(asks[0], True)], previous_response_id=first.id), openai.BadRequestError)).message
+    second = await respond(model="trouble", input=[says(asks[0], True), says(asks[1], False, reason="one is enough")], previous_response_id=first.id)
+    assert (second.output_text, second.previous_response_id) == ("done", first.id) and second.id != first.id and one.exists() and not two.exists() and "one is enough" in talk(order)[-1]["content"], second
+    assert [(await client.responses.retrieve(r.id)).output for r in (first, second)] == [first.output, second.output]
+    await refused(respond(model="trouble", input="say x", previous_response_id=first.id), openai.ConflictError)
+    third = await respond(model="trouble", input="say after approval", previous_response_id=second.id); assert third.output_text.strip() == "after approval"
+    [note], order = ordered("a"); events = [e async for e in await respond(model="trouble", input=order, stream=True, store=False)]; [ask] = events[-1].response.output
+    assert [e.type for e in events] == ["response.created", "response.in_progress", "response.output_item.added", "response.output_item.done", "response.completed"], events
+    before = [{"role": "user", "content": order}, ask.model_dump(exclude_none=True)]
+    events = [e async for e in await respond(model="trouble", input=[*before, says(ask, True), {"role": "user", "content": "say thanks a lot"}], stream=True, store=False)]
+    assert "thanks a lot" in events[-1].response.output_text and note.exists() and [e.sequence_number for e in events] == list(range(len(events))), events[-1]
+    later = [*before, says(ask, True), {"role": "assistant", "content": "done"}, {"role": "user", "content": "say later on"}]; assert (await respond(model="trouble", input=later, store=False)).output_text.strip() == "later on"
+    await refused(respond(model="trouble", input=[says(ask, True)]), openai.ConflictError)
+    [note], order = ordered("a"); first = await respond(model="trouble", input=order); other = await respond(model="trouble", input="say rather this", previous_response_id=first.id); assert other.output_text.strip() == "rather this" and not note.exists()
+    [note], order = ordered("a"); first = await respond(model="trouble", input=order); assert (await client.responses.cancel(first.id)).status == "cancelled"
+    after = await client.responses.retrieve(first.id); assert (after.status, after.output) == ("cancelled", []), after
+    for bad in ("mcpr_" + "a" * 31 + "\u00e9x", "mcpr_", "mcpr_" + "a" * 32 + "_x", "nothing"): await refused(respond(model="trouble", input=[says(ask, True) | {"approval_request_id": bad}]), openai.ConflictError)
+    for bad in (".abc", ".0", ".", ".999"): await refused(client.responses.retrieve(third.id + bad), openai.NotFoundError)
+    [note], order = ordered("a"); chat = await client.chat.completions.create(model="trouble", messages=[{"role": "user", "content": order}])
+    assert chat.choices[0].message.content == "done" and not note.exists() and "nobody" in talk(order)[-1]["content"], talk(order)
+
+async def mcp_clients_can_be_asked(s, http):
+    from mcp.types import ElicitResult
+    questions, answers = [], []
+    async def ask_user(context, params): questions.append(params); return answers.pop(0)
+    call = lambda order: {"question": order}
+    async with McpClient(f"{url(s)}/mcp", elicitation_callback=ask_user) as client:
+        [one, two], order = ordered("a", "b"); answers += [ElicitResult(action="accept", content={"note": "gladly"}), ElicitResult(action="decline")]
+        result = await client.call_tool("ask_trouble", call(order))
+        assert result.structured_content["answer"] == "done" and "May the agent use send" in questions[0].message and one.exists() != two.exists(), result
+        again = await client.call_tool("ask_trouble", {"question": "say in the same one", "conversation": result.structured_content["conversation"]}); assert not again.is_error and len(talk("say in the same one")) == 6, talk("say in the same one")
+        [note], order = ordered("a"); questions.clear(); talked = {"conversation": result.structured_content["conversation"]}
+        first = await http.post(f"{url(s)}/mcp", headers=MODERN("tools/call", "ask_trouble"), json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ask_trouble", "arguments": {"question": order} | talked, "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}}}}})
+        assert "input_required" in first.text, first.text
+        other = await client.call_tool("ask_trouble", {"question": "say forget it"} | talked); assert other.structured_content["answer"].strip() == "forget it" and not note.exists(), other
+        stolen = await http.post(f"{url(s)}/mcp", headers={"MCP-Protocol-Version": "2026-07-28"}, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ask_trouble", "arguments": {"question": "x"}, "requestState": "nothing", "inputResponses": {}}})
+        assert "waiting for an answer" in stolen.text, stolen.text
+    for options in ({}, {"mode": "legacy", "elicitation_callback": ask_user}):
+        async with McpClient(f"{url(s)}/mcp", **options) as client:
+            [note], order = ordered("a"); result = await client.call_tool("ask_trouble", call(order))
+            assert result.structured_content["answer"] == "done" and not note.exists() and "nobody" in talk(order)[-1]["content"], talk(order)
+
+async def agent_framework_can_approve(s, http):
+    from agent_framework import Agent, Message
+    from agent_framework.a2a import A2AAgent
+    from agent_framework.ag_ui import AGUIChatClient
+    from agent_framework.openai import OpenAIChatClient
+    async with A2AAgent(url=f"{url(s)}/a2a/trouble", agent_card=await A2ACardResolver(http, f"{url(s)}/a2a/trouble").get_agent_card(), http_client=http) as agent:
+        session = agent.create_session(); [note], order = ordered("a"); asked_for = await agent.run(order, session=session)
+        assert "May the agent use send" in asked_for.user_input_requests[0].text and not note.exists(), asked_for
+        assert (await agent.run("approve", session=session)).text == "done" and note.exists()
+    agent = Agent(client=OpenAIChatClient(model="trouble", async_client=openai_client(s, http))); session = agent.create_session()
+    [one, two], order = ordered("a", "b"); asked_for = (await agent.run(order, session=session)).user_input_requests; assert len(asked_for) == 2 and not one.exists(), asked_for
+    answered = await agent.run(Message("user", [asked_for[0].to_function_approval_response(True), asked_for[1].to_function_approval_response(False)]), session=session)
+    assert answered.text == "done" and one.exists() and not two.exists(), answered
+    assert (await agent.run("say after framework approval", session=session)).text.strip() == "after framework approval"
+    async with AGUIChatClient(endpoint=f"{url(s)}/ag-ui/trouble", http_client=http) as client:
+        agent = Agent(client=client); session = agent.create_session(); [note], order = ordered("a"); thread = {"metadata": {"thread_id": str(uuid.uuid4())}}
+        asked_for = await agent.run(order, session=session, options=thread); [interrupt] = asked_for.additional_properties["interrupts"]; assert not note.exists()
+        answered = await agent.run([], session=session, options=thread | {"resume": [{"interruptId": interrupt["id"], "status": "resolved", "payload": {"approved": True}}]})
+        assert answered.text == "done" and note.exists(), answered
 
 async def agent_framework_can_use_it_over_a2a(s, http):
     from agent_framework.a2a import A2AAgent
@@ -327,7 +468,7 @@ async def agent_framework_can_use_it_as_openai(s, http):
         assert len(pieces) > 1 and (await stream.get_final_response()).text.strip() == f"streamed {Client.__name__}", (Client, pieces)
         assert talk(f"say streamed {Client.__name__}")[0]["content"] == f"say hello {Client.__name__}"
 
-TESTS = [ag_ui_pages_have_tools_and_a_state, openai_chat_completions_work, openai_responses_work, results_and_questions_can_come_together, a_thread_that_was_refused_can_be_sent_again, other_programs_are_kept_within_limits, agent_framework_can_use_it_as_openai, a2a_streams_an_answer, a2a_goes_on_with_a_conversation, a2a_adds_to_cancels_and_follows_a_task, a2a_files_and_failures_get_through, ag_ui_events_are_valid, mcp_offers_the_agents_as_tools,
+TESTS = [a2a_tasks_ask_for_approval, ag_ui_runs_stop_for_approval, openai_responses_ask_for_approval, mcp_clients_can_be_asked, agent_framework_can_approve, ag_ui_pages_have_tools_and_a_state, openai_chat_completions_work, openai_responses_work, results_and_questions_can_come_together, a_thread_that_was_refused_can_be_sent_again, other_programs_are_kept_within_limits, agent_framework_can_use_it_as_openai, a2a_streams_an_answer, a2a_goes_on_with_a_conversation, a2a_adds_to_cancels_and_follows_a_task, a2a_files_and_failures_get_through, ag_ui_events_are_valid, mcp_offers_the_agents_as_tools,
          agent_framework_can_use_it_over_a2a, agent_framework_can_use_it_over_ag_ui, agent_framework_can_use_it_over_mcp]
 
 async def attempt(test, s):

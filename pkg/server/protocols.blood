@@ -33,6 +33,13 @@ struct Listener {
     asked: OpenAiRequest = OpenAiRequest {}
     /// The answer is JSON, so nothing may be added to it.
     is_data: bool = false
+    /// What the run waits for, once it does.
+    asks: Vec<OpenApproval> = []
+    has_waited: bool = false
+    /// Whether the program can show its user a question.
+    can_be_asked: bool = true
+    /// Which of the run's responses this is, for OpenAI's API. See [[run_and_part]].
+    part: str = ""
     used: UsageBody = UsageBody { model: "", input_tokens: 0, output_tokens: 0, cached_input_tokens: 0 }
     events: u64 = 0
 }
@@ -73,6 +80,8 @@ fn Listener.frame(mut l: Listener, kind: str, body: str, has_text: bool) -> str 
         "tool.finished" => if decoded_body<ToolEnd>(body) is .Some(t) { out.push(l.tool_finished(t)) }
         "step.started" => if decoded_body<StepName>(body) is .Some(s) { out.push(l.step_started(s.step)) }
         "step.finished" | "step.failed" => if decoded_body<StepName>(body) is .Some(s) { out.push(l.step_ended(s.step)) }
+        "run.waiting" => if decoded_body<WaitingBody>(body) is .Some(w) { out.push(l.waits(w.approvals)) }
+        "run.continued" => l.went_on()
         "run.finished" => if decoded_body<Finish>(body) is .Some(e) { out.push(l.ended(e)) }
         _ => {}
     }
@@ -229,6 +238,7 @@ fn state_of(status: str) -> str {
     match status {
         "queued" => "TASK_STATE_SUBMITTED"
         "running" => "TASK_STATE_WORKING"
+        "waiting" => NEEDS_INPUT
         "completed" => "TASK_STATE_COMPLETED"
         "cancelled" => "TASK_STATE_CANCELED"
         _ => "TASK_STATE_FAILED"
@@ -238,7 +248,7 @@ fn state_of(status: str) -> str {
 fn Listener.artifact(l: Listener, id: str, text: str) -> str { "{\"artifactId\":${json(id)},\"name\":\"answer\",\"parts\":[{\"text\":${json(text)}}]}" }
 
 fn Listener.status(l: Listener, state: str, why: str) -> str {
-    let message = if why.is_empty() { "" } else { ",\"message\":{\"messageId\":${json("${l.run}-end")},\"role\":\"ROLE_AGENT\",\"parts\":[{\"text\":${json(why)}}]}" }
+    let message = if state == NEEDS_INPUT && !l.asks.is_empty() { l.a2a_question() } else if why.is_empty() { "" } else { ",\"message\":{\"messageId\":${json("${l.run}-end")},\"role\":\"ROLE_AGENT\",\"parts\":[{\"text\":${json(why)}}]}" }
     "{\"state\":\"$state\"$message}"
 }
 

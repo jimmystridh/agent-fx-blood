@@ -1,0 +1,275 @@
+namespace agent.server
+
+// How programs that speak another protocol hear that a run waits for approval, and how they answer.
+// Each protocol has its own way to stop for a person, and goes on with the same run after that.
+
+fn OpenApproval.question(a: OpenApproval) -> str { if a.name.is_empty() { a.what.clone() } else { "May the agent use ${a.name} with ${a.args}?" } }
+
+fn OpenApproval.responses_item(a: OpenApproval, run: str) -> str {
+    let (name, args) = if a.name.is_empty() { ("approve", "{\"what\":${json(a.what)}}") } else { (a.name.clone(), a.args.clone()) }
+    "{\"type\":\"mcp_approval_request\",\"id\":${json("mcpr_${run}_${a.approval}")},\"server_label\":\"agent\",\"name\":${json(name)},\"arguments\":${json(args)}}"
+}
+
+fn OpenApproval.interrupt(a: OpenApproval, run: str) -> str {
+    let kind = if a.name.is_empty() || !a.step.is_empty() { "\"reason\":\"confirmation\"" } else { "\"reason\":\"tool_call\",\"toolCallId\":${json(a.id)}" }
+    "{\"id\":${json("$run-${a.approval}")},$kind,\"message\":${json(a.question())},\"responseSchema\":{\"type\":\"object\",\"properties\":{\"approved\":{\"type\":\"boolean\"},\"note\":{\"type\":\"string\"}},\"required\":[\"approved\"]}}"
+}
+
+fn OpenApproval.elicitation(a: OpenApproval) -> str {
+    "${json(input_key(a))}:{\"method\":\"elicitation/create\",\"params\":{\"mode\":\"form\",\"message\":${json(a.question())},\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"note\":{\"type\":\"string\",\"title\":\"Note for the agent\"}}}}}"
+}
+
+fn input_key(a: OpenApproval) -> str { "approval-${a.approval}" }
+
+/// The run stops here until a person has decided, and with it what the program hears of it.
+fn Listener.waits(mut l: Listener, all: Vec<OpenApproval>) -> str {
+    let out = l.end_text()
+    let said: Vec<str> = []
+    if !l.can_be_asked {
+        out.push("event: message\n${sse("{\"jsonrpc\":\"2.0\",\"id\":${l.request},\"result\":${failed_tool("The agent waits for its user's approval, and this program can't ask for that. They can give it on the agent's own page.")}}")}")
+        return out
+    }
+    l.asks = all.clone()
+    match l.style {
+        .AgUi => {
+            for step in l.steps.clone() { out.push(l.step_ended(step)) }
+            for a in all {
+                if !a.name.is_empty() && a.step.is_empty() { out.push(l.tool_started(ToolStart { id: a.id.clone(), name: a.name.clone(), args: a.args.clone() })) }
+                said.push(a.interrupt(l.run))
+            }
+            out.push(sse("{\"type\":\"RUN_FINISHED\",\"threadId\":${json(l.thread)},\"runId\":${json(l.its_run)},\"outcome\":{\"type\":\"interrupt\",\"interrupts\":[${std.text.join(said, ",")}]}}"))
+        }
+        .A2a => out.push(l.result("{\"statusUpdate\":{\"taskId\":${json(l.run)},\"contextId\":${json(l.thread)},\"status\":${l.status(NEEDS_INPUT, "")}}}"))
+        .A2aWhole => out.push("{\"jsonrpc\":\"2.0\",\"id\":${l.request},\"result\":{\"task\":${l.task(NEEDS_INPUT, "")}}}")
+        .A2aCancelled => out.push("{\"jsonrpc\":\"2.0\",\"id\":${l.request},\"result\":${l.task(NEEDS_INPUT, "")}}")
+        .Mcp => {
+            for a in all { said.push(a.elicitation()) }
+            out.push("event: message\n${sse("{\"jsonrpc\":\"2.0\",\"id\":${l.request},\"result\":{\"resultType\":\"input_required\",\"inputRequests\":{${std.text.join(said, ",")}},\"requestState\":${json(l.run)}}}")}")
+        }
+        .Responses => {
+            for a in all {
+                let place = "\"output_index\":${l.texts.len() + l.left.len() + said.len()},\"item\":${a.responses_item(l.run)}"
+                said.push(place.clone())
+                out.push(l.told("response.output_item.added", place))
+                out.push(l.told("response.output_item.done", place))
+            }
+            out.push(l.responses_ended("completed", ""))
+        }
+        .ResponsesWhole => out.push(l.response("completed", ""))
+        // Programs that use Chat Completions can't be asked, so their runs never wait.
+        .Own | .Chat | .ChatWhole => {}
+    }
+    out
+}
+
+/// The run went on after it had waited.
+fn Listener.went_on(mut l: Listener) {
+    l.has_waited = true
+    l.writing = false
+    l.steps.clear()
+    l.asks.clear()
+}
+
+const NEEDS_INPUT: str = "TASK_STATE_INPUT_REQUIRED"
+
+/// What an A2A client is told to ask its user, for people and for programs.
+fn Listener.a2a_question(l: Listener) -> str {
+    let lines: Vec<str> = []
+    for a in l.asks { lines.push(a.question()) }
+    let number = if l.has_waited { " ${l.asks[l.asks.len() - 1].approval}" } else { "" }
+    lines.push("Answer in this task with \"approve$number\" or \"decline$number\".")
+    ",\"message\":{\"messageId\":${json("${l.run}-asks-${l.asks[0].approval}")},\"taskId\":${json(l.run)},\"contextId\":${json(l.thread)},\"role\":\"ROLE_AGENT\",\"parts\":[{\"text\":${json(std.text.join(lines, "\n"))}},{\"data\":${std.json.encode(WaitingBody { approvals: l.asks.clone() })},\"mediaType\":\"application/json\"}]}"
+}
+
+// ---- Answers
+
+/// Wakes the run with the user's answers, which have to settle everything that it waits for.
+fn settle_all(run: str, caller: Caller, answers: Vec<Answer>, jobs: std.sync.Channel<str>) needs { sql.Db } fails { sql.Error, Refused } {
+    for o in left_open(run)? { if !answers.any({ a => a.approval == o.approval }) { fail Refused { why: "Answer everything that the agent waits for." } } }
+    if answer_approvals(run, caller.id, answers)? is .NotOpen { fail NOT_OPEN }
+    let _ = jobs.try_send(run.clone())
+}
+
+const NOT_OPEN: Refused = Refused { status: 409, code: "not_open", why: "That isn't waiting for an answer any more.", rpc: UNSUPPORTED }
+
+/// Adds the user's messages to a run. If it waited for approval, this is the answer.
+fn say_all(run: str, caller: Caller, messages: Vec<agent.Message>, jobs: std.sync.Channel<str>) needs { sql.Db } fails { sql.Error, Refused } {
+    for m in messages {
+        if !say_in_run(run, caller.id, std.json.encode(m))? { forget_files(m)?; fail NOT_OPEN }
+    }
+    let _ = jobs.try_send(run.clone())
+}
+
+fn has_waited(run: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM events WHERE run = ? AND kind = 'run.continued'", [sql.text(run)])? > 0
+}
+
+fn waiting_run(session: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT id FROM runs WHERE session = ? AND status = 'waiting'", [sql.text(session)])?
+}
+
+/// The listener as it is after all that has happened in a run that waits, to hear what comes next.
+fn Listener.caught_up(l: Listener, run: str) -> (Listener, i64) needs { sql.Db } fails { sql.Error } {
+    let theirs = l.clone()
+    theirs.run = run.clone()
+    theirs.began = true
+    let seq: i64 = 0
+    for e in events_after(run, 0)? { seq = e.seq; let _ = theirs.frame(e.kind, e.body, false) }
+    theirs.went_on()
+    theirs.began = false
+    (theirs, seq)
+}
+
+fn is_yes(v: std.json.Value, keys: [str]) -> bool { for k in keys { if yes_at(v, k) { return true } }; false }
+
+/// The number after the last hyphen or underscore of an ID that names a run's approval.
+fn approval_in(id: str, before: str) -> Option<i64> {
+    if !id.starts_with(before) { return .None }
+    let n: Option<i64> = try std.num.parse_i64(id[before.len()..id.len()])
+    n
+}
+
+/// Goes on with the thread's run: with what its user decided about each interrupt, or with what they
+/// wrote instead.
+fn ag_ui_go_on(viewer: u64, input: std.json.Value, waiting: str, place: Option<Place>, caller: Caller, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
+    needs { sql.Db, Hub } fails { sql.Error, Refused }
+{
+    if waiting.is_empty() { fail NOT_OPEN }
+    let (theirs, seq) = listener.caught_up(waiting)?
+    if place is .Some(p) { say_all(waiting, caller, p.messages, jobs)? } else {
+        let answers: Vec<Answer> = []
+        for r in list_at(input, "resume") {
+            let id = if text_at(r, "interruptId").is_empty() { text_at(r, "interrupt_id") } else { text_at(r, "interruptId") }
+            let .Some(approval) = approval_in(id, "$waiting-") else { fail NOT_OPEN }
+            let payload = if r.get_view("payload") is .Some(p) { p.to_owned() } else { std.json.Value.Null }
+            answers.push(Answer { approval, approved: text_at(r, "status") == "resolved" && is_yes(payload, ["approved", "accepted"]), note: text_at(payload, "note") })
+        }
+        settle_all(waiting, caller, answers, jobs)?
+    }
+    let stream = watch(viewer, waiting, seq, theirs, "")?
+    move stream
+}
+
+/// What an A2A message decides about everything that a task waits for: by one word, or with a part of
+/// data like `{"decisions": [{"approval": 5, "approved": true}]}`. Nothing if it's about something else.
+///
+/// From the second question on, the word needs the number that came with the question. Otherwise a message
+/// that is sent twice, or late, could approve something that nobody has seen.
+fn a2a_answers(message: std.json.Value, open: Vec<OpenApproval>, has_waited: bool) -> Vec<Answer> fails { Refused } {
+    let answers: Vec<Answer> = []
+    for part in list_at(message, "parts") {
+        if part.get_view("data") is .Some(data) {
+            for d in list_at(data, "decisions") { answers.push(Answer { approval: whole_at(d, "approval"), approved: yes_at(d, "approved"), note: text_at(d, "note") }) }
+            return answers
+        }
+        let words = std.text.ascii_lower_str(text_at(part, "text").trim().replace(".", "").replace("!", "")).split(" ")
+        let yes = words[0] == "approve" || words[0] == "approved" || words[0] == "yes"
+        if words.len() > 2 || (!yes && words[0] != "decline" && words[0] != "declined" && words[0] != "no") { return [] }
+        // Somebody has just answered it all.
+        if open.is_empty() { fail NOT_OPEN }
+        let last: i64 = std.i64.MAX
+        if words.len() == 2 {
+            last = number(words[1])
+            if last == 0 { return [] }
+        } else if has_waited { fail Refused { why: "Say which question you answer, with the number that came with it: \"approve ${open[open.len() - 1].approval}\"." } }
+        for o in open { if o.approval <= last { answers.push(Answer { approval: o.approval, approved: yes }) } }
+        if answers.is_empty() { fail NOT_OPEN }
+    }
+    answers
+}
+
+/// A whole number. Clients that use protobuf write it as `5.0`.
+fn whole_at(v: std.json.Value, key: str) -> i64 {
+    let .Some(n) = v.get_view(key) else { return 0 }
+    n.as_i64() ?? (n.as_f64() ?? 0.0).to_i64()
+}
+
+/// Only programs that speak the newest MCP can be asked something in answer to their call, and only if
+/// they say that they can show their user a form.
+fn can_elicit(version: str, params: std.json.Value) -> bool {
+    if version != MCP_MODERN { return false }
+    if params.get_view("_meta") is .Some(m) && m.get_view("io.modelcontextprotocol/clientCapabilities") is .Some(c) && c.get_view("elicitation") is .Some(e) {
+        return e.is_object() && (e.get_view("form").is_some() || e.get_view("url").is_none())
+    }
+    false
+}
+
+/// The user asks something else instead of answering.
+fn mcp_say(viewer: u64, run: str, message: agent.Message, caller: Caller, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
+    needs { sql.Db, Hub } fails { sql.Error, Refused }
+{
+    let (theirs, seq) = listener.caught_up(run)?
+    say_all(run, caller, [message.clone()], jobs)?
+    let stream = watch(viewer, run, seq, theirs, "")?
+    move stream
+}
+
+/// The client sends its call again, with what its user answered.
+fn mcp_go_on(viewer: u64, params: std.json.Value, caller: Caller, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
+    needs { sql.Db, Hub } fails { sql.Error, Refused }
+{
+    let run = text_at(params, "requestState")
+    if status_of(run, caller.id)? != .Some("waiting") { fail NOT_OPEN }
+    let responses = if params.get_view("inputResponses") is .Some(r) { r.to_owned() } else { std.json.Value.Null }
+    let answers: Vec<Answer> = []
+    for o in left_open(run)? {
+        let .Some(r) = responses.get_view(input_key(o)) else { continue }
+        let note = if r.get_view("content") is .Some(c) { text_at(c, "note") } else { "" }
+        answers.push(Answer { approval: o.approval, approved: text_at(r, "action") == "accept", note })
+    }
+    let named = listener.clone()
+    named.thread = session_of(run, caller.id)? ?? ""
+    let (theirs, seq) = named.caught_up(run)?
+    settle_all(run, caller, answers, jobs)?
+    let stream = watch(viewer, run, seq, theirs, "")?
+    move stream
+}
+
+/// A run that waited goes on in a response of its own: `resp_RUN.12` is what came after event 12.
+fn run_and_part(name: str) -> (str, str) {
+    let whole = if name.starts_with("resp_") { name[5..name.len()].clone() } else { name.clone() }
+    let dot = whole.find(".") catch { NotFound { .. } => return (whole, "") }
+    (whole[0..dot].clone(), whole[dot..whole.len()].clone())
+}
+
+fn latest_part(run: str) -> str needs { sql.Db } fails { sql.Error } {
+    let seq = sql.scalar<i64>("SELECT coalesce(max(seq), 0) FROM events WHERE run = ? AND kind = 'run.continued'", [sql.text(run)])?
+    if seq == 0 { "" } else { ".$seq" }
+}
+
+/// The run that the approvals at the end of `input` are for, and the answers. Those further up are from
+/// before, and are repeated by programs that keep the conversation themselves.
+fn approvals_sent(input: Vec<std.json.Value>) -> (str, Vec<Answer>) fails { Refused } {
+    let answers: Vec<Answer> = []
+    let run = ""
+    let i = input.len()
+    while i > 0 {
+        i -= 1
+        let kind = text_at(input[i], "type")
+        if kind != "mcp_approval_response" { if text_at(input[i], "role") == "user" { continue } else { break } }
+        let id = text_at(input[i], "approval_request_id")
+        if id.len() <= 5 + RUN_LENGTH || !id.starts_with("mcpr_") || id.byte(5 + RUN_LENGTH) != '_' { fail NOT_OPEN }
+        let its_run = id[5..5 + RUN_LENGTH].clone()
+        let .Some(approval) = approval_in(id, "mcpr_${its_run}_") else { fail NOT_OPEN }
+        if !run.is_empty() && run != its_run { fail NOT_OPEN }
+        run = its_run
+        answers.push(Answer { approval, approved: yes_at(input[i], "approve"), note: text_at(input[i], "reason") })
+    }
+    (run, answers)
+}
+
+/// Goes on with a run that waited, in a new response. What the user wrote besides is read after that.
+fn responses_go_on(viewer: u64, run: str, answers: Vec<Answer>, said: Option<Place>, caller: Caller, jobs: std.sync.Channel<str>, listener: Listener, later: bool) -> http.Outcome
+    needs { sql.Db, Hub } fails { sql.Error, Refused }
+{
+    if status_of(run, caller.id)? != .Some("waiting") { fail NOT_OPEN }
+    let seq = last_seq(run)?
+    let theirs = listener.clone()
+    theirs.run = run.clone()
+    theirs.part = ".$seq"
+    if !answers.is_empty() { settle_all(run, caller, answers, jobs)? }
+    if said is .Some(p) { say_all(run, caller, p.messages, jobs)? }
+    if later { return json_reply(theirs.response("queued", "")) }
+    let stream = watch(viewer, run, seq, theirs, "")?
+    move stream
+}
