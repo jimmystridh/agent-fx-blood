@@ -20,6 +20,7 @@ layer Printed: agent.Events needs { std.sys.Stdio } {
         if event is .TextDelta { text } { std.sys.Stdio.write_out(text) ?? () }
     }
     fn commit() {}
+    fn heard() -> Vec<agent.Message> { [] }
 }
 
 pub fn main() -> u8 {

@@ -1,0 +1,45 @@
+namespace assistant
+
+const USAGE: str = "Usage: assistant evaluate CASES [AGENT] [TIMES] [REPORT]"
+
+/// Asks one of the assistant's agents everything in the file CASES, with real models, and prints how
+/// it went. Claude judges Gemini's answers, and Gemini those of the others. REPORT gets every answer
+/// as JSON. Returns whether all passed.
+fn evaluate(args: [str], at: Providers, tools: ToolServers, local_token: str) -> bool needs { std.sys.Host, std.tasks.Tasks, http.HostLookup } {
+    if args.len == 0 { std.sys.Stdio.eprintln(USAGE); return false }
+    let cases = cases_in(args[0]) catch { Unread { why } => { std.sys.Stdio.eprintln(why); return false } }
+    let who = if args.len > 1 { args[1].clone() } else { "Auto" }
+    let times = if args.len > 2 { parse_times(args[2]) } else { 1 }
+    let d = Desk { caller: agent.server.Caller { id: "evaluation", email: "evaluation@example.com" }, at: at.clone(), tools: tools.clone(), local_token: local_token.clone(), history: [] }
+    let report = provide { agent.models.Credentials.Google(local_token), agent.Events.Ignore } {
+        if who == "Gemini" || who == "Auto" {
+            provide { agent.Model.ClaudeOnGoogle(at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(at.claude.slice(1, at.claude.len())), agent.eval.Judge.Model(claude_config(at.claude)) } {
+                agent.eval.evaluate(cases, { c => put_to(who, c, d) }, times)
+            }
+        } else {
+            provide { agent.Model.Gemini(at.gemini_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.eval.Judge.Model(config("gcp.vertex_ai", at.gemini)) } {
+                agent.eval.evaluate(cases, { c => put_to(who, c, d) }, times)
+            }
+        }
+    }
+    std.sys.Stdio.write_out(report.table()) ?? ()
+    if args.len > 3 { std.sys.write_text(args[3], std.json.encode(report)) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("can't write ${args[3]}") } }
+    report.all_passed()
+}
+
+struct Unread { why: str }
+
+fn cases_in(path: str) -> Vec<agent.eval.Case> needs { std.sys.Fs } fails { Unread } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Unread { why: "can't read $path" } }
+    std.json.decode<Vec<agent.eval.Case>>(text) catch { std.json.Bad { .. } => fail Unread { why: "$path isn't a list of cases" } }
+}
+
+fn parse_times(text: str) -> u64 { std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => 1 } }
+
+fn put_to(who: str, c: agent.eval.Case, d: Desk) -> agent.eval.Trial
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup }
+{
+    provide { agent.Events.Watched, agent.server.Server.Absent, Colleagues(d.at, d.tools, d.local_token) } {
+        agent.eval.Watch.trial(try agent.server.Agents.run(who, d.caller, c.history, agent.Progress { added: [agent.Message.user(c.question)] }))
+    }
+}
