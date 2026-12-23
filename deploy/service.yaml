@@ -50,6 +50,8 @@ spec:
         # The database allows 25 connections, shared by up to three instances and their successors.
         - {name: DATABASE_CONNECTIONS, value: '3'}
         - {name: ACTIVE_RUNS, value: '50'}
+        - {name: LOG_FORMAT, value: json}
+        - {name: GOOGLE_CLOUD_PROJECT, value: PROJECT_ID}
         resources:
           limits: {cpu: '1', memory: 1Gi}
       - name: database
