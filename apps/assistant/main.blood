@@ -147,7 +147,6 @@ fn described(file: agent.files.AgentFile, d: Desk, progress: agent.Progress) -> 
         agent.Toolbox.Mcp(d.server_of(file, 2)),
         agent.Toolbox.Brought(d.caller),
     } {
-        file.check_tools() catch { agent.files.BadFile { why, .. } => { std.sys.Stdio.eprintln("${file.name}: $why"); fail .UnknownAgent { name: file.name.clone() } } }
         if is_claude {
             provide { agent.Model.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}) } { agent.resume(config, d.history, progress)? }
         } else {
@@ -166,7 +165,7 @@ fn Desk.server_of(d: Desk, file: agent.files.AgentFile, i: u64) -> agent.mcp.Ser
 /// What is kept in files: the folders are named by `AGENTS_DIR` and `SKILLS_DIR`.
 struct Shelf { agents: Vec<agent.files.AgentFile> = [], skills: Vec<agent.files.Skill> = [] }
 
-fn Shelf.read() -> Shelf needs { std.sys.Env, std.sys.Fs } fails { agent.files.BadFile } {
+fn Shelf.read() -> Shelf needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { agent.files.BadFile } {
     let agents = setting("AGENTS_DIR")
     let skills = setting("SKILLS_DIR")
     let shelf = Shelf { agents: if agents.is_empty() { [] } else { agent.files.agents_in(agents)? }, skills: if skills.is_empty() { [] } else { agent.files.skills_in(skills)? } }
@@ -174,6 +173,9 @@ fn Shelf.read() -> Shelf needs { std.sys.Env, std.sys.Fs } fails { agent.files.B
         if !PROVIDERS.contains(a.provider) { fail agent.files.BadFile { path: a.name.clone(), why: "the model's provider has to be Google or Anthropic" } }
         if a.servers.len() > MOST_SERVERS { fail agent.files.BadFile { path: a.name.clone(), why: "it has more than $MOST_SERVERS MCP servers" } }
         if BUILT_IN.contains(a.name) { fail agent.files.BadFile { path: a.name.clone(), why: "there is a built-in agent with that name" } }
+        if !a.api.is_empty() { fail agent.files.BadFile { path: a.name.clone(), why: "the model's apiType can't be chosen" } }
+        if a.provider == "Anthropic" && (a.config.web_search || a.config.run_code) { fail agent.files.BadFile { path: a.name.clone(), why: "Claude can't use web_search or code_interpreter on Google Cloud" } }
+        provide { Calendar.Live, agent.server.Server.Absent, agent.server.Memory.OnServer, agent.server.Documents.OnServer, agent.Toolbox.Empty, Calendar.Tools, agent.server.Memory.Tools, agent.server.Documents.Tools, agent.Toolbox.Skills(shelf.skills) } { a.check_tools()? }
     }
     shelf
 }

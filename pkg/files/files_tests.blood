@@ -51,6 +51,15 @@ test "an agent file becomes an agent" {
     }
 }
 
+test "what is required can be said as in JSON Schema" {
+    provide { std.sys.Host } {
+        let a = agent.files.parse_agent("kind: Prompt\nname: A\noutputSchema: {type: object, required: [n], properties: {n: {type: number}, o: {type: object, required: [p], properties: {p: {type: string}}}}}", "a.yaml")?
+        let properties = std.json.Value.parse(a.config.answer_schema)?.get("properties")?
+        assert properties.get("n")?.encode() == "{\"type\":\"number\"}"
+        assert properties.get("o")?.get("anyOf")?.at(0)?.get("properties")?.encode() == "{\"p\":{\"type\":\"string\"}}"
+    }
+}
+
 fn problem(text: str) -> str needs { std.sys.Env } {
     let read = try agent.files.parse_agent(text, "a.yaml")
     match read { .Ok(_) => "none", .Err(e) => e.why.clone() }
@@ -71,6 +80,11 @@ test "a file that asks for more than there is gets refused" {
             assert problem("kind: Prompt\nname: A\ntools: [{kind: file_search}]").contains("file_search")
             assert problem("kind: Prompt\nname: A\ntools: [{kind: mcp, url: u, approvalMode: {kind: always}}]").contains("approvalMode has to be never")
             assert problem("kind: Prompt\nname: [\n").starts_with("line ")
+            assert problem("kind: Prompt\nname: A\nmodel: gemini").contains("of the model has to be a list of settings")
+            assert problem("kind: Prompt\nname: A\nmodel: {options: warm}").contains("options has to be a list of settings")
+            assert problem("kind: Prompt\nname: A\noutputSchema: {properties: {n: {type: number, minimum: 1}}}") == "minimum of a property isn't supported"
+            assert problem("kind: Prompt\nname: A\noutputSchema: {required: [m], properties: {n: {type: number}}}") == "m is required, but there is no such property"
+            assert problem("kind: Prompt\nname: A\noutputSchema: {additionalProperties: true, properties: {n: {type: number}}}").contains("additionalProperties")
         }
     }
 }

@@ -91,8 +91,15 @@ fn Reader.read_tool(r: Reader, id: yaml.NodeId, mut file: AgentFile) needs { std
     }
 }
 
-/// The JSON Schema of an object whose properties are given as a map, or as a list with names.
+fn Reader.is_list(r: Reader, id: yaml.NodeId, key: str) -> bool { if r.doc.get(id, key) is .Some(node) { r.doc.kind(node) is .Seq } else { false } }
+
+/// The JSON Schema of an object whose properties are given as a map, or as a list with names. What is
+/// required is said by each property, or by the object in a list of names as in JSON Schema.
 fn Reader.object_schema(r: Reader, id: yaml.NodeId) -> str needs { std.sys.Env } fails { BadFile } {
+    r.only(id, " of an object", ["name", "kind", "type", "description", "required", "strict", "properties", "additionalProperties"])?
+    if r.yes(id, "additionalProperties", false)? { fail r.bad("additionalProperties can't be true, since models have to know every property") }
+    if !r.yes(id, "strict", true)? { fail r.bad("strict can't be turned off") }
+    let needed = if r.is_list(id, "required") { r.texts(id, "required")? } else { [] }
     let .Some(properties) = r.doc.get(id, "properties") else { fail r.bad("an object has no properties") }
     let names: Vec<str> = []
     let fields: Vec<str> = []
@@ -105,10 +112,12 @@ fn Reader.object_schema(r: Reader, id: yaml.NodeId) -> str needs { std.sys.Env }
         if name.is_empty() { fail r.bad("a property has no name") }
         let schema = r.property_schema(property)?
         // OpenAI wants every property to be required, so one that may be missing may be null instead.
-        if !r.yes(property, "required", false)? { schema = "{\"anyOf\":[$schema,{\"type\":\"null\"}]}" }
+        let is_needed = needed.contains(name) || !r.is_list(property, "required") && r.yes(property, "required", false)?
+        if !is_needed { schema = "{\"anyOf\":[$schema,{\"type\":\"null\"}]}" }
         fields.push("${std.json.encode(name)}:$schema")
         names.push(name)
     }
+    for n in needed { if !names.contains(n) { fail r.bad("$n is required, but there is no such property") } }
     "{\"type\":\"object\",\"properties\":{${std.text.join(fields, ",")}},\"required\":${std.json.encode(names)},\"additionalProperties\":false}"
 }
 
@@ -118,10 +127,12 @@ fn Reader.property_schema(r: Reader, id: yaml.NodeId) -> str needs { std.sys.Env
     match kind {
         "object" => { let whole = r.object_schema(id)?; "${whole[0..whole.len() - 1]}$about}" }
         "array" => {
+            r.only(id, " of an array", ["name", "kind", "type", "description", "required", "items"])?
             let .Some(items) = r.doc.get(id, "items") else { fail r.bad("an array has no items") }
             "{\"type\":\"array\",\"items\":${r.property_schema(items)?}$about}"
         }
         "string" | "number" | "integer" | "boolean" => {
+            r.only(id, " of a property", ["name", "kind", "type", "description", "required", "enum"])?
             let choices = r.texts(id, "enum")?
             "{\"type\":\"$kind\"${if choices.is_empty() { "" } else { ",\"enum\":${std.json.encode(choices)}" }}$about}"
         }

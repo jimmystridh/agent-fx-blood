@@ -30,6 +30,7 @@ fn Reader.keys(r: Reader, id: yaml.NodeId) -> Vec<str> {
 /// Settings that would be left out silently are refused instead, since the agent would not do what
 /// its file says.
 fn Reader.only(r: Reader, id: yaml.NodeId, place: str, known: Vec<str>) fails { BadFile } {
+    if !(r.doc.kind(id) is .Map) { fail r.bad("something$place has to be a list of settings") }
     for key in r.keys(id) { if !known.contains(key) { fail r.bad("$key$place isn't supported") } }
 }
 
