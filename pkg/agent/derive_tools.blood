@@ -1,7 +1,7 @@
 namespace agent
 
-/// Marks one operation of a `@derive(agent.Tools)` service: `@agent.tool(safe_to_retry: true)`,
-/// `@agent.tool(most_calls: 3)`, or both. See [[ToolSpec]].
+/// Marks one operation of a `@derive(agent.Tools)` service with `safe_to_retry: true`, `most_calls: 3`
+/// or `needs_approval: true`, or several of them: `@agent.tool(needs_approval: true)`. See [[ToolSpec]].
 pub trait tool {}
 
 /// Turns every operation of a service into a tool, as `layer {T}.Tools: agent.Toolbox`.
@@ -58,8 +58,8 @@ pub fn agent.internal.encoded<T: std.Json>(value: T) -> str { std.json.encode(va
 pub fn agent.internal.text(value: str) -> str { value.clone() }
 pub fn agent.internal.done(_value: ()) -> str { "done" }
 
-pub fn agent.internal.with_spec(move specs: Vec<ToolSpec>, name: str, description: str, schema: str, safe_to_retry: bool, most_calls: u64) -> Vec<ToolSpec> {
-    specs.push(ToolSpec { name: name.clone(), description: description.clone(), schema: schema.clone(), safe_to_retry, most_calls })
+pub fn agent.internal.with_spec(move specs: Vec<ToolSpec>, name: str, description: str, schema: str, safe_to_retry: bool, most_calls: u64, needs_approval: bool) -> Vec<ToolSpec> {
+    specs.push(ToolSpec { name: name.clone(), description: description.clone(), schema: schema.clone(), safe_to_retry, most_calls, needs_approval })
     specs
 }
 
@@ -99,10 +99,12 @@ pub fn derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         for f in op.sig.fails { if f.id != tool_error.id { fail refuse(name, "a tool may only fail with agent.ToolError, whose text the model sees") } }
         let safe_to_retry = false
         let most_calls: i64 = 0
+        let needs_approval = false
         for a in op.attrs {
             if a.by.id == marker.id {
                 safe_to_retry = std.meta.attr_bool(a.args, "safe_to_retry")?
                 most_calls = std.meta.attr_int(a.args, "most_calls", 0)?
+                needs_approval = std.meta.attr_bool(a.args, "needs_approval")?
             }
         }
         if most_calls < 0 { fail refuse(name, "most_calls can't be negative") }
@@ -125,7 +127,8 @@ pub fn derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         let doc = std.meta.str_lit(mut b, op.doc.trim())
         let safe = std.meta.bool_lit(mut b, safe_to_retry)
         let most = std.meta.u64_lit(mut b, most_calls.to_u64())
-        specs = quote { $with_spec(move $specs, $op_name, $doc, $object_schema(move $params), $safe, $most) }
+        let asks = std.meta.bool_lit(mut b, needs_approval)
+        specs = quote { $with_spec(move $specs, $op_name, $doc, $object_schema(move $params), $safe, $most, $asks) }
         let raw = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: target, type_args: [], has_member: true, member: name.clone(), args: values })
         let invoke: std.meta.Expr = if op.sig.fails.len() > 0 { quote { $raw? } } else { raw }
         let shown: std.meta.Expr = match s.types[op.sig.return_type.id] {

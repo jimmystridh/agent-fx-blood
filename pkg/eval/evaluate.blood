@@ -21,6 +21,7 @@ pub layer agent.Events.Watched: agent.Events, Watch needs { std.sys.Clock } {
     }
     fn commit() {}
     fn heard() -> Vec<agent.Message> { [] }
+    fn decide(step: str, proposals: Vec<agent.Proposal>) -> Vec<agent.Decision> { agent.nobody_approves(proposals) }
     fn trial(ended: Result<agent.Outcome, agent.RunError>) -> Trial {
         let s = std.sync.Shared.with_mutex(seen, { s => s.clone() })
         let took_ms = std.sys.Clock.now().saturating_sub(s.began) / 1000000

@@ -1,0 +1,217 @@
+namespace agent.approval_tests
+
+@derive(agent.Tools)
+shareable service Post {
+    /// Sends a letter.
+    @agent.tool(needs_approval: true)
+    fn send(to: str) -> str
+
+    /// Looks up an address.
+    @agent.tool(safe_to_retry: true)
+    fn address(of: str) -> str
+}
+
+layer Post.Live: Post {
+    fn send(to: str) -> str { "sent to $to" }
+    fn address(of: str) -> str { "$of lives here" }
+}
+
+shareable service Asked { fn asked() -> Vec<str> }
+
+/// A person who has made up their mind about each call, by its ID, or about a step, by its name, and says
+/// so to whoever asks.
+layer agent.Events.Decided(answers: Vec<agent.Decision>): agent.Events, Asked needs { agent.Events } {
+    let all: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    fn decide(step: str, proposals: Vec<agent.Proposal>) -> Vec<agent.Decision> {
+        std.sync.Shared.with_mutex(all, { mut a => for p in proposals { a.push("$step:${p.id} ${p.name}${p.args}${p.what}") } })
+        let all: Vec<agent.Decision> = answers.clone()
+        for p in proposals { if !p.what.is_empty() { for a in mut all { if a.id == step { a.id = p.id.clone() } } } }
+        all
+    }
+    fn asked() -> Vec<str> { std.sync.Shared.with_mutex(all, { a => a.clone() }) }
+    fn emit(step: str, event: agent.Event) { agent.Events.emit(step, event) }
+    fn commit() { agent.Events.commit() }
+    fn heard() -> Vec<agent.Message> { [] }
+}
+
+bundle Office = { std.tasks.PoolTasks, Post.Live, agent.Toolbox.Empty, Post.Tools, agent.Events.Record }
+
+fn config() -> agent.Config { agent.Config { model: "m" } }
+fn yes(id: str) -> agent.Decision { agent.Decision { id: id.clone(), verdict: .approved } }
+fn no(id: str, note: str) -> agent.Decision { agent.Decision { id: id.clone(), verdict: .declined, note: note.clone() } }
+fn send(id: str, to: str) -> agent.Part { .ToolCall { id: id.clone(), name: "send", args: "{\"to\":\"$to\"}" } }
+fn look_up(id: str) -> agent.Part { .ToolCall { id: id.clone(), name: "address", args: r#"{"of":"Ada"}"# } }
+fn calls(move parts: Vec<agent.Part>) -> agent.ScriptStep { .Reply { reply: agent.Reply { parts, stop: .ToolUse } } }
+
+/// The results of the calls in `m`, with a mark before those that failed.
+fn results(m: agent.Message) -> Vec<str> {
+    let all: Vec<str> = []
+    for p in m.parts { if p is .ToolResult { content, is_error, .. } { all.push(if is_error { "!$content" } else { content.clone() }) } }
+    all
+}
+
+/// The IDs of the calls that were begun or answered.
+fn begun(events: Vec<agent.Event>) -> str {
+    let ids: Vec<str> = []
+    for e in events { if e is .ToolStarted { id, .. } { ids.push(id.clone()) } }
+    std.text.join(ids, " ")
+}
+
+test "all calls that need approval are asked about at once, before any call is made" {
+    provide { Office, agent.Events.Decided([yes("1"), no("3", "Bo has moved")]), agent.Model.Script([calls([send("1", "Ada"), look_up("2"), send("3", "Bo")]), .say("Done.")]) } {
+        let out = agent.run(config(), [], "Write to them")?
+        assert Asked.asked() == [r#":1 send{"to":"Ada"}"#, r#":3 send{"to":"Bo"}"#]
+        let came = results(out.added[2])
+        assert came[0] == "sent to Ada" && came[1] == "Ada lives here"
+        assert came[2].starts_with("!The user was asked") && came[2].ends_with("They said: Bo has moved")
+        assert out.text == "Done."
+    }
+}
+
+test "nothing that needs approval happens where nobody can approve it" {
+    provide { Office, agent.Model.Script([calls([send("1", "Ada"), look_up("2")]), .say("I can't.")]) } {
+        let came = results(agent.run(config(), [], "Write")?.added[2])
+        assert came[0].starts_with("!This call wasn't made") && came[1] == "Ada lives here"
+    }
+    provide { Office, agent.Events.Decided([]), agent.Model.Script([calls([send("1", "Ada")]), .say("I can't.")]) } {
+        assert results(agent.run(config(), [], "Write")?.added[2])[0].starts_with("!This call wasn't made")
+    }
+    provide { Office, agent.Events.ApproveAll, agent.Model.Script([calls([send("1", "Ada")]), .say("Done.")]) } {
+        assert results(agent.run(config(), [], "Write")?.added[2]) == ["sent to Ada"]
+    }
+}
+
+test "an approval is for one call, even if a later one has the same ID" {
+    provide { Office, agent.Events.Decided([no("1", "")]), agent.Model.Script([calls([send("1", "Eve")]), .say("Fine.")]) } {
+        let asked = agent.Message { role: .assistant, parts: [send("1", "Ada")] }
+        let out = agent.resume(config(), [], agent.Progress { added: [agent.Message.user("Write"), asked], decisions: [yes("1")] })?
+        assert results(out.added[2]) == ["sent to Ada"]
+        assert results(out.added[4])[0].starts_with("!The user was asked")
+        assert Asked.asked() == [r#":1 send{"to":"Eve"}"#]
+    }
+}
+
+test "two calls can't share an ID, or an approval" {
+    provide { Office, agent.Events.Decided([yes("1")]), agent.Model.Script([calls([send("1", "Ada"), send("1", "Eve")]), .say("Done.")]) } {
+        let came = results(agent.run(config(), [], "Write")?.added[2])
+        assert came[0] == "sent to Ada" && came[1].starts_with("!Another call had the same ID")
+        assert Asked.asked().len() == 1
+    }
+}
+
+test "a resumed run asks only about what is still open" {
+    let asked = agent.Message { role: .assistant, parts: [send("1", "Ada"), send("2", "Bo"), send("3", "Cy"), send("4", "Di"), send("5", "Ed")] }
+    provide { Office, agent.Events.Decided([yes("5")]), agent.Model.Script([.say("Done.")]) } {
+        let out = agent.resume(config(), [], agent.Progress {
+            added: [agent.Message.user("Write"), asked]
+            decisions: [yes("1"), yes("2"), no("3", ""), yes("4")]
+            started: ["1", "2", "3"]
+            results: [.ToolResult { id: "1", content: "sent to Ada", is_error: false }]
+        })?
+        let came = results(out.added[2])
+        assert came[0] == "sent to Ada" && came[1].contains("isn't known") && came[2].starts_with("!The user was asked") && came[3] == "sent to Di" && came[4] == "sent to Ed"
+        assert Asked.asked() == [r#":5 send{"to":"Ed"}"#]
+        assert begun(agent.Recorded.events("")) == "3 4 5"
+    }
+}
+
+test "a hidden tool can't be called" {
+    provide { Office, agent.Toolbox.Allow(["address"]), agent.Model.Script([calls([send("1", "Ada")]), .say("No.")]) } {
+        assert results(agent.run(config(), [], "Write")?.added[2]) == ["!There is no tool named send."]
+    }
+}
+
+test "tools can be made to ask by name" {
+    provide { Office, agent.Toolbox.AskFirst(["address"]), agent.Model.Script([calls([look_up("1")]), .say("No.")]) } {
+        assert results(agent.run(config(), [], "Look")?.added[2])[0].starts_with("!This call wasn't made")
+    }
+    assert !agent.Approval.Never.covers("a", false) && agent.Approval.Always.covers("a", true)
+    assert agent.Approval.UnlessReadOnly.covers("a", false) && !agent.Approval.UnlessReadOnly.covers("a", true)
+    let listed = agent.Approval.Listed { always: ["a"], never: ["b"] }
+    assert listed.covers("a", true) && !listed.covers("b", false) && listed.covers("c", false) && !listed.covers("c", true)
+}
+
+test "an agent that is a tool doesn't get tools that need approval" {
+    let helper = agent.Config { model: "helper" }
+    let script: Vec<agent.ScriptStep> = [.use_tool("1", "clerk", r#"{"question":"Write to Ada"}"#), calls([send("a", "Ada")]), .say("I couldn't."), .say("Sorry.")]
+    provide { Office, agent.Events.ApproveAll, agent.Model.Script(script), agent.Toolbox.Agent("clerk", "Writes letters.", helper) } {
+        let _ = agent.run(config(), [], "Write")?
+        let asked = agent.Script.requests()
+        assert asked[1].tools.len() == 1 && asked[1].tools[0].name == "address"
+        assert results(asked[2].messages[2]) == ["!There is no tool named send."]
+    }
+}
+
+test "an agent in a step asks in that step" {
+    let first = agent.Progress { added: [] }
+    provide { Office, agent.Steps.Of(first), agent.Events.Decided([yes("1")]), agent.Model.Script([calls([send("1", "Ada")]), .say("Done.")]) } {
+        assert agent.ask("letters", config(), "Write to Ada")? == "Done."
+        assert Asked.asked() == [r#"letters:1 send{"to":"Ada"}"#]
+    }
+    let asked = agent.Message { role: .assistant, parts: [send("1", "Ada")] }
+    let later = agent.Progress { added: [], steps: [agent.StepProgress { step: "letters", added: [agent.Message.user("Write to Ada"), asked], decisions: [no("1", "")] }] }
+    provide { Office, agent.Steps.Of(later), agent.Events.Decided([]), agent.Model.Script([.say("As you wish.")]) } {
+        assert agent.ask("letters", config(), "Write to Ada")? == "As you wish."
+        assert Asked.asked().is_empty() && results(agent.Script.requests()[0].messages[2])[0].starts_with("!The user was asked")
+    }
+}
+
+test "a workflow can wait for a person" {
+    let plan = agent.Decision { id: "plan", verdict: .approved, note: "but hurry" }
+    let given = plan.clone()
+    provide { Office, agent.Steps.Of(agent.Progress { added: [] }), agent.Events.Decided([plan.clone()]) } {
+        let first = agent.approve("plan", "Write to everyone?")?
+        assert first.is_approved() && first.note == "but hurry"
+        given = first.clone()
+        assert first.id != "plan" && Asked.asked() == ["plan:${first.id} Write to everyone?"]
+    }
+    let decided = agent.StepProgress { step: "plan", decisions: [given.clone()] }
+    let done = agent.StepProgress { step: "budget", result: .Some(std.json.encode(no("budget", ""))) }
+    provide { Office, agent.Steps.Of(agent.Progress { added: [], steps: [decided.clone(), done] }), agent.Events.Decided([]) } {
+        assert agent.approve("plan", "Write to everyone?")?.is_approved()
+        assert !agent.approve("budget", "Spend it all?")?.is_approved()
+        assert Asked.asked().is_empty()
+    }
+    provide { Office, agent.Steps.Of(agent.Progress { added: [], steps: [decided] }), agent.Events.Decided([no("plan", "")]) } {
+        assert !agent.approve("plan", "Write to everyone and their friends?")?.is_approved()
+        assert Asked.asked().len() == 1
+    }
+    provide { Office, agent.Steps.Of(agent.Progress { added: [] }) } {
+        assert agent.approve("plan", "Write to everyone?")?.verdict == .nobody_to_ask
+    }
+}
+
+test "a decision holds even if the tool doesn't need approval any more" {
+    let asked = agent.Message { role: .assistant, parts: [look_up("1"), look_up("2"), look_up("3")] }
+    let before = agent.Progress { added: [agent.Message.user("Look"), asked], asked: ["1", "2"], decisions: [no("1", "")] }
+    provide { Office, agent.Events.Decided([no("2", "")]), agent.Model.Script([.say("Fine.")]) } {
+        let out = agent.resume(config(), [], before)?
+        let all = results(out.added[2])
+        assert all[0].contains("declined") && all[1].contains("declined") && all[2] == "Ada lives here"
+        assert Asked.asked() == [r#":2 address{"of":"Ada"}"#]
+    }
+}
+
+test "what a person says with an approval reaches the model" {
+    let yes_but = agent.Decision { id: "1", verdict: .approved, note: "Only this once" }
+    provide { Office, agent.Events.Decided([yes_but]), agent.Model.Script([calls([send("1", "Ada")]), .say("Done.")]) } {
+        assert results(agent.run(config(), [], "Write")?.added[2]) == ["sent to Ada\n\n[The user approved this call and said: Only this once]"]
+    }
+}
+
+test "an agent that could use a tool by itself needs approval in its place" {
+    let helper = agent.Config { model: "helper" }
+    provide { Office, agent.Model.Script([.use_tool("1", "boss", r#"{"question":"Find Ada"}"#), .say("No.")]), agent.Toolbox.Agent("clerk", "Looks things up.", helper), agent.Toolbox.Agent("boss", "Asks the clerk.", helper), agent.Toolbox.AskFirst(["address"]) } {
+        for t in agent.Toolbox.specs() { assert t.needs_approval }
+        assert results(agent.run(config(), [], "Look")?.added[2])[0].starts_with("!This call wasn't made")
+    }
+}
+
+test "a call that was interrupted has an unknown outcome, even if its tool is gone" {
+    let asked = agent.Message { role: .assistant, parts: [.ToolCall { id: "1", name: "gone", args: "{}" }, .ToolCall { id: "2", name: "gone", args: "{}" }] }
+    let before = agent.Progress { added: [agent.Message.user("Go"), asked], started: ["1"] }
+    provide { Office, agent.Model.Script([.say("Hm.")]) } {
+        let all = results(agent.resume(config(), [], before)?.added[2])
+        assert all[0].contains("it isn't known whether it took effect") && all[1] == "!There is no tool named gone."
+    }
+}

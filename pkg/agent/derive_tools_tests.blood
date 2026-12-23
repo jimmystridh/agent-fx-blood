@@ -23,6 +23,7 @@ shareable service Weather {
 @derive(agent.Tools)
 shareable service Notes {
     /// Saves a note.
+    @agent.tool(needs_approval: true)
     fn save(text: str, urgent: bool) -> () fails { agent.ToolError }
 
     /// Finds saved places.
@@ -84,6 +85,7 @@ test "only marked tools are safe to retry" {
     provide { Both } {
         assert spec("current")?.safe_to_retry
         assert !spec("save")?.safe_to_retry
+        assert spec("save")?.needs_approval && !spec("current")?.needs_approval
     }
 }
 

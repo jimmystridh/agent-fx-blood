@@ -8,6 +8,7 @@ layer Events.OfHelper: Events needs { Events } {
     }
     fn commit() { Events.commit() }
     fn heard() -> Vec<Message> { [] }
+    fn decide(_step: str, proposals: Vec<Proposal>) -> Vec<Decision> { nobody_approves(proposals) }
 }
 
 @derive(std.Json)
@@ -15,23 +16,27 @@ struct HelperQuestion { question: str }
 
 /// Offers another agent as a tool. It works with the toolboxes and the model below this layer, and
 /// sees only the question it is asked. An interrupted call is asked again only if all its tools are
-/// safe to retry.
+/// safe to retry. It doesn't get the tools that a person has to approve, since a call can't wait for
+/// that: give those to the agent itself, or let the other one work in a step of a workflow.
 pub layer Toolbox.Agent(name: str, about: str, config: Config): Toolbox needs { Toolbox, Model, Events, std.tasks.Tasks } {
     fn specs() -> Vec<ToolSpec> {
         let all = Toolbox.specs()
-        let safe = all.all({ s => s.safe_to_retry || s.is_callers })
+        let safe = all.all({ s => s.safe_to_retry || s.is_callers || s.needs_approval })
+        let uses: Vec<str> = []
+        for s in all { if !s.needs_approval && !s.is_callers { uses.push(s.name.clone()); for u in s.uses { uses.push(u.clone()) } } }
         all.push(ToolSpec {
             name: name.clone()
             description: about.clone()
             schema: "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\",\"description\":\"Everything it needs to know, since it doesn't see this conversation.\"}},\"required\":[\"question\"],\"additionalProperties\":false}"
             safe_to_retry: safe
+            uses
         })
         all
     }
     fn call(asked: str, args: str) -> str fails { ToolError } {
         if asked != name { return Toolbox.call(asked, args)? }
         let q = std.json.decode<HelperQuestion>(args) catch { std.json.Bad { .. } => fail ToolError { why: "write your question as text" } }
-        provide { Events.OfHelper, Toolbox.WithoutCallers } {
+        provide { Events.OfHelper, Toolbox.WithoutCallers, Toolbox.WithoutApprovals } {
             let outcome = try run(config, [], q.question)
             match outcome {
                 .Ok(o) => o.text.clone()

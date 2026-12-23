@@ -24,6 +24,27 @@ pub enum Event {
     HistoryShortened { summary: str, kept: u64 }
 }
 
+/// What a person has to approve before it's done: a tool call, or in a workflow whatever `what` says.
+@derive(std.Json, Eq, Show)
+pub struct Proposal { id: str, name: str = "", args: str = "", what: str = "" }
+
+/// `unanswered` means that the person wrote something else instead of deciding.
+@derive(std.Json, Eq, Show, Copy)
+pub enum Verdict { approved, declined, unanswered, nobody_to_ask }
+
+/// The answer to the [[Proposal]] with the same `id`. `note` is what the person said about it, if anything.
+@derive(std.Json, Eq, Show)
+pub struct Decision { id: str, verdict: Verdict, note: str = "" }
+
+pub fn Decision.is_approved(d: Decision) -> bool { d.verdict is .approved }
+
+/// The answer to each of `proposals` where there is nobody who could approve them.
+pub fn nobody_approves(proposals: [Proposal]) -> Vec<Decision> {
+    let all: Vec<Decision> = []
+    for p in proposals { all.push(Decision { id: p.id.clone(), verdict: .nobody_to_ask }) }
+    all
+}
+
 /// Where a run reports its progress, including text while the model is still writing. `step` is the
 /// step of a workflow in which it happened, or empty for the conversation itself. It also passes on
 /// what the user says meanwhile.
@@ -34,12 +55,26 @@ pub shareable service Events {
     fn commit()
     /// What the user has added since the run began, or since this was last asked.
     fn heard() -> Vec<Message>
+    /// Asks a person about each of `proposals`, and returns once all are decided. What isn't
+    /// approved is never done.
+    fn decide(step: str, proposals: Vec<Proposal>) -> Vec<Decision>
+}
+
+/// Approves everything, for programs that nobody watches and whose tools are safe to leave alone.
+pub layer Events.ApproveAll: Events needs { Events } {
+    fn decide(_step: str, proposals: Vec<Proposal>) -> Vec<Decision> {
+        let all: Vec<Decision> = []
+        for p in proposals { all.push(Decision { id: p.id.clone(), verdict: .approved }) }
+        all
+    }
+    ..
 }
 
 pub layer Events.Ignore: Events {
     fn emit(step: str, event: Event) {}
     fn commit() {}
     fn heard() -> Vec<Message> { [] }
+    fn decide(_step: str, proposals: Vec<Proposal>) -> Vec<Decision> { nobody_approves(proposals) }
 }
 
 pub shareable service Recorded { fn events(step: str) -> Vec<Event> }
@@ -51,6 +86,7 @@ pub layer Events.Record: Events, Recorded {
     fn emit(step: str, event: Event) { std.sync.Shared.with_mutex(log, { mut l => l.push((step.clone(), event.clone())) }) }
     fn commit() {}
     fn heard() -> Vec<Message> { [] }
+    fn decide(_step: str, proposals: Vec<Proposal>) -> Vec<Decision> { nobody_approves(proposals) }
     fn events(step: str) -> Vec<Event> {
         let all = std.sync.Shared.with_mutex(log, { l => l.clone() })
         let found: Vec<Event> = []

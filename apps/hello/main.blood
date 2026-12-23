@@ -21,6 +21,7 @@ layer Printed: agent.Events needs { std.sys.Stdio } {
     }
     fn commit() {}
     fn heard() -> Vec<agent.Message> { [] }
+    fn decide(step: str, proposals: Vec<agent.Proposal>) -> Vec<agent.Decision> { agent.nobody_approves(proposals) }
 }
 
 pub fn main() -> u8 {

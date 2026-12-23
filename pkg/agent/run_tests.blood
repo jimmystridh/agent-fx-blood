@@ -200,7 +200,7 @@ test "a failing or unknown tool is reported to the model, and the run goes on" {
     ]) } {
         let out = agent.run(config(), [], "Weather in Atlantis?")?
         assert result_of(out.added[2]) == ("no station in Atlantis", true)
-        assert result_of(out.added[4]) == ("unknown tool teleport", true)
+        assert result_of(out.added[4]) == ("There is no tool named teleport.", true)
         assert out.text == "Sorry."
     }
 }

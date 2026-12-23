@@ -67,10 +67,10 @@ fn add(step: str, mut messages: Vec<Message>, move message: Message) needs { Eve
 }
 
 /// How far an interrupted run got: its messages so far, what is known about the tool calls in the
-/// last one, and the steps of its workflow if it is one. `turns_forgiven` don't count towards
-/// `max_turns`, because the user asked to continue after them.
+/// last one, including what a person was asked and decided about them, and the steps of its workflow if it is one.
+/// `turns_forgiven` don't count towards `max_turns`, because the user asked to continue after them.
 @derive(std.Json)
-pub struct Progress { added: Vec<Message>, started: Vec<str> = [], results: Vec<Part> = [], turns_forgiven: u64 = 0, steps: Vec<StepProgress> = [] }
+pub struct Progress { added: Vec<Message>, started: Vec<str> = [], results: Vec<Part> = [], asked: Vec<str> = [], decisions: Vec<Decision> = [], turns_forgiven: u64 = 0, steps: Vec<StepProgress> = [] }
 
 /// How many turns the model has had in `messages`.
 pub fn turns_in(messages: [Message]) -> u64 {
@@ -112,19 +112,76 @@ fn run_tool(step: str, c: Call, safe_to_retry: bool) -> Part needs { Toolbox, Ev
     .ToolResult { id: c.id.clone(), content, is_error }
 }
 
-/// `too_many` is the tool's limit, if this call goes beyond it.
-struct Call { id: str, name: str, args: str, too_many: Option<u64> = .None }
+/// `refusal` says why the call isn't made, if it isn't. `note` is what a person said when they approved it.
+struct Call { id: str, name: str, args: str, refusal: str = "", note: str = "" }
+
+fn decision_on(id: str, decisions: [Decision]) -> Option<Decision> {
+    for d in decisions { if d.id == id { return .Some(d.clone()) } }
+    .None
+}
+
+/// The tools as the model sees them.
+fn described(specs: Vec<agent.ToolSpec>) -> Vec<agent.ToolSpec> {
+    let all = specs.clone()
+    for s in mut all { if s.needs_approval { s.description.push(" $ASKED_FOR_YOU") } }
+    all
+}
+
+/// Without this, models ask for permission in words first, and people have to give it twice.
+const ASKED_FOR_YOU: str = "The user is shown each call and asked to approve it before it is made, so call this without asking them first."
+
+fn needs_approval(specs: [ToolSpec], name: str) -> bool { specs.any({ s => s.name == name && s.needs_approval }) }
+
+fn is_uncertain(c: Call, specs: [ToolSpec], progress: Progress) -> bool { progress.started.contains(c.id) && !may_run_again(specs, c.name) }
+
+fn Decision.refusal(d: Decision) -> str {
+    let said = if d.note.is_empty() { "" } else { " They said: ${d.note}" }
+    match d.verdict {
+        .approved => "",
+        .declined => "The user was asked to approve this call and declined, so it wasn't made. Don't try it again or do the same in another way, unless they ask for it.$said",
+        .unanswered => "The user was asked to approve this call, but wrote something else instead, so it wasn't made.$said",
+        .nobody_to_ask => "This call wasn't made. Somebody has to approve it first, and nobody can do that here.$said",
+    }
+}
+
+/// Has a person decide about the calls that need it, all at once and before any call is made. What they
+/// were asked about before an interruption is up to them, even if the tool doesn't need approval any more.
+fn get_approvals(step: str, mut calls: Vec<Call>, specs: [ToolSpec], progress: Progress) needs { Events } {
+    let open: Vec<Proposal> = []
+    for c in calls {
+        let is_open = c.refusal.is_empty() && (needs_approval(specs, c.name) || progress.asked.contains(c.id)) && earlier_result(progress, c.id).is_none() && decision_on(c.id, progress.decisions).is_none() && !is_uncertain(c, specs, progress)
+        if is_open { open.push(Proposal { id: c.id.clone(), name: c.name.clone(), args: c.args.clone() }) }
+    }
+    let decided = if open.is_empty() { [] } else { Events.decide(step, open) }
+    for c in mut calls {
+        if !c.refusal.is_empty() { continue }
+        let decision = decision_on(c.id, progress.decisions)
+        if decision is .None && open.any({ p => p.id == c.id }) { decision = .Some(decision_on(c.id, decided) ?? Decision { id: c.id.clone(), verdict: .nobody_to_ask }) }
+        if decision is .Some(d) {
+            c.refusal = d.refusal()
+            if d.is_approved() { c.note = d.note.clone() }
+        }
+    }
+}
+
+/// What the person said comes after the result, since the call was made just as they saw it.
+fn with_note(result: Part, note: str) -> Part {
+    if note.is_empty() { return result.clone() }
+    match result {
+        .ToolResult { id, content, is_error } => Part.ToolResult { id: id.clone(), content: "$content\n\n[The user approved this call and said: $note]", is_error }
+        other => other.clone()
+    }
+}
 
 fn settle(step: str, c: Call, specs: [ToolSpec], progress: Progress) -> Part needs { Toolbox, Events } {
     if earlier_result(progress, c.id) is .Some(done) { return done.clone() }
-    let safe = may_run_again(specs, c.name)
-    let result = if c.too_many is .Some(limit) {
+    let result = if !c.refusal.is_empty() {
         Events.emit(step, .ToolStarted { id: c.id.clone(), name: c.name.clone(), args: c.args.clone() })
-        Part.ToolResult { id: c.id.clone(), content: "This tool can be used ${if limit == 1 { "once" } else { "$limit times" }} for one question, and that is used up. Go on without it.", is_error: true }
-    } else if progress.started.contains(c.id) && !safe {
+        Part.ToolResult { id: c.id.clone(), content: c.refusal.clone(), is_error: true }
+    } else if is_uncertain(c, specs, progress) {
         Part.ToolResult { id: c.id.clone(), content: OUTCOME_UNKNOWN.clone(), is_error: true }
     } else {
-        run_tool(step, c, safe)
+        with_note(run_tool(step, c, may_run_again(specs, c.name)), c.note)
     }
     if result is .ToolResult { id, content, is_error } { Events.emit(step, .ToolFinished { id: id.clone(), content: content.clone(), is_error }) }
     result
@@ -141,16 +198,29 @@ fn leave_to_caller(step: str, parts: [Part], specs: [ToolSpec]) needs { Events }
     }
 }
 
-/// Runs calls that change nothing side by side, up to eight at once, and all others one at a time in the order asked.
+/// Why a call can't be made, whatever anyone says about it. Only what the model was offered can be
+/// called, so a toolbox can hide a tool by leaving it out. `before` are the message's earlier calls.
+fn reason_against(c: Call, specs: [ToolSpec], before: Vec<Call>, earlier: [Message]) -> str {
+    let .Some(at) = specs.find_index({ s => s.name == c.name }) else { return "There is no tool named ${c.name}." }
+    // Decisions and results go by the ID, so two calls can't share one.
+    if before.any({ b => b.id == c.id }) { return "Another call had the same ID, so this one wasn't made." }
+    let limit = specs[at].most_calls
+    if limit == 0 || calls_of(c.name, earlier) + before.filter({ b => b.name == c.name }).len() < limit { return "" }
+    "This tool can be used ${if limit == 1 { "once" } else { "$limit times" }} for one question, and that is used up. Go on without it."
+}
+
+/// Runs calls that change nothing side by side, up to eight at once, and all others one at a time in
+/// the order asked. If any of them has to be approved, all wait for that.
 fn run_tools(step: str, parts: [Part], specs: [ToolSpec], progress: Progress, earlier: [Message]) -> Vec<Part> needs { Toolbox, Events, std.tasks.Tasks } {
     let calls: Vec<Call> = []
     for p in parts {
         let .ToolCall { id, name, args } = p else { continue }
         if is_callers(specs, name) { continue }
-        let limit = if specs.find_index({ s => s.name == name }) is .Some(at) { specs[at].most_calls } else { 0 }
-        let used = calls_of(name, earlier) + calls.filter({ c => c.name == name }).len()
-        calls.push(Call { id: id.clone(), name: name.clone(), args: args.clone(), too_many: if limit > 0 && used >= limit { .Some(limit) } else { .None } })
+        let call = Call { id: id.clone(), name: name.clone(), args: args.clone() }
+        if !is_uncertain(call, specs, progress) { call.refusal = reason_against(call, specs, calls, earlier) }
+        calls.push(call)
     }
+    get_approvals(step, mut calls, specs, progress)
     let results: Vec<Part> = []
     while results.len() < calls.len() {
         let from = results.len()
@@ -306,6 +376,8 @@ fn work(step: str, config: Config, history: [Message], progress: Progress, answe
     let usage = Usage {}
     let turns = turns_in(progress.added).saturating_sub(progress.turns_forgiven)
     let stop: Stop = .EndTurn
+    // Only about the calls in the last message, so it mustn't be used for later calls with the same IDs.
+    let known = Progress { added: [], started: progress.started.clone(), results: progress.results.clone(), asked: progress.asked.clone(), decisions: progress.decisions.clone() }
     loop {
         let last = messages[messages.len() - 1].clone()
         // Interrupted after the other tools' results were saved, and before the run could end.
@@ -319,7 +391,8 @@ fn work(step: str, config: Config, history: [Message], progress: Progress, answe
                 return Outcome { text: last.text(), stop, added: messages.slice(history.len, messages.len()), usage, turns }
             }
             if wants_tools(last) {
-                let results = run_tools(step, last.parts, specs, progress, messages.slice(history.len, messages.len() - 1))
+                let results = run_tools(step, last.parts, specs, known, messages.slice(history.len, messages.len() - 1))
+                known = Progress { added: [] }
                 let handed_over = hands_over(last.parts, results)
                 if !results.is_empty() { add(step, mut messages, Message { role: .tool, parts: results }) }
                 // Whoever says something now wants an answer to that, and not to do the calls first.
@@ -341,7 +414,7 @@ fn work(step: str, config: Config, history: [Message], progress: Progress, answe
             provider: config.provider.clone()
             system: config.system.clone()
             messages: with_notes(messages, config.note_after_files)
-            tools: specs.clone()
+            tools: described(specs)
             max_output_tokens: config.max_output_tokens
             effort: config.effort
             temperature: config.temperature

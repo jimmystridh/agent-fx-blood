@@ -64,6 +64,7 @@ layer Interrupting(move words: Vec<str>): agent.Events {
         let next = std.sync.Shared.with_mutex(left, { mut l => l.pop() ?? "" })
         if next.is_empty() { [] } else { [agent.Message.user(next)] }
     }
+    fn decide(step: str, proposals: Vec<agent.Proposal>) -> Vec<agent.Decision> { agent.nobody_approves(proposals) }
 }
 
 test "what the user adds is heard between turns and before the end" {
