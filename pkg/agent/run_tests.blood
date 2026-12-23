@@ -86,6 +86,20 @@ test "history is sent but not returned as new" {
     }
 }
 
+test "a note after files is told to the model but not kept" {
+    let picture: agent.Part = .File { id: "1", name: "a.png", media_type: "image/png", data: "AAAA" }
+    let note: agent.Part = .Text { text: "\n\nBe brief." }
+    let asked = agent.Message.user_with([picture.clone()], "What is it?")
+    let only_a_file = agent.Message.user_with([picture.clone()], "")
+    provide { Tools, agent.Events.Ignore, agent.Model.Script([.say("A cat.")]) } {
+        let outcome = agent.resume(agent.Config { model: "m", note_after_files: "Be brief." }, [only_a_file.clone(), agent.Message.user("hi")], agent.Progress { added: [asked.clone()] })?
+        let sent = agent.Script.requests()[0].messages
+        assert sent[2].parts.len() == 3 && sent[2].parts[2] == note
+        assert sent[0] == only_a_file && sent[1] == agent.Message.user("hi")
+        assert outcome.added[0] == asked
+    }
+}
+
 test "a failing or unknown tool is reported to the model, and the run goes on" {
     provide { Tools, agent.Events.Ignore, agent.Model.Script([
         .use_tool("1", "current", r#"{"city":"Atlantis"}"#),

@@ -16,6 +16,9 @@ pub struct Config {
     shorten_above: u64 = 100000
     /// Sent along with every question that a step of a workflow asks. See [[ask]].
     files: Vec<Part> = []
+    /// Told to the model after the user's words in every message with files, where it follows an
+    /// instruction best. It isn't kept in the conversation.
+    note_after_files: str = ""
 }
 
 @derive(Eq, Show)
@@ -128,6 +131,17 @@ fn listen(step: str, mut messages: Vec<Message>) -> bool needs { Events } {
     !heard.is_empty()
 }
 
+fn with_notes(messages: [Message], note: str) -> Vec<Message> {
+    let out: Vec<Message> = []
+    for m in messages {
+        let told = m.clone()
+        let has_files = m.role is .user && m.parts.any({ p => p is .File { .. } })
+        if has_files && !note.is_empty() && !m.text().is_empty() { told.parts.push(.Text { text: "\n\n$note" }) }
+        out.push(told)
+    }
+    out
+}
+
 fn wants_tools(m: Message) -> bool { m.parts.any({ p => p is .ToolCall { .. } }) }
 
 /// Answers `input`, calling tools until the model has nothing more to ask for.
@@ -176,7 +190,7 @@ fn work(step: str, config: Config, history: [Message], progress: Progress, answe
             model: config.model.clone()
             provider: config.provider.clone()
             system: config.system.clone()
-            messages: messages.clone()
+            messages: with_notes(messages, config.note_after_files)
             tools: specs.clone()
             max_output_tokens: config.max_output_tokens
             effort: config.effort
