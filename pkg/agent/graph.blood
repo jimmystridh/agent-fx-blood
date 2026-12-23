@@ -74,6 +74,7 @@ pub fn Graph.problem(g: Graph) -> Option<str> {
         if n.is_empty() || n.contains("/") { return .Some("\"$n\" can't be the name of a node") }
         if !reached.contains(n) { return .Some("nothing leads to $n") }
     }
+    if g.joins.contains(g.start) { return .Some("${g.start} is the start, so it can't wait for others") }
     for n in g.joins {
         if !g.edges.any({ e => e.to == n }) { return .Some("nothing leads to $n, which waits for all before it") }
         if g.edges.any({ e => e.to == n && !e.when.is_empty() }) { return .Some("$n waits for all before it, so a way to it can't depend on a choice") }
@@ -104,7 +105,8 @@ pub fn Graph.mermaid(g: Graph) -> str {
 struct Parcel { edge: u64, to: str, text: str }
 
 /// Runs a graph, and returns what came out where it ended. In each round, every node with a message
-/// works at the same time as the others, and what they send arrives in the next round.
+/// works at the same time as the others, and what they send arrives in the next round. It fails if a
+/// node is left waiting for a message that nobody can send any more.
 pub fn run_graph(g: Graph, input: str) -> Vec<Output> needs { Nodes, std.tasks.Tasks } fails { RunError } {
     if g.problem() is .Some(why) { fail .BadGraph { why } }
     let visited: std.Map<str, u64> = std.Map.new()
@@ -130,6 +132,7 @@ pub fn run_graph(g: Graph, input: str) -> Vec<Output> needs { Nodes, std.tasks.T
             if !went { outputs.push(Output { node: visits[i].node.clone(), text: s.text.clone() }) }
         }
     }
+    if parcels.get_view(0) is .Some(p) { fail .BadGraph { why: "${p.to} waits for all before it, and one of them never sent it anything" } }
     outputs
 }
 

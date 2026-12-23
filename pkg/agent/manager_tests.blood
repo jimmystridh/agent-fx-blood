@@ -50,3 +50,12 @@ test "the rounds and the work in each are limited" {
         assert managed([plan(many), review(false, true, many)], agent.ManagerLimits { most_rounds: 2, most_at_once: 2 })? == "Ann did a, Ann did b, Ann did a, Ann did b"
     }
 }
+
+test "two teams can work in one run, and nobody is called like a step" {
+    provide { std.tasks.PoolTasks, agent.Events.Ignore, agent.Toolbox.Empty, agent.Steps.Of(agent.Progress { added: [] }), agent.Crew.Echo, agent.Model.Script([plan(job("Ann", "a")), review(true, true, ""), plan(job("Ann", "b")), review(true, true, "")]) } {
+        let m = agent.Config { model: "m" }
+        assert agent.manage(m, "Why?", TEAM)?.len() == 1
+        assert agent.manage(m, "Why?", TEAM, agent.ManagerLimits {}, "again/")?[0].text.contains("Ann did b")
+        assert (try agent.manage(m, "Why?", [agent.Colleague { name: "review", about: "reviews" }], agent.ManagerLimits {}, "third/")) == .Err(.RepeatedStep { step: "review" })
+    }
+}

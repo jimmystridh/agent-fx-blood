@@ -54,22 +54,26 @@ fn team_of(colleagues: Vec<Colleague>) -> str {
 ///
 /// Returns the reports. The answer is up to the caller, who usually passes them to [[resume]] as
 /// [[minutes]].
-pub fn manage(config: Config, question: str, colleagues: Vec<Colleague>, limits: ManagerLimits = ManagerLimits {}) -> Vec<Remark>
+///
+/// Its steps are called `plan/1`, `review/1` and by the colleagues' names. `prefix` comes before each,
+/// for runs in which more than one team works.
+pub fn manage(config: Config, question: str, colleagues: Vec<Colleague>, limits: ManagerLimits = ManagerLimits {}, prefix: str = "") -> Vec<Remark>
     needs { Model, Toolbox, Events, Steps, Crew, std.tasks.Tasks } fails { RunError }
 {
+    for c in colleagues { if c.name == "plan" || c.name == "review" { fail .RepeatedStep { step: c.name.clone() } } }
     let manager = config.clone()
     manager.system = "$MANAGING\n\n${team_of(colleagues)}${if config.system.is_empty() { "" } else { "\n\n${config.system}" }}"
     let reports: Vec<Remark> = []
     let plans: u64 = 1
     let stalls: u64 = 0
-    let plan: Plan = ask_for("plan/1", manager, "Plan how to answer this:\n\n$question")?
+    let plan: Plan = ask_for("${prefix}plan/1", manager, "Plan how to answer this:\n\n$question")?
     let next = plan.assignments.clone()
     for round in 1..=limits.most_rounds {
-        let done = work_side_by_side(next, colleagues, reports.len(), limits.most_at_once)
+        let done = work_side_by_side(next, colleagues, "$prefix", reports.len(), limits.most_at_once)
         for r in done { reports.push(r.clone()) }
         if round == limits.most_rounds { break }
         let so_far = "${minutes(question, reports)}\n\n[Your plan was: ${std.text.join(plan.steps, "; ")}]"
-        let review: Review = ask_for("review/$round", manager, "$so_far\n\n[Review the reports. ${limits.most_rounds - round} rounds of work are left.]")?
+        let review: Review = ask_for("${prefix}review/$round", manager, "$so_far\n\n[Review the reports. ${limits.most_rounds - round} rounds of work are left.]")?
         if review.is_done { break }
         stalls = if review.is_progress && !done.is_empty() { 0 } else { stalls + 1 }
         next = review.assignments.clone()
@@ -77,7 +81,7 @@ pub fn manage(config: Config, question: str, colleagues: Vec<Colleague>, limits:
             if plans == limits.most_plans { break }
             plans += 1
             stalls = 0
-            plan = ask_for("plan/$plans", manager, "$so_far\n\n[The work got stuck: ${review.state} Find out why, and make a new plan that avoids it.]")?
+            plan = ask_for("${prefix}plan/$plans", manager, "$so_far\n\n[The work got stuck: ${review.state} Find out why, and make a new plan that avoids it.]")?
             next = plan.assignments.clone()
         }
     }
@@ -85,10 +89,10 @@ pub fn manage(config: Config, question: str, colleagues: Vec<Colleague>, limits:
 }
 
 /// A colleague who fails is a report too, so that the manager can find another way.
-fn work_side_by_side(all: Vec<Assignment>, colleagues: Vec<Colleague>, before: u64, most: u64) -> Vec<Remark> needs { Crew, std.tasks.Tasks } {
+fn work_side_by_side(all: Vec<Assignment>, colleagues: Vec<Colleague>, prefix: str, before: u64, most: u64) -> Vec<Remark> needs { Crew, std.tasks.Tasks } {
     let now = all.filter({ a => colleagues.any({ c => c.name == a.who }) })
     let count = std.num.min(now.len(), most)
-    let done = std.tasks.for_n_bounded(count, 8, { i => try Crew.work("${now[i].who}/${before + i + 1}", now[i].who, now[i].task) })
+    let done = std.tasks.for_n_bounded(count, 8, { i => try Crew.work("$prefix${now[i].who}/${before + i + 1}", now[i].who, now[i].task) })
     let reports: Vec<Remark> = []
     for i in 0..count {
         let text = match done[i] { .Ok(text) => text.clone(), .Err(_) => "[This couldn't be done.]" }

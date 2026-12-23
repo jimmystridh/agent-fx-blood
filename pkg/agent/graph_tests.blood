@@ -79,7 +79,7 @@ test "a graph that can't work is refused before it starts" {
     assert agent.Graph { start: "a", edges: [way("a", "b/c")] }.problem() == .Some("\"b/c\" can't be the name of a node")
     assert agent.Graph { start: "a", edges: [way("a", "b"), way("a", "b")] }.problem() == .Some("there are two of the same way from a to b")
     assert agent.Graph { start: "a", edges: [way("a", "b", "yes")], joins: ["b"] }.problem() == .Some("b waits for all before it, so a way to it can't depend on a choice")
-    assert agent.Graph { start: "a", edges: [], joins: ["a"] }.problem() == .Some("nothing leads to a, which waits for all before it")
+    assert agent.Graph { start: "a", edges: [way("a", "b"), way("b", "a", "again")], joins: ["a"] }.problem() == .Some("a is the start, so it can't wait for others")
 }
 
 test "a graph can be drawn" {
@@ -88,4 +88,11 @@ test "a graph can be drawn" {
     g.edges.push(way("draft", "file \"it\""))
     g.joins = ["file \"it\""]
     assert g.mermaid() == "flowchart TD\n  n0([\"draft\"])\n  n1[\"check\"]\n  n2[\"send\"]\n  n3{{\"file &quot;it&quot;\"}}\n  n0 --> n1\n  n1 -->|\"again\"| n0\n  n1 -->|\"good\"| n2\n  n2 --> n3\n  n0 --> n3\n"
+}
+
+test "a node that waits for one that never works is a mistake" {
+    let g = agent.Graph { start: "a", edges: [way("a", "b", "never"), way("a", "c"), way("b", "d"), way("c", "d")], joins: ["d"] }
+    provide { std.tasks.PoolTasks, agent.Events.Record, agent.Steps.Of(agent.Progress { added: [] }), agent.Nodes.Trail } {
+        assert (try agent.run_graph(g, "x")) == .Err(.BadGraph { why: "d waits for all before it, and one of them never sent it anything" })
+    }
 }
