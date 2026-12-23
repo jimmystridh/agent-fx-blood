@@ -38,7 +38,7 @@ const MOST_FILE_BYTES: i64 = 18000000
 /// Of all messages in a conversation. The server reads them all for each question.
 const MOST_TEXT_BYTES: i64 = 16000000
 
-const PAGE_POLICY: str = "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'"
+const PAGE_POLICY: str = "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'"
 /// Google's search suggestions bring their own styles, and links that open in a new tab. They can
 /// do nothing else.
 const SUGGESTIONS_POLICY: str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'self'"
@@ -173,8 +173,20 @@ fn kind_of(bytes: [u8], claimed: str) -> Option<str> {
     if starts_with(bytes, ['G', 'I', 'F', '8']) { return .Some("image/gif") }
     if starts_with(bytes, ['R', 'I', 'F', 'F']) && bytes.len > 12 && bytes[8..12] == ['W', 'E', 'B', 'P'] { return .Some("image/webp") }
     if starts_with(bytes, ['%', 'P', 'D', 'F', '-']) { return .Some("application/pdf") }
+    if sound_kind(bytes, claimed) is .Some(kind) { return .Some(kind.clone()) }
     let text: Option<str> = try std.text.from_utf8_slice(bytes)
     if text is .Some(t) && !t.is_empty() && !t.contains("\0") { .Some(if claimed.starts_with("text/") { claimed.clone() } else { "text/plain" }) } else { .None }
+}
+
+/// Some recordings are in containers that are also used for films, so for those the claim counts.
+fn sound_kind(bytes: [u8], claimed: str) -> Option<str> {
+    if starts_with(bytes, ['R', 'I', 'F', 'F']) && bytes.len > 12 && bytes[8..12] == ['W', 'A', 'V', 'E'] { return .Some("audio/wav") }
+    if starts_with(bytes, ['I', 'D', '3']) || (bytes.len > 2 && bytes[0] == 0xFF && (bytes[1] == 0xFB || bytes[1] == 0xF3 || bytes[1] == 0xF2)) { return .Some("audio/mpeg") }
+    if starts_with(bytes, ['O', 'g', 'g', 'S']) { return .Some("audio/ogg") }
+    if starts_with(bytes, ['f', 'L', 'a', 'C']) { return .Some("audio/flac") }
+    if bytes.len > 12 && bytes[4..8] == ['f', 't', 'y', 'p'] && (bytes[8..11] == ['M', '4', 'A'] || claimed.starts_with("audio/")) { return .Some("audio/mp4") }
+    if starts_with(bytes, [0x1A, 0x45, 0xDF, 0xA3]) && claimed.starts_with("audio/") { return .Some("audio/webm") }
+    .None
 }
 
 const LONGEST_NAME: u64 = 200
@@ -187,7 +199,7 @@ fn accepted(file: NewFile) -> agent.Part needs { std.sys.Random } fails { sql.Er
     if name.len() > LONGEST_NAME { name = name[0..name.floor_char_boundary(LONGEST_NAME)].clone() }
     let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(file.data), .Standard)
     let kind: Option<str> = if bytes is .Some(b) { kind_of(b, file.media_type) } else { .None }
-    let .Some(media_type) = kind else { fail Unacceptable { why: "$name isn't a picture, PDF or text file that can be read." } }
+    let .Some(media_type) = kind else { fail Unacceptable { why: "$name isn't a picture, PDF, recording or text file that can be used." } }
     .File { id: new_id()?, name, media_type, data: file.data.clone() }
 }
 
@@ -331,7 +343,7 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
             let wanted = std.json.decode<NewFile>(text) catch { std.json.Bad { .. } => return problem(400, "bad_request", "Send a name, a media type and the data.") }
             let file = accepted(wanted) catch { Unacceptable { why } => return problem(400, "bad_file", why), _ => ? }
             let .File { id: document, name, media_type, .. } = file else { return problem(400, "bad_file", "Send a file.") }
-            if media_type.starts_with("image/") { return problem(400, "bad_file", "Add PDFs and text files here. Pictures can be sent with a question.") }
+            if media_type.starts_with("image/") { return problem(400, "bad_file", "Add PDFs, recordings and text files here. Pictures can be sent with a question.") }
             let is_text = media_type.starts_with("text/")
             if is_text && wanted.data.len() / 4 * 3 > LONGEST_TEXT_DOCUMENT { return problem(400, "bad_file", "A text file can be 3 MB here, which is more than a thousand pages. Split it into parts.") }
             if !add_document(document, caller.id, name)? { return problem(409, "full", "You have $MOST_DOCUMENTS documents, and that's the most. Delete some first.") }

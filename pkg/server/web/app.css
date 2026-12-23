@@ -64,6 +64,11 @@ main { position: relative; display: grid; grid-template-rows: minmax(0, 1fr) aut
 .file { display: inline-block; max-width: 16rem; padding: .3rem .7rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--raised); font-size: .85rem; color: inherit; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file:hover { border-color: var(--vein); }
 .file:has(img) { padding: 0; }
+.file:has(audio) { display: flex; flex-direction: column; gap: .3rem; max-width: 20rem; padding: .5rem .7rem; }
+.file audio { width: 17rem; max-width: 100%; height: 2.2rem; }
+.drawn { margin: 0 0 1rem; }
+.drawn .file { max-width: min(100%, 40rem); background: #fff; }
+.drawn .file img { max-height: 32rem; }
 .file img { display: block; max-width: 100%; max-height: 9rem; }
 .asked ~ .waiting > .asked { opacity: .55; }
 .sources { margin: -.2rem 0 .9rem; font-size: .8rem; color: var(--quiet); overflow-wrap: anywhere; }

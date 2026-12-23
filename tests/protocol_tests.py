@@ -113,7 +113,7 @@ async def mcp_offers_the_agents_as_tools(s, http):
     for mode in ("auto", "legacy"):
         async with McpClient(f"{url(s)}/mcp", mode=mode) as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert list(tools) == ["ask_trouble", "ask_flow", "ask_brief"] and tools["ask_trouble"].input_schema["required"] == ["question"]
+            assert list(tools) == ["ask_trouble", "ask_artist", "ask_flow", "ask_brief"] and tools["ask_trouble"].input_schema["required"] == ["question"]
             heard = []
             async def progress(done, total, what): heard.append(what)
             one = await client.call_tool("ask_trouble", {"question": 'tools [["whoami", {}]]'}, progress_callback=progress)

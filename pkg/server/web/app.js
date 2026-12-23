@@ -223,6 +223,7 @@ async function smaller(file) {
 const sendable = async file => ({ name: file.name || "file", media_type: file.type || "text/plain", data: await base64(file) });
 
 function shownFile({ name, media_type, address }) {
+  if (media_type.startsWith("audio/")) return make("div", "file", name, Object.assign(make("audio"), { src: address, controls: true, preload: "metadata" }));
   const node = make("a", "file", media_type.startsWith("image/") ? Object.assign(make("img"), { src: address, alt: name }) : name);
   node.href = address;
   node.target = "_blank";
@@ -256,6 +257,28 @@ function row(kind, name, what) {
   return node;
 }
 
+/** What the model was thinking last: its summaries put a title in bold above each part. */
+const lastThought = text => ([...text.matchAll(/^\s*(?:\*\*|#+ )(.+?)(?:\*\*)?\s*$/gm)].at(-1)?.[1] ?? text.trim().split("\n").at(-1)).slice(0, 160);
+
+function thoughtRow(text) {
+  const node = row("note", "Thought", lastThought(text));
+  node.append(make("div", "said text", ...markdown(withMarks(text))));
+  node.settle(false, "");
+  return node;
+}
+
+function codeRow({ code, output, failed }) {
+  const lines = output.trim().split("\n"), purpose = /^\s*# *(.+)$/m.exec(code)?.[1];
+  const node = row("tool", "ran code", failed ? lines.at(-1) : lines[0] || purpose || code.trim().split("\n")[0]);
+  node.append(make("pre", "", code.trim()));
+  if (output.trim()) node.append(make("pre", "", output.trim()));
+  node.settle(failed, failed ? "failed" : "");
+  return node;
+}
+
+const behindOf = message => message.parts.flatMap(p => p.Thought ? [thoughtRow(p.Thought.text)] : p.Code ? [codeRow(p.Code)] : []);
+const drawnIn = message => make("div", "drawn", ...partsOf(message, "File").map(f => shownFile({ ...f, address: `/v1/files/${f.id}` })));
+
 class Answer {
   constructor(agent) {
     this.agent = agent;
@@ -272,8 +295,8 @@ class Answer {
   }
 
   // Text without an ID isn't saved yet. After a lost connection it is sent again, so it is dropped.
-  forget() { this.block?.remove(); this.block = null; this.text = this.saved = ""; }
-  dropUnsaved() { this.text = this.saved; if (this.block) this.show(); }
+  forget() { this.block?.remove(); this.block = null; this.text = this.saved = ""; this.stopThinking(); }
+  dropUnsaved() { this.stopThinking(); this.text = this.saved; if (this.block) this.show(); }
 
   put(node) { this.waiting.before(node); return node; }
 
@@ -308,9 +331,29 @@ class Answer {
     if (sources.suggestions) this.suggestions = (this.suggestions ?? 0) + 1;
   }
 
+  /** Where tools and steps go: below what was said before, but above what is being written now. */
   work() {
-    const last = this.waiting.previousElementSibling;
-    return last?.classList.contains("work") ? last : this.put(make("div", "work"));
+    const next = this.block ?? this.waiting, last = next.previousElementSibling;
+    if (last?.classList.contains("work")) return last;
+    const node = make("div", "work");
+    next.before(node);
+    return node;
+  }
+
+  think(text) {
+    this.thinking ??= { text: "", node: this.work().appendChild(row("note", "Thinking", "")), said: make("div", "said text") };
+    const { node, said } = this.thinking;
+    this.thinking.text += text;
+    node.querySelector(".what").textContent = lastThought(this.thinking.text);
+    said.replaceChildren(...markdown(withMarks(this.thinking.text)));
+    node.append(said);
+  }
+
+  stopThinking() {
+    const node = this.thinking?.node, was = { open: Boolean(node?.open) };
+    if (node && !node.nextSibling && !node.previousSibling) node.parentNode.remove(); else node?.remove();
+    this.thinking = null;
+    return was;
   }
 
   show() {
@@ -358,6 +401,7 @@ class Answer {
   take({ type, data, id }) {
     if (type.startsWith("step.")) return this.takeStep(type.slice(5), data);
     switch (type) {
+      case "thought.delta": this.think(data.text); break;
       case "text.delta": this.text += data.text; if (id) this.saved = this.text; this.show(); break;
       case "text.saved": this.saved = this.text; break;
       case "turn.restarted": this.forget(); break;
@@ -367,7 +411,8 @@ class Answer {
       case "message":
         if (data.role === "user") this.heard(data);
         if (data.role === "assistant") {
-          const text = textOf(data), [sources] = partsOf(data, "Sources");
+          const text = textOf(data), [sources] = partsOf(data, "Sources"), { open } = this.stopThinking(), behind = behindOf(data);
+          if (behind.length) { if (open) behind[0].open = true; this.work().append(...behind); }
           if (text) {
             this.whole = text;
             const block = this.block ?? this.put(make("div", "text"));
@@ -375,6 +420,7 @@ class Answer {
             this.block = null;
             if (sources) this.cite(sources, block);
           }
+          if (partsOf(data, "File").length) this.put(drawnIn(data));
           this.forget();
         }
         break;
@@ -404,6 +450,8 @@ class Answer {
       case "message": {
         const text = textOf(data);
         if (data.role === "user" && !step.asked) { step.asked = text; step.node.querySelector(".what").textContent = text; }
+        if (data.role === "assistant") step.inner.append(...behindOf(data));
+        if (data.role === "assistant" && partsOf(data, "File").length) step.inner.after(drawnIn(data));
         if (data.role === "assistant" && text && !/^\s*[{[]/.test(text)) { step.said = true; step.inner.after(make("div", "said text", ...markdown(withMarks(text)))); }
       }
     }

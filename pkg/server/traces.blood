@@ -152,7 +152,7 @@ fn RunTrace.saw(mut t: RunTrace, step: str, event: agent.Event, now: u64) {
         .StepStarted { step: begun } => { let _ = t.branch(begun, now) }
         .StepFinished { step: done, .. } => { let which = t.branch(done, now); t.end_step(which, "", now) }
         .StepFailed { step: failed } => { let which = t.branch(failed, now); t.end_step(which, "failed", now) }
-        .MessageAdded { .. } | .HistoryShortened { .. } => {}
+        .ThoughtDelta { .. } | .MessageAdded { .. } | .HistoryShortened { .. } => {}
     }
 }
 

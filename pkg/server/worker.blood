@@ -47,6 +47,23 @@ pub shareable service Server { fn ask(ask: Ask) -> Told }
 /// For agents that run outside the server. Nothing can be remembered or searched.
 pub layer Server.Absent: Server { fn ask(ask: Ask) -> Told { Told { problem: "That isn't available here." } } }
 
+/// How much of a line the pictures an agent made may take up. See [[Limits]].
+const MOST_PICTURE_BYTES: u64 = 700000
+
+/// Leaves out the pictures there is no room for.
+fn with_small_pictures(m: agent.Message) -> agent.Message {
+    let room = MOST_PICTURE_BYTES
+    let parts: Vec<agent.Part> = []
+    for p in m.parts {
+        if p is .File { data, .. } {
+            if data.len() > room { continue }
+            room -= data.len()
+        }
+        parts.push(p.clone())
+    }
+    agent.Message { role: m.role, parts }
+}
+
 fn say(line: Line) needs { std.sys.Stdio } {
     let sent = try std.sys.Stdio.write_out("${std.json.encode(line)}\n")
     if sent.is_err() { stop_without_server(false) }
@@ -60,7 +77,7 @@ pub layer agent.Events.ToServer: agent.Events, Server needs { std.sys.Clock, std
     let said: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
 
     fn emit(step: str, event: agent.Event) {
-        let told = if event is .MessageAdded { message } { agent.Event.MessageAdded { message: without_contents(message) } } else { event.clone() }
+        let told = if event is .MessageAdded { message } { agent.Event.MessageAdded { message: if message.role is .assistant { with_small_pictures(message) } else { without_contents(message) } } } else { event.clone() }
         std.sync.Shared.with_mutex(said, { mut n => { say(.Happened { step: step.clone(), event: told.clone(), at: wall_ns() }); n += 1 } })
     }
     /// Holds the lock while waiting, so the next line on standard input is the answer to this.

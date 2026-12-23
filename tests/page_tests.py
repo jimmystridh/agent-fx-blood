@@ -221,6 +221,23 @@ def files_are_sent_and_shown(page):
     page.wait_for_function("(i => i.complete && i.naturalWidth === 20 && i.src.includes('/v1/files/'))(document.querySelector('.asked img'))")
     same_after_reload(page)
 
+def thoughts_code_and_pictures_are_shown(page):
+    ask(page, "draw", "artist"); finished(page)
+    rows = page.locator(".work > details > summary")
+    assert [r.replace("\n", " ").split() for r in rows.all_inner_texts()] == [["Thought", "Planning"], ["ran", "code", "Draw", "a", "dot"]], rows.all_inner_texts()
+    rows.first.click(); expect(page.locator(".work .said")).to_contain_text("A red dot."); rows.first.click()
+    page.wait_for_function("(i => i.complete && i.naturalWidth === 1 && i.src.includes('/v1/files/'))(document.querySelector('.drawn img'))")
+    order = page.evaluate("[...document.querySelector('.run').children].map(n => n.className.split(' ')[0])")
+    assert order == ["asked", "work", "text", "drawn", "waiting", "foot"], order
+    same_after_reload(page)
+
+def a_recording_can_be_played(page):
+    page.set_input_files("#picker", [file("call.wav", "audio/wav", b"RIFF" + struct.pack("<I", 8036) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 8000, 1, 8) + b"data" + struct.pack("<I", 8000) + b"\x80" * 8000)])
+    page.wait_for_function("() => document.querySelector('#files audio')?.duration === 1")
+    ask(page, "say heard"); finished(page)
+    page.wait_for_function("() => (a => a?.duration === 1 && a.src.includes('/v1/files/'))(document.querySelector('.asked audio'))")
+    same_after_reload(page)
+
 def a_large_picture_is_made_smaller(page):
     page.set_input_files("#picker", [file("large.png", "image/png", picture(3000, 1500))])
     expect(page.locator("#files li")).to_have_count(1)
@@ -236,7 +253,7 @@ def files_can_be_dropped_and_pasted(page):
 
 def unusable_files_come_back_with_the_reason(page):
     page.set_input_files("#picker", [file("odd.bin", "application/octet-stream", b"\0\1\2")])
-    ask(page, "say x"); expect(page.locator(".problem")).to_contain_text("odd.bin isn't a picture, PDF or text file")
+    ask(page, "say x"); expect(page.locator(".problem")).to_contain_text("odd.bin isn't a picture, PDF, recording or text file")
     assert page.input_value("#input") == "say x" and page.locator("#files li").count() == 1 and page.locator(".run").count() == 0
 
 def something_can_be_added_while_it_answers(page):
@@ -309,7 +326,7 @@ def everything_fits_on_a_phone(page):
     page.click("#menu"); expect(page.locator("#side")).to_be_visible()
     page.keyboard.press("Escape"); expect(page.locator("#side")).to_be_hidden()
 
-TESTS = [files_are_sent_and_shown, a_large_picture_is_made_smaller, files_can_be_dropped_and_pasted, unusable_files_come_back_with_the_reason, something_can_be_added_while_it_answers, a_slow_message_is_not_mistaken_for_a_quick_one, what_was_not_read_can_be_sent_again,
+TESTS = [thoughts_code_and_pictures_are_shown, a_recording_can_be_played, files_are_sent_and_shown, a_large_picture_is_made_smaller, files_can_be_dropped_and_pasted, unusable_files_come_back_with_the_reason, something_can_be_added_while_it_answers, a_slow_message_is_not_mistaken_for_a_quick_one, what_was_not_read_can_be_sent_again,
          sources_are_linked_where_they_belong, a_shortened_conversation_says_so, documents_and_facts_can_be_managed, model_text_never_becomes_markup, common_markdown_is_understood, a_tool_call_can_be_opened_and_looks_the_same_after_a_reload, steps_of_a_workflow_are_shown_with_their_results, a_stopped_answer_can_be_continued,
          a_failure_is_explained, a_lost_connection_loses_and_repeats_nothing, problems_are_said_in_plain_words, another_conversation_can_be_opened_while_one_answers, a_long_answer_is_followed_to_its_end, a_long_conversation_can_be_read_from_the_start, deleting_a_conversation_takes_two_clicks,
          shift_enter_makes_a_new_line, everything_fits_on_a_phone]

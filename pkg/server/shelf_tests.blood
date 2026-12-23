@@ -19,6 +19,11 @@ test "files are what their first bytes say" {
     assert agent.server.kind_of(std.bytes.of_str("<svg/>"), "image/svg+xml") == .Some("text/plain")
     assert agent.server.kind_of([0xFF, 0xFE, 0], "text/plain") is .None
     assert agent.server.kind_of([], "text/plain") is .None
+    assert agent.server.kind_of(std.bytes.of_str("RIFF....WAVEfmt "), "text/plain") == .Some("audio/wav")
+    assert agent.server.kind_of(std.bytes.of_str("....ftypM4A ...."), "") == .Some("audio/mp4")
+    assert agent.server.kind_of(std.bytes.of_str("....ftypisom...."), "audio/mp4") == .Some("audio/mp4")
+    assert agent.server.kind_of([0, 0, 0, 1, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0], "video/mp4") is .None
+    assert agent.server.kind_of([0xFF, 0xFB, 0x90, 0], "") == .Some("audio/mpeg")
 }
 
 test "a long first line isn't repeated as a heading" {

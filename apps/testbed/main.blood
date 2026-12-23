@@ -66,6 +66,23 @@ fn flow(history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome 
     }
 }
 
+const RED_DOT: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+
+/// Thinks aloud, runs code and draws, which no stand-in for a provider does. "huge" gets a picture
+/// that is too large to keep, and "repeat" gets the question as the model saw it.
+layer agent.Model.Artist: agent.Model needs { agent.Events } {
+    fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
+        let question = request.messages[request.messages.len() - 1].text()
+        if question.ends_with("repeat") { return agent.Reply { parts: [.Text { text: question }], stop: .EndTurn } }
+        agent.Events.emit(request.step, .ThoughtDelta { text: "**Planning**\n\nA red" })
+        agent.Events.emit(request.step, .ThoughtDelta { text: " dot." })
+        agent.Events.emit(request.step, .TextDelta { text: "Here it is." })
+        let picture: agent.Part = .File { id: "", name: "picture.png", media_type: "image/png", data: if question.contains("huge") { std.text.repeat("AAAA", 250000) } else { RED_DOT } }
+        let code: agent.Part = .Code { language: "python", code: "# Draw a dot\nplt.show()", output: "", failed: false }
+        agent.Reply { parts: [.Thought { text: "**Planning**\n\nA red dot." }, code, picture, .Text { text: "Here it is." }], stop: .EndTurn }
+    }
+}
+
 const PROVIDERS: Vec<str> = ["claude", "claude-direct", "responses", "azure"]
 
 @derive(std.Json, agent.Schema, std.Copy)
@@ -110,12 +127,13 @@ fn Tried.server(t: Tried) -> agent.mcp.Server {
 layer TestAgents(providers_url: str, tried: str): agent.server.Agents
     needs { agent.Model, agent.Events, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, http.HostLookup }
 {
-    fn list() -> Vec<agent.server.AgentInfo> { [agent.server.AgentInfo { name: "trouble", about: "Uses tools that go wrong" }, agent.server.AgentInfo { name: "flow", about: "Plans, looks things up and sums up" }, agent.server.AgentInfo { name: "brief", about: "Shortens what was said before" }] }
+    fn list() -> Vec<agent.server.AgentInfo> { [agent.server.AgentInfo { name: "trouble", about: "Uses tools that go wrong" }, agent.server.AgentInfo { name: "artist", about: "Thinks aloud and draws" }, agent.server.AgentInfo { name: "flow", about: "Plans, looks things up and sums up" }, agent.server.AgentInfo { name: "brief", about: "Shortens what was said before" }] }
     fn run(name: str, caller: agent.server.Caller, history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome fails { agent.RunError } {
         if name == "mcp" {
             let server = std.json.decode<Tried>(tried) catch { std.json.Bad { .. } => fail .UnknownAgent { name: "mcp without MCP_SERVER" } }
             return provide { agent.Toolbox.Empty, agent.Toolbox.Mcp(server.server()) } { agent.resume(agent.Config { model: "mock" }, history, progress)? }
         }
+        if name == "artist" { return provide { agent.Toolbox.Empty, agent.Model.Artist } { agent.resume(agent.Config { model: "mock" }, history, progress)? } }
         if name == agent.server.READER { return provide { agent.Toolbox.Empty } { agent.resume(agent.Config { model: "mock", system: "read" }, history, progress)? } }
         provide { Trouble.Live(caller), agent.server.Memory.OnServer, agent.server.Documents.OnServer, agent.Toolbox.Empty, Trouble.Tools, agent.server.Memory.Tools, agent.server.Documents.Tools } {
             if PROVIDERS.contains(name) { return on_provider(name, providers_url, history, progress)? }

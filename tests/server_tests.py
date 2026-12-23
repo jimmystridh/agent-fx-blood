@@ -540,7 +540,7 @@ def iap_tokens_are_checked(database):
     me = lambda token: s.call("GET", "/v1/me", headers={"x-goog-iap-jwt-assertion": token})
     try:
         with concurrent.futures.ThreadPoolExecutor(8) as pool: answers = list(pool.map(me, tokens["good"][1:]))
-        assert me(tokens["good"][0]) == (200, {"email": "ada@example.com", "agents": [{"name": "trouble", "about": "Uses tools that go wrong"}, {"name": "flow", "about": "Plans, looks things up and sums up"}, {"name": "brief", "about": "Shortens what was said before"}]})
+        assert me(tokens["good"][0]) == (200, {"email": "ada@example.com", "agents": [{"name": "trouble", "about": "Uses tools that go wrong"}, {"name": "artist", "about": "Thinks aloud and draws"}, {"name": "flow", "about": "Plans, looks things up and sums up"}, {"name": "brief", "about": "Shortens what was said before"}]})
         assert all(status == 200 for status, _ in answers), answers
         wrongly = [name for name, token in tokens["bad"].items() if me(token)[0] != 401]
         assert not wrongly, wrongly
@@ -578,6 +578,30 @@ def files_reach_the_model_and_nobody_else(s, database):
     finally: other.kill()
     only_a_file = s.ask("", session, files=[sent("d.png", "image/png", PNG)])
     assert text(only_a_file) == "1 files", text(only_a_file)
+
+def thoughts_code_and_pictures_are_shown_and_saved(s, database):
+    session = s.session()
+    es = s.ask("draw", session, agent="artist")
+    assert "".join(e["data"]["text"] for e in es if e["type"] == "thought.delta") == "**Planning**\n\nA red dot." and not any("id" in e for e in es if e["type"] == "thought.delta"), es
+    parts = {k: v for e in es if e["type"] == "message" and e["data"]["role"] == "assistant" for p in e["data"]["parts"] for k, v in p.items()}
+    assert parts["Thought"]["text"].endswith("A red dot.") and parts["Code"]["code"].endswith("plt.show()"), parts
+    picture = parts["File"]
+    assert picture["id"] and picture["data"] == "", picture
+    reply = s.open("GET", f"/v1/files/{picture['id']}")
+    assert reply.headers["Content-Type"] == "image/png" and reply.read().startswith(b"\x89PNG")
+    seen = [e["data"]["parts"] for e in s.ask("repeat", session, agent="artist") if e["type"] == "message"][-1][0]["Text"]["text"]
+    assert "the user was shown a picture" in seen and "plt.show()" in seen and seen.endswith("repeat"), seen
+    huge = [p for e in s.ask("huge", session, agent="artist") if e["type"] == "message" for p in e["data"]["parts"]]
+    assert any("Code" in p for p in huge) and not any("File" in p for p in huge), str(huge)[:600]
+    after = [e["data"]["parts"] for e in s.ask("say after", session) if e["type"] == "message"]
+    assert after and "drawn with this code" in json.dumps(conversation("say after")), conversation("say after")
+    assert s.call("DELETE", f"/v1/sessions/{session}")[0] == 204 and psql(f"SELECT count(*) FROM files WHERE id = '{picture['id']}'", database) == "0"
+
+def recordings_reach_the_model(s):
+    wave = b"RIFF\x24\0\0\0WAVEfmt " + b"\0" * 24
+    es = s.ask("say listen", files=[sent("call.wav", "audio/x-wav", wave)])
+    assert es[0]["data"]["parts"][0]["File"]["media_type"] == "audio/wav", es[0]
+    assert asked("say listen")[-1]["content"][0] == {"type": "input_audio", "input_audio": {"data": base64.b64encode(wave).decode(), "format": "wav"}}
 
 def unusable_files_are_refused(s):
     session = s.session()
@@ -784,7 +808,7 @@ def search_suggestions_get_a_page_of_their_own(s, database):
     assert reply.status == 200 and ".chip" in page and "sandbox" in reply.headers["Content-Security-Policy"] and "script-src" not in reply.headers["Content-Security-Policy"]
     assert "chip" not in json.dumps([e["data"] for e in s.follow(run)])
 
-SHARED = [files_go_along_with_the_steps_of_a_workflow, files_without_an_answer_take_no_room, large_files_go_along_with_steps_and_during_a_run, oversized_requests_are_refused, a_program_hears_that_its_conversation_was_deleted, files_reach_the_model_and_nobody_else, unusable_files_are_refused, a_file_that_got_no_answer_is_left_out_later, words_during_a_run_are_answered_in_it, words_nobody_read_are_dropped_with_the_run, no_words_are_lost_at_the_end_of_a_run, facts_are_remembered_until_forgotten,
+SHARED = [thoughts_code_and_pictures_are_shown_and_saved, recordings_reach_the_model, files_go_along_with_the_steps_of_a_workflow, files_without_an_answer_take_no_room, large_files_go_along_with_steps_and_during_a_run, oversized_requests_are_refused, a_program_hears_that_its_conversation_was_deleted, files_reach_the_model_and_nobody_else, unusable_files_are_refused, a_file_that_got_no_answer_is_left_out_later, words_during_a_run_are_answered_in_it, words_nobody_read_are_dropped_with_the_run, no_words_are_lost_at_the_end_of_a_run, facts_are_remembered_until_forgotten,
           documents_can_be_searched, long_conversations_are_shortened_once, search_suggestions_get_a_page_of_their_own,
           streams_text_as_it_is_written, replays_a_finished_run, reconnects_without_losing_or_repeating_text, remembers_the_conversation, uses_tools_as_the_signed_in_user, only_harmless_tools_run_side_by_side,
           a_crashing_tool_is_reported_to_the_model, a_tool_that_always_crashes_ends_the_run, a_workflow_keeps_its_steps_apart, a_failed_run_can_be_continued, an_impossible_position_is_harmless, long_answers_arrive_whole_even_when_read_slowly, a_long_conversation_comes_in_parts,

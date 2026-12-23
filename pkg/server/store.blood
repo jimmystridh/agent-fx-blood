@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS said(n BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KE
 CREATE INDEX IF NOT EXISTS said_in_run ON said(run, n);
 CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, name TEXT NOT NULL, media_type TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS files_of_session ON files(session);
+ALTER TABLE files ADD COLUMN IF NOT EXISTS drawn BOOLEAN NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS facts(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, owner TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(owner, body));
 CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'reading', created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS documents_of_owner ON documents(owner);
@@ -269,9 +270,10 @@ fn without_files(m: agent.Message) -> agent.Message {
 @derive(sql.Row)
 struct FileData { name: str, media_type: str, data: str }
 
-fn add_file(session: str, file: agent.Part) needs { sql.Db } fails { sql.Error } {
+/// `drawn` is for pictures that the agent made. Models never get those back.
+fn add_file(session: str, file: agent.Part, drawn: bool = false) needs { sql.Db } fails { sql.Error } {
     if file is .File { id, name, media_type, data } {
-        let _ = sql.exec("INSERT INTO files(id, session, name, media_type, data) VALUES(?, ?, ?, ?, ?)", [sql.text(id), sql.text(session), sql.text(name), sql.text(media_type), sql.text(data)])?
+        let _ = sql.exec("INSERT INTO files(id, session, name, media_type, data, drawn) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING", [sql.text(id), sql.text(session), sql.text(name), sql.text(media_type), sql.text(data), sql.bool(drawn)])?
     }
 }
 
@@ -281,7 +283,7 @@ fn delete_file(id: str) needs { sql.Db } fails { sql.Error } { let _ = sql.exec(
 /// an answer don't count.
 fn file_bytes_in(session: str) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.scalar<i64>(
-        "SELECT coalesce(sum(octet_length(f.data)), 0)::bigint FROM files f WHERE f.session = ? AND NOT EXISTS (SELECT 1 FROM runs r JOIN events e ON e.run = r.id WHERE r.session = f.session AND r.status IN ('failed', 'cancelled') AND e.kind = 'message' AND strpos(e.body, f.id) > 0 AND NOT EXISTS (SELECT 1 FROM events a WHERE a.run = r.id AND a.kind = 'message' AND a.body LIKE '{\"role\":\"assistant\"%'))",
+        "SELECT coalesce(sum(octet_length(f.data)), 0)::bigint FROM files f WHERE f.session = ? AND NOT f.drawn AND NOT EXISTS (SELECT 1 FROM runs r JOIN events e ON e.run = r.id WHERE r.session = f.session AND r.status IN ('failed', 'cancelled') AND e.kind = 'message' AND strpos(e.body, f.id) > 0 AND NOT EXISTS (SELECT 1 FROM events a WHERE a.run = r.id AND a.kind = 'message' AND a.body LIKE '{\"role\":\"assistant\"%'))",
         [sql.text(session)],
     )?
 }
@@ -307,7 +309,7 @@ fn with_files(messages: Vec<agent.Message>) -> Vec<agent.Message> needs { sql.Db
     for m in messages {
         let parts: Vec<agent.Part> = []
         for p in m.parts {
-            parts.push(if p is .File { id, name, media_type, .. } {
+            parts.push(if p is .File { id, name, media_type, .. } && m.role is .user {
                 let data = sql.scalar_opt<str>("SELECT data FROM files WHERE id = ?", [sql.text(id)])?
                 agent.Part.File { id: id.clone(), name: name.clone(), media_type: media_type.clone(), data: data ?? "" }
             } else { p.clone() })
