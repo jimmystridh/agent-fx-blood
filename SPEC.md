@@ -269,7 +269,7 @@ Each worker fetches its own token when it first needs one, and renews it two min
 
 ### 4.11 Long conversations (**built**)
 
-When a conversation has grown beyond `Config.shorten_above` (100,000 tokens, measured from the model's own counts), the model summarises all but its latest part, and the summary is saved as an event. The model sees the summary from then on; the user still sees everything.
+When the text of a conversation has grown beyond `Config.shorten_above` (100,000 tokens, by a rough count of four bytes each), the model summarises all but its latest part, and the summary is saved as an event. The model sees the summary from then on; the user still sees everything. Files stay with the summary and don't count, since the user may ask about them again. So does who has the conversation (section 4.12).
 
 ### 4.12 Several agents (**built**)
 
@@ -385,12 +385,16 @@ On SIGTERM, Cloud Run allows 10 seconds. The server stops taking requests and le
 | Model turns per run | 20 | Run `failed` |
 | Takeovers per run | 3 | Run `failed` |
 | One event line | 1 MiB | Run `failed` |
-| Files of runs in progress, per instance | 32 MB in base64 | Run waits as `queued` |
-| Files in a message, and in a conversation | 5, and 18 MB in base64 | 400 |
+| Files and messages of runs in progress, per instance | 32 MB | Run waits as `queued`. A run that gets a file it has no room for goes back to the queue. |
+| Files in a message, and in a conversation | 5, and 18 MB in base64. Files that never got an answer don't count. | 400 |
+| Text in a message, and in a conversation | 256 KiB, and 16 MB | 400 |
 | Facts and documents per user | 100 of 500 bytes, and 200 | Refused |
+| Text file added as a document | 3 MB, over 1,000 pages. Postgres indexes about 1 MB a second. | 400 |
 | Database connections per instance | 3 | Tasks wait |
 | Unread events per viewer | 4 MiB | Viewer disconnected; it can reconnect |
 | Request with files | 14 MB | 413 |
+| Request over A2A, AG-UI or MCP | 100,000 JSON values, since each takes about 60 bytes of memory | 413 |
+| Conversation that an AG-UI client brings along | 1 MiB of text | 413 |
 | Other messages from a user | 256 KiB | 413 |
 
 ### 5.8 Storage
