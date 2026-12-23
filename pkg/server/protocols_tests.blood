@@ -1,0 +1,79 @@
+namespace agent.server.protocols_tests
+
+fn listener(style: agent.server.Style) -> agent.server.Listener { agent.server.Listener { style, run: "r", thread: "t", its_run: "x", request: "7", progress: "\"p\"" } }
+
+fn said(text: str) -> str { std.json.encode(agent.Message { role: .assistant, parts: [.Text { text: text.clone() }] }) }
+
+fn all(mut l: agent.server.Listener, events: [(str, str)], has_text: bool) -> str {
+    let out = ""
+    for (kind, body) in events { out.push(l.frame(kind, body, has_text)) }
+    out
+}
+
+/// A run with a word before a tool call, a text that is begun twice, and a step.
+fn events() -> Vec<(str, str)> {
+    [
+        ("message", std.json.encode(agent.Message.user("Hi"))),
+        ("text.delta", r#"{"text":"Look"}"#), ("message", said("Look")),
+        ("tool.started", r#"{"id":"c","name":"now","args":"{}"}"#), ("tool.started", r#"{"id":"c","name":"now","args":"{}"}"#), ("tool.finished", r#"{"id":"c","content":"5","is_error":false}"#),
+        ("step.started", r#"{"step":"plan"}"#), ("step.started", r#"{"step":"plan"}"#), ("step.message", "{}"),
+        ("text.delta", r#"{"text":"Wro"}"#), ("turn.restarted", "{}"), ("text.delta", r#"{"text":"Ri"}"#), ("text.delta", r#"{"text":"ght"}"#), ("message", said("Right")),
+        ("run.finished", r#"{"status":"completed","error":""}"#),
+    ]
+}
+
+test "AG-UI hears every message, call and step once, and all are ended" {
+    let l = listener(.AgUi)
+    let kinds: Vec<str> = []
+    for line in all(mut l, events(), false).split("\n\n") {
+        if line.is_empty() { continue }
+        let v = std.json.Value.parse(line[6..line.len()])?
+        kinds.push(v.get("type")?.as_str() ?? "")
+    }
+    assert std.text.join(kinds, " ") == "RUN_STARTED TEXT_MESSAGE_START TEXT_MESSAGE_CONTENT TEXT_MESSAGE_END TOOL_CALL_START TOOL_CALL_ARGS TOOL_CALL_END TOOL_CALL_RESULT STEP_STARTED TEXT_MESSAGE_START TEXT_MESSAGE_CONTENT TEXT_MESSAGE_END TEXT_MESSAGE_START TEXT_MESSAGE_CONTENT TEXT_MESSAGE_CONTENT TEXT_MESSAGE_END STEP_FINISHED RUN_FINISHED"
+}
+
+test "A2A replaces a text that is begun again" {
+    let l = listener(.A2a)
+    let out = all(mut l, events(), false)
+    assert out.contains(r#""artifactId":"r-2","name":"answer","parts":[{"text":"Wro"}]},"append":false"#)
+    assert out.contains(r#""artifactId":"r-2","name":"answer","parts":[{"text":"Ri"}]},"append":false"#)
+    assert out.contains(r#""parts":[{"text":"ght"}]},"append":true"#)
+    assert out.ends_with("data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"statusUpdate\":{\"taskId\":\"r\",\"contextId\":\"t\",\"status\":{\"state\":\"TASK_STATE_COMPLETED\"}}}}\n\n")
+    assert l.texts == ["Look", "Right"]
+}
+
+test "MCP gets the last text as the answer, and progress on the way" {
+    let l = listener(.Mcp)
+    let out = all(mut l, events(), false)
+    assert out.contains(r#""progressToken":"p","progress":1,"message":"Using now""#) && out.contains(r#""progress":2,"message":"Working on plan""#)
+    assert out.contains(r#""structuredContent":{"answer":"Right","conversation":"t"},"isError":false"#)
+}
+
+test "text that was heard live isn't told again when it is saved" {
+    let l = listener(.AgUi)
+    let out = l.frame("text.delta", r#"{"text":"Hi"}"#, false)
+    out.push(l.frame("text.delta", r#"{"text":"Hi"}"#, true))
+    out.push(l.frame("message", said("Hi"), true))
+    assert out.split("TEXT_MESSAGE_CONTENT").len() == 2
+}
+
+test "a text that nobody streamed is told whole, with its sources" {
+    let l = listener(.A2aWhole)
+    let m = agent.Message { role: .assistant, parts: [.Text { text: "Yes" }, .Sources { links: [agent.Link { title: "A [b]", url: "https://a.example" }], marks: [], suggestions: "" }] }
+    let _ = l.frame("message", std.json.encode(m), false)
+    assert l.texts == ["Yes\n\nSources: [A (b)](https://a.example)"]
+}
+
+test "a failure is told in each protocol's way" {
+    let failed = [("run.finished", r#"{"status":"failed","error":"It broke"}"#)]
+    let (a, b, c) = (listener(.AgUi), listener(.A2aWhole), listener(.Mcp))
+    assert all(mut a, failed, false).ends_with("data: {\"type\":\"RUN_ERROR\",\"message\":\"It broke\",\"code\":\"failed\"}\n\n")
+    assert all(mut b, failed, false).contains("\"state\":\"TASK_STATE_FAILED\",\"message\"")
+    assert all(mut c, failed, false).contains("\"text\":\"It broke\"}],\"isError\":true")
+}
+
+test "agents have names that fit in addresses" {
+    assert agent.server.slug("Second opinion", "-") == "second-opinion"
+    assert agent.server.slug(" GPT-5 (Azure)", "_") == "gpt_5_azure"
+}

@@ -2,7 +2,7 @@ namespace agent.server
 
 /// One connected browser. `cursor` is the last saved event it has. A live viewer also gets text as
 /// the model writes it, before that text is saved. The first `sent` bytes of `out` are on their way.
-struct Viewer { id: u64, run: str, cursor: i64, live: bool = false, done: bool = false, out: std.bytes.Bytes = std.bytes.Bytes.new(), sent: u64 = 0, idle_rounds: u64 = 0 }
+struct Viewer { id: u64, run: str, cursor: i64, live: bool = false, done: bool = false, out: std.bytes.Bytes = std.bytes.Bytes.new(), sent: u64 = 0, idle_rounds: u64 = 0, listener: Listener = Listener {} }
 
 struct Lagging { run: str, cursor: i64 }
 
@@ -20,13 +20,15 @@ const MOST_HURRIED: u64 = 256
 
 /// Passes run events to the browsers connected to this instance.
 pub shareable service Hub {
-    fn join(id: u64, run: str, cursor: i64)
+    /// `first` is sent before anything else.
+    fn join(id: u64, run: str, cursor: i64, listener: Listener, first: str)
     fn leave(id: u64)
     fn end(id: u64)
     /// Passes on text that isn't saved yet, or won't be.
     fn live(run: str, kind: str, body: str)
     fn saved(run: str, event: Saved, from_owner: bool)
-    /// Disconnects the run's viewers, because this instance no longer has it. They reconnect.
+    /// Disconnects the run's viewers, because this instance no longer has it. Pages reconnect. Clients
+    /// of other protocols may not, so they are kept and hear what is saved.
     fn moved(run: str)
     fn lagging() -> Vec<Lagging>
     /// Keeps quiet connections open, and forgets viewers that are gone.
@@ -43,8 +45,12 @@ pub layer Hub.Memory: Hub {
     let all: std.sync.Shared<std.sync.Mutex<Vec<Viewer>>> = std.sync.Shared.new_mutex([])
     let hurrying: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
 
-    fn join(id: u64, run: str, cursor: i64) {
-        std.sync.Shared.with_mutex(all, { mut vs => vs.push(Viewer { id, run: run.clone(), cursor }) })
+    fn join(id: u64, run: str, cursor: i64, listener: Listener, first: str) {
+        std.sync.Shared.with_mutex(all, { mut vs =>
+            let out = std.bytes.Bytes.new()
+            out.push_str(first)
+            vs.push(Viewer { id, run: run.clone(), cursor, out: move out, listener: listener.clone() })
+        })
     }
     fn leave(id: u64) { std.sync.Shared.with_mutex(all, { mut vs => vs.retain({ v => v.id != id }) }) }
     fn end(id: u64) {
@@ -53,14 +59,19 @@ pub layer Hub.Memory: Hub {
     fn live(run: str, kind: str, body: str) {
         let frame = "event: $kind\ndata: $body\n\n"
         std.sync.Shared.with_mutex(all, { mut vs =>
-            for i in 0..vs.len() { if vs[i].live && !vs[i].done && vs[i].run == run { vs[i].out.push_str(frame) } }
+            for i in 0..vs.len() {
+                if !vs[i].live || vs[i].done || vs[i].run != run { continue }
+                if vs[i].listener.style is .Own { vs[i].out.push_str(frame) } else { let theirs = vs[i].listener.frame(kind, body, false); vs[i].out.push_str(theirs) }
+            }
         })
     }
     fn saved(run: str, event: Saved, from_owner: bool) {
         std.sync.Shared.with_mutex(all, { mut vs =>
             for i in 0..vs.len() {
                 if vs[i].run == run && !vs[i].done && vs[i].cursor == event.seq - 1 {
-                    vs[i].out.push_str(frame_of(event, vs[i].live))
+                    let has_text = vs[i].live
+                    let frame = if vs[i].listener.style is .Own { frame_of(event, has_text) } else { vs[i].listener.frame(event.kind, event.body, has_text) }
+                    vs[i].out.push_str(frame)
                     vs[i].cursor = event.seq
                     if from_owner { vs[i].live = true }
                     if event.kind == "run.finished" || vs[i].out.len() > MOST_UNREAD_BYTES { vs[i].done = true }
@@ -69,7 +80,7 @@ pub layer Hub.Memory: Hub {
         })
     }
     fn moved(run: str) {
-        std.sync.Shared.with_mutex(all, { mut vs => for i in 0..vs.len() { if vs[i].run == run { vs[i].done = true } } })
+        std.sync.Shared.with_mutex(all, { mut vs => for i in 0..vs.len() { if vs[i].run == run { if vs[i].listener.style is .Own { vs[i].done = true } else { vs[i].live = false } } } })
     }
     fn lagging() -> Vec<Lagging> {
         std.sync.Shared.with_mutex(all, { mut vs =>
@@ -82,7 +93,8 @@ pub layer Hub.Memory: Hub {
         std.sync.Shared.with_mutex(all, { mut vs =>
             for v in mut vs {
                 v.idle_rounds += 1
-                if !v.done { v.out.push_str(": still here\n\n") }
+                // White space before a JSON value means nothing.
+                if !v.done { v.out.push_str(if v.listener.style.is_json() { " " } else { ": still here\n\n" }) }
             }
             vs.retain({ v => v.idle_rounds <= MOST_IDLE_ROUNDS })
         })
@@ -129,7 +141,8 @@ fn frame_of(event: Saved, has_text: bool) -> str {
     "id: ${event.seq}\nevent: ${event.kind}\ndata: ${public_body(event)}\n\n"
 }
 
-/// Provider data in messages is only meant for the provider, so it isn't shown.
+/// Provider data in messages is only meant for the provider, so it isn't shown. Search suggestions
+/// have an address of their own, and are only said to be there.
 fn public_body(event: Saved) -> str {
     match event.kind {
         "message" => {
@@ -149,6 +162,12 @@ struct StepMessage { step: str, data: agent.Message }
 
 fn public_message(m: agent.Message) -> agent.Message {
     let shown: Vec<agent.Part> = []
-    for p in m.parts { if !(p is .Opaque { .. }) { shown.push(p.clone()) } }
+    for p in m.parts {
+        match p {
+            .Opaque { .. } => {}
+            .Sources { links, marks, suggestions } => shown.push(.Sources { links: links.clone(), marks: marks.clone(), suggestions: if suggestions.is_empty() { "" } else { "yes" } })
+            _ => shown.push(p.clone())
+        }
+    }
     agent.Message { role: m.role, parts: shown }
 }

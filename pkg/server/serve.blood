@@ -56,15 +56,26 @@ pub fn run_app() -> u8 needs { Agents, std.sys.Host, std.tasks.Tasks, http.HostL
 
 fn start() needs { Agents, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     let config = Config.from_env()?
-    let url = setting("TRACES_URL", "")
-    let resource = otel.resource_from_env()
-    if url.is_empty() {
-        provide { Traces.Off } { start_signed_in(move config)? }
-    } else if setting("TRACES_SIGN_IN", "") == "google" {
-        provide { agent.models.Credentials.Google(setting("GOOGLE_TOKEN", "")), Traces.Otlp(url, resource) } { start_signed_in(move config)? }
+    if setting("TRACES_SIGN_IN", "") == "google" {
+        provide { agent.models.Credentials.Google(setting("GOOGLE_TOKEN", "")) } { start_traced(move config)? }
     } else {
-        provide { agent.models.Credentials.AddedByProxy, Traces.Otlp(url, resource) } { start_signed_in(move config)? }
+        provide { agent.models.Credentials.AddedByProxy } { start_traced(move config)? }
     }
+}
+
+fn start_traced(move config: Config) needs { Agents, agent.models.Credentials, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+    let url = setting("TRACES_URL", "")
+    if url.is_empty() {
+        provide { Traces.Off } { start_measured(move config)? }
+    } else {
+        provide { Traces.Otlp(url, otel.resource_from_env()) } { start_measured(move config)? }
+    }
+}
+
+fn start_measured(move config: Config) needs { Agents, Traces, agent.models.Credentials, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+    let url = setting("METRICS_URL", "")
+    if url.is_empty() { return start_signed_in(move config)? }
+    provide { Traces.Measured(url, otel.resource_from_env()) } { start_signed_in(move config)? }
 }
 
 fn start_signed_in(move config: Config) needs { Agents, Traces, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
@@ -85,7 +96,7 @@ const STARTUP_ATTEMPTS: u64 = 30
 fn prepare(pool: sql.pg.Pool) needs { std.sys.Host } fails { Misconfigured } {
     for attempt in 1..=STARTUP_ATTEMPTS {
         provide { sql.pg.Pooled(pool) } {
-            let made = try sql.exec_script(SCHEMA)
+            let made = try set_up_tables()
             if made is .Ok(_) { return }
             if made is .Err(e) { std.sys.Stdio.eprintln("database not ready (attempt $attempt): $e") }
         }
@@ -106,9 +117,9 @@ pub fn serve(move config: Config) needs { Agents, SignIn, Traces, std.sys.Host, 
         http.WorkerLimitExceeded { limit, .. } => fail Misconfigured { why: "only $limit threads are available" }
     }
     defer api.release()
-    let address = http.ServerConfig { port: config.port }
+    let address = http.ServerConfig { port: config.port, config: http.Config { max_body: LARGEST_UPLOAD_BYTES } }
     let (server, handle) = http.BoundServer.bind(address) catch { _ => fail Misconfigured { why: "port ${config.port} can't be used" } }
-    let desk = Desk { program, limits: config.limits, handle: move handle, jobs: std.sync.Channel.new(1024) }
+    let desk = Desk { program, limits: config.limits, handle: move handle, jobs: std.sync.Channel.new(1024), memory: std.sync.Semaphore.new(FILE_BYTES_IN_RUNS) }
     defer desk.release()
     std.sys.Stdio.eprintln("listening on port ${config.port}")
     provide { Hub.Memory } {

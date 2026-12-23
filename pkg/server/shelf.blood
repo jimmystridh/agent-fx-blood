@@ -1,0 +1,219 @@
+namespace agent.server
+
+/// Something the user asked to have remembered.
+@derive(std.Json, sql.Row, std.Eq, std.Show)
+pub struct Fact { id: i64, text: str }
+
+const MOST_FACTS: i64 = 100
+const LONGEST_FACT: u64 = 500
+
+fn facts_of(owner: str) -> Vec<Fact> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Fact>("SELECT id, body AS text FROM facts WHERE owner = ? ORDER BY id", [sql.text(owner)])?
+}
+
+/// Whether it's kept now. A fact that is there already stays as it is.
+fn keep_fact(owner: str, fact: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO facts(owner, body) SELECT ?, ? WHERE (SELECT count(*) FROM facts WHERE owner = ?) < ? ON CONFLICT (owner, body) DO NOTHING", [sql.text(owner), sql.text(fact), sql.text(owner), sql.int(MOST_FACTS)])?
+    sql.scalar<i64>("SELECT count(*) FROM facts WHERE owner = ? AND body = ?", [sql.text(owner), sql.text(fact)])? == 1
+}
+
+fn forget_fact(owner: str, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM facts WHERE owner = ? AND id = ?", [sql.text(owner), sql.int(id)])? == 1
+}
+
+/// A document that the user's questions can be answered from. `status` is `reading`, `ready`,
+/// `partly` if it was too long to read to the end, or `failed`.
+@derive(std.Json, sql.Row)
+struct Document { id: str, name: str, status: str, added_ms: i64 }
+
+const MOST_DOCUMENTS: i64 = 200
+/// About 200 words: enough to stand on its own, and short enough to send many.
+const PASSAGE_BYTES: u64 = 1400
+const MOST_FOUND: i64 = 8
+const PASSAGES_AT_ONCE: i64 = 12
+
+fn documents_of(owner: str) -> Vec<Document> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Document>("SELECT id, name, status, (extract(epoch FROM created_at) * 1000)::bigint AS added_ms FROM documents WHERE owner = ? ORDER BY created_at DESC, id", [sql.text(owner)])?
+}
+
+/// Adds an empty document, unless the user has too many. One with the same name is replaced.
+fn add_document(id: str, owner: str, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM documents WHERE owner = ? AND name = ?", [sql.text(owner), sql.text(name)])?
+    sql.exec("INSERT INTO documents(id, owner, name) SELECT ?, ?, ? WHERE (SELECT count(*) FROM documents WHERE owner = ?) < ?", [sql.text(id), sql.text(owner), sql.text(name), sql.text(owner), sql.int(MOST_DOCUMENTS)])? == 1
+}
+
+fn delete_document(id: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let there = sql.exec("DELETE FROM documents WHERE id = ? AND owner = ?", [sql.text(id), sql.text(owner)])? == 1
+    if there { let _ = delete_session(id, owner)? }
+    there
+}
+
+fn mark_document(id: str, status: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE documents SET status = ? WHERE id = ?", [sql.text(status), sql.text(id)])?
+}
+
+/// Splits text into passages at its paragraphs, each with the heading it is under.
+fn passages(text: str) -> Vec<str> {
+    let all: Vec<str> = []
+    let heading = ""
+    let passage = ""
+    for paragraph in text.replace("\r\n", "\n").replace("\0", "").split("\n\n") {
+        let left = paragraph.trim().clone()
+        if left.is_empty() { continue }
+        let is_heading = left.starts_with("#") && !left.contains("\n")
+        if !passage.is_empty() && (is_heading || (passage != heading && passage.len() + left.len() > PASSAGE_BYTES)) {
+            all.push(passage)
+            passage = ""
+        }
+        if is_heading { heading = left.clone() }
+        while !left.is_empty() {
+            let cut = if left.len() <= PASSAGE_BYTES { left.len() } else { best_cut(left) }
+            if passage.is_empty() { if !is_heading && !heading.is_empty() { passage.push("$heading\n\n") } } else { passage.push("\n\n") }
+            passage.push(left[0..cut].trim())
+            left = left[cut..left.len()].trim().clone()
+            if !left.is_empty() { all.push(passage); passage = "" }
+        }
+    }
+    if !passage.is_empty() { all.push(passage) }
+    all
+}
+
+/// The last line or word end within a passage's length, or just that length.
+fn best_cut(text: str) -> u64 {
+    let whole = text.floor_char_boundary(PASSAGE_BYTES)
+    for at in 0..whole / 2 { if text.byte(whole - at - 1) == '\n' { return whole - at } }
+    for at in 0..whole / 2 { if text.byte(whole - at - 1) == ' ' { return whole - at } }
+    whole
+}
+
+/// Replaces the document's passages. Words are indexed by their Swedish and their English stems.
+fn index_document(id: str, text: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    let found = passages(text)
+    let _ = sql.exec("DELETE FROM passages WHERE document = ?", [sql.text(id)])?
+    let _ = sql.exec(
+        "INSERT INTO passages(document, n, body, words) SELECT d.id, t.n, t.body, to_tsvector('swedish', d.name || ' ' || t.body) || to_tsvector('english', d.name || ' ' || t.body) FROM documents d, json_array_elements_text(?::json) WITH ORDINALITY AS t(body, n) WHERE d.id = ?",
+        [sql.text(std.json.encode(found)), sql.text(id)],
+    )?
+    found.len()
+}
+
+@derive(sql.Row)
+struct Passage { name: str, n: i64, body: str, last: i64 }
+
+fn shown(p: Passage) -> str { "[${p.name}, passage ${p.n} of ${p.last}]\n${p.body}" }
+
+/// The passages that match most of the words, best first. Words that say nothing are left out.
+///
+/// Long words also match by their beginning, since stemming misses many Swedish forms: `hotell` and
+/// `hotellet` have different stems.
+fn search_passages(owner: str, words: str) -> Vec<Passage> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Passage>(
+        "WITH w AS (SELECT DISTINCT word FROM regexp_split_to_table(lower(?), '[^[:alnum:]]+') AS word WHERE word <> '' AND to_tsvector('swedish', word) <> '' AND to_tsvector('english', word) <> ''), q AS (SELECT to_tsquery('simple', string_agg(term, ' | ')) AS any_word FROM (SELECT quote_literal(unnest(tsvector_to_array(to_tsvector('swedish', word) || to_tsvector('english', word)))) AS term FROM w UNION SELECT quote_literal(left(word, greatest(5, length(word) - 3))) || ':*' FROM w WHERE length(word) > 5) terms) SELECT d.name, p.n, p.body, (SELECT max(n) FROM passages WHERE document = d.id) AS last FROM q, documents d JOIN passages p ON p.document = d.id WHERE d.owner = ? AND p.words @@ q.any_word ORDER BY ts_rank(p.words, q.any_word, 1) DESC, d.name, p.n LIMIT ?",
+        [sql.text(words), sql.text(owner), sql.int(MOST_FOUND)],
+    )?
+}
+
+fn read_passages(owner: str, name: str, from: i64) -> Vec<Passage> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Passage>(
+        "SELECT d.name, p.n, p.body, (SELECT max(n) FROM passages WHERE document = d.id) AS last FROM documents d JOIN passages p ON p.document = d.id WHERE d.owner = ? AND d.name = ? AND p.n >= ? ORDER BY p.n LIMIT ?",
+        [sql.text(owner), sql.text(name), sql.int(from), sql.int(PASSAGES_AT_ONCE)],
+    )?
+}
+
+fn listed(found: Vec<Passage>, otherwise: str) -> Told {
+    let all: Vec<str> = []
+    for p in found { all.push(shown(p)) }
+    if all.is_empty() { Told { problem: otherwise.clone() } } else { Told { text: std.text.join(all, "\n\n") } }
+}
+
+/// Does what a worker asked for, in the name of the run's user.
+fn serve_ask(ask: Ask, owner: str) -> Told needs { sql.Db } fails { sql.Error } {
+    match ask {
+        .Heard => Told {}
+        .Remember { fact } => {
+            let short = fact.trim().replace("\0", "")
+            if short.is_empty() || short.len() > LONGEST_FACT { return Told { problem: "A fact has to be between 1 and $LONGEST_FACT bytes long." } }
+            if keep_fact(owner, short)? { Told { text: "Remembered." } } else { Told { problem: "There is no room for more. Something has to be forgotten first." } }
+        }
+        .Forget { id } => if forget_fact(owner, id)? { Told { text: "Forgotten." } } else { Told { problem: "There is no fact with that number." } }
+        .Search { words } => listed(search_passages(owner, words)?, "Nothing in the documents matches. Try other words, or words in the documents' language.")
+        .Read { document, from } => listed(read_passages(owner, document, from)?, "There is no such document, or nothing from that passage on.")
+    }
+}
+
+/// What the user wants remembered from one conversation to the next.
+@derive(agent.Tools)
+pub shareable service Memory {
+    /// Remembers one short fact about the user or their work in all their later conversations. Use
+    /// it when the user asks you to remember something, or states a lasting preference. Never use it
+    /// for passwords or other secrets, or for what only matters now.
+    @agent.tool(safe_to_retry: true)
+    fn remember(fact: str) -> str fails { agent.ToolError }
+
+    /// Forgets a remembered fact, by the number it has in your instructions.
+    @agent.tool(safe_to_retry: true)
+    fn forget(number: i64) -> str fails { agent.ToolError }
+}
+
+/// The documents that the user has added.
+@derive(agent.Tools)
+pub shareable service Documents {
+    /// Searches the user's own documents and returns the passages that match best. Give several
+    /// single words that a passage about the subject would contain, in the documents' language.
+    @agent.tool(safe_to_retry: true)
+    fn search_documents(words: str) -> str fails { agent.ToolError }
+
+    /// Reads one of the user's documents, some passages at a time, from the one with this number.
+    @agent.tool(safe_to_retry: true)
+    fn read_document(name: str, from_passage: i64) -> str fails { agent.ToolError }
+}
+
+/// The names of [[Documents]]' tools, to leave them out for users without documents.
+pub const DOCUMENT_TOOLS: Vec<str> = ["search_documents", "read_document"]
+
+fn asked(ask: Ask) -> str needs { Server } fails { agent.ToolError } {
+    let told = Server.ask(ask)
+    if !told.problem.is_empty() { fail agent.ToolError { why: told.problem.clone() } }
+    told.text.clone()
+}
+
+pub layer Memory.OnServer: Memory needs { Server } {
+    fn remember(fact: str) -> str fails { agent.ToolError } { asked(.Remember { fact: fact.clone() })? }
+    fn forget(number: i64) -> str fails { agent.ToolError } { asked(.Forget { id: number })? }
+}
+
+pub layer Documents.OnServer: Documents needs { Server } {
+    fn search_documents(words: str) -> str fails { agent.ToolError } { asked(.Search { words: words.clone() })? }
+    fn read_document(name: str, from_passage: i64) -> str fails { agent.ToolError } { asked(.Read { document: name.clone(), from: from_passage })? }
+}
+
+/// What the user wants remembered, to add to an agent's instructions, or nothing.
+pub fn Caller.preferences(c: Caller) -> str {
+    let out = ""
+    if !c.facts.is_empty() {
+        out.push("\n\nThe user asked for this to be remembered:")
+        for f in c.facts { out.push("\n[${f.id}] ${f.text}") }
+    }
+    out
+}
+
+/// Like [[Caller.preferences]], with the names of the user's documents, for an agent with the tools
+/// of [[Documents]].
+pub fn Caller.introduction(c: Caller) -> str {
+    let out = c.preferences()
+    if !c.documents.is_empty() {
+        out.push("\n\nThe user has added these documents. Search them when a question may be about their content, and name the document you used:")
+        for d in c.documents { out.push("\n- $d") }
+    }
+    out
+}
+
+/// The agent that turns documents into text, if the application has one. It gets the document as a
+/// file, and what it answers is made searchable.
+pub const READER: str = "document reader"
+
+/// A run that read a document has ended: keeps what it read, and forgets the rest. Without any text, it has failed.
+fn shelve(session: str, owner: str, text: str, status: str) needs { sql.Db } fails { sql.Error } {
+    mark_document(session, if index_document(session, text)? > 0 { status } else { "failed" })?
+    let _ = delete_session(session, owner)?
+}

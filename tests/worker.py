@@ -12,6 +12,7 @@ def work(program, job, env, seconds=30):
             for line in worker.stdout:
                 lines.append(json.loads(line))
                 if lines[-1] == "Committing": worker.stdin.write("saved\n"); worker.stdin.flush()
+                if "Asking" in lines[-1]: worker.stdin.write("{}\n"); worker.stdin.flush(); lines.pop()
             worker.wait()
         finally: too_long.cancel(); worker.kill(); worker.wait()
         errors.seek(0)

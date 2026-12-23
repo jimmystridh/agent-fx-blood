@@ -8,7 +8,7 @@ fn text(seq: i64, bytes: u64) -> agent.server.Saved {
 
 test "a slow viewer gets everything, a little at a time" {
     provide { agent.server.Hub.Memory } {
-        agent.server.Hub.join(1, "r", 0)
+        agent.server.Hub.join(1, "r", 0, agent.server.Listener {}, "")
         for seq in 1..=8 { agent.server.Hub.saved("r", text(seq.to_i64(), 100000), false) }
         let whole = std.bytes.Bytes.new()
         let pulls: u64 = 0
@@ -29,8 +29,8 @@ test "a slow viewer gets everything, a little at a time" {
 
 test "a viewer that is never fetched for is forgotten" {
     provide { agent.server.Hub.Memory } {
-        agent.server.Hub.join(1, "r", 0)
-        agent.server.Hub.join(2, "r", 0)
+        agent.server.Hub.join(1, "r", 0, agent.server.Listener {}, "")
+        agent.server.Hub.join(2, "r", 0, agent.server.Listener {}, "")
         for _ in 0..6 {
             agent.server.Hub.ping()
             let out = std.bytes.Bytes.new()
@@ -44,7 +44,7 @@ test "a viewer that is never fetched for is forgotten" {
 
 test "the last possible position doesn't overflow" {
     provide { agent.server.Hub.Memory } {
-        agent.server.Hub.join(1, "r", std.i64.MAX)
+        agent.server.Hub.join(1, "r", std.i64.MAX, agent.server.Listener {}, "")
         agent.server.Hub.saved("r", text(1, 1), true)
         assert agent.server.Hub.lagging().len() == 1
     }

@@ -6,11 +6,34 @@ CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, owner TEXT NOT NULL, cr
 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, agent TEXT NOT NULL, owner_email TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'queued', epoch BIGINT NOT NULL DEFAULT 0, lease_until TIMESTAMPTZ NOT NULL DEFAULT now(), takeovers BIGINT NOT NULL DEFAULT 0,
   cancel BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS outside TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS session_by_outside_name ON sessions(owner, outside);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS unread BIGINT NOT NULL DEFAULT 0;
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_run ON runs(session) WHERE status IN ('queued', 'running');
 CREATE INDEX IF NOT EXISTS runs_of_session ON runs(session, created_at);
 CREATE INDEX IF NOT EXISTS waiting_runs ON runs(lease_until) WHERE status IN ('queued', 'running');
 CREATE TABLE IF NOT EXISTS events(run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, seq BIGINT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run, seq));
+CREATE TABLE IF NOT EXISTS said(n BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, body TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS said_in_run ON said(run, n);
+CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, name TEXT NOT NULL, media_type TEXT NOT NULL, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS files_of_session ON files(session);
+CREATE TABLE IF NOT EXISTS facts(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, owner TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(owner, body));
+CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'reading', created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS documents_of_owner ON documents(owner);
+CREATE TABLE IF NOT EXISTS passages(document TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, n BIGINT NOT NULL, body TEXT NOT NULL, words TSVECTOR NOT NULL, PRIMARY KEY(document, n));
+CREATE INDEX IF NOT EXISTS words_of_passages ON passages USING GIN(words);
+CREATE TABLE IF NOT EXISTS schema_is(version TEXT NOT NULL);
 """
+
+/// Creates or changes the tables if this program's schema isn't the last one used. The changes lock
+/// whole tables, also when there is nothing to change, and that can stop the runs of an instance
+/// that is still working.
+fn set_up_tables() needs { sql.Db } fails { sql.Error } {
+    let known = try sql.scalar_opt<bool>("SELECT version = md5(?) FROM schema_is", [sql.text(SCHEMA)])
+    if known is .Ok(.Some(true)) { return }
+    sql.exec_script(SCHEMA)?
+    let _ = sql.exec("WITH old AS (DELETE FROM schema_is) INSERT INTO schema_is(version) VALUES(md5(?))", [sql.text(SCHEMA)])?
+}
 
 const LEASE_SECONDS: i64 = 20
 const LEASE_MS: u64 = 20000
@@ -90,13 +113,46 @@ fn append(run: str, epoch: i64, event: Saved) -> bool needs { sql.Db } fails { s
     added || holds(run, epoch)?
 }
 
-/// Like [[append]], for the run's last event.
-fn close_run(run: str, epoch: i64, status: str, event: Saved) -> bool needs { sql.Db } fails { sql.Error } {
-    let closed = sql.exec(
-        "WITH done AS (UPDATE runs SET status = ? WHERE id = ? AND epoch = ? AND status = 'running' RETURNING id) INSERT INTO events(run, seq, kind, body) SELECT id, ?, ?, ? FROM done",
-        [sql.text(status), sql.text(run), sql.int(epoch), sql.int(event.seq), sql.text(event.kind), sql.text(event.body)],
+/// Something the user said while the run was going on.
+@derive(sql.Row)
+struct Said { n: i64, body: str }
+
+const MOST_UNREAD: i64 = 20
+
+/// Adds the user's message to a run, if it's theirs and still going.
+fn say_in_run(run: str, owner: str, message: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "WITH r AS (UPDATE runs SET unread = unread + 1 FROM sessions s WHERE runs.id = ? AND s.id = runs.session AND s.owner = ? AND status IN ('queued', 'running') AND unread < ? RETURNING runs.id) INSERT INTO said(run, body) SELECT id, ? FROM r",
+        [sql.text(run), sql.text(owner), sql.int(MOST_UNREAD), sql.text(message)],
     )? == 1
-    closed || sql.scalar<i64>("SELECT count(*) FROM events e JOIN runs r ON r.id = e.run WHERE e.run = ? AND e.seq = ? AND e.kind = ? AND r.epoch = ?", [sql.text(run), sql.int(event.seq), sql.text(event.kind), sql.int(epoch)])? == 1
+}
+
+fn said_in(run: str) -> Vec<Said> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Said>("SELECT n, body FROM said WHERE run = ? ORDER BY n", [sql.text(run)])?
+}
+
+/// Like [[append]], for a message that was waiting as number `n`. It stops waiting in the same step.
+fn append_said(run: str, epoch: i64, n: i64, event: Saved) -> bool needs { sql.Db } fails { sql.Error } {
+    let added = sql.exec(
+        "WITH r AS (UPDATE runs SET unread = greatest(unread - 1, 0) WHERE id = ? AND epoch = ? AND status = 'running' AND EXISTS (SELECT 1 FROM said WHERE run = runs.id AND n = ?) RETURNING id), gone AS (DELETE FROM said WHERE n = ? AND run IN (SELECT id FROM r)) INSERT INTO events(run, seq, kind, body) SELECT id, ?, ?, ? FROM r",
+        [sql.text(run), sql.int(epoch), sql.int(n), sql.int(n), sql.int(event.seq), sql.text(event.kind), sql.text(event.body)],
+    )? == 1
+    added || (holds(run, epoch)? && last_seq(run)? == event.seq)
+}
+
+/// `Unread` means that the user said something that the agent hasn't seen, so the run isn't over.
+@derive(std.Copy)
+enum Closing { Closed, Unread, Lost }
+
+/// Like [[append]], for the run's last event. If the run failed or was stopped, messages that were
+/// still waiting are dropped: the user has them back, to change or send again.
+fn close_run(run: str, epoch: i64, status: str, event: Saved) -> Closing needs { sql.Db } fails { sql.Error } {
+    let closed = sql.exec(
+        "WITH done AS (UPDATE runs SET status = ?, unread = 0 WHERE id = ? AND epoch = ? AND status = 'running' AND (unread = 0 OR ? <> 'completed') RETURNING id), dropped AS (DELETE FROM said WHERE run IN (SELECT id FROM done)) INSERT INTO events(run, seq, kind, body) SELECT id, ?, ?, ? FROM done",
+        [sql.text(status), sql.text(run), sql.int(epoch), sql.text(status), sql.int(event.seq), sql.text(event.kind), sql.text(event.body)],
+    )? == 1
+    if closed || sql.scalar<i64>("SELECT count(*) FROM events e JOIN runs r ON r.id = e.run WHERE e.run = ? AND e.seq = ? AND e.kind = ? AND r.epoch = ?", [sql.text(run), sql.int(event.seq), sql.text(event.kind), sql.int(epoch)])? == 1 { return .Closed }
+    if holds(run, epoch)? { .Unread } else { .Lost }
 }
 
 fn give_back(run: str, epoch: i64) needs { sql.Db } fails { sql.Error } {
@@ -116,6 +172,44 @@ fn status_of(run: str, owner: str) -> Option<str> needs { sql.Db } fails { sql.E
     sql.scalar_opt<str>("SELECT status FROM runs r JOIN sessions s ON s.id = r.session WHERE r.id = ? AND s.owner = ?", [sql.text(run), sql.text(owner)])?
 }
 
+/// The run's session, if it belongs to `owner`.
+fn session_of(run: str, owner: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT s.id FROM runs r JOIN sessions s ON s.id = r.session WHERE r.id = ? AND s.owner = ?", [sql.text(run), sql.text(owner)])?
+}
+
+@derive(sql.Row)
+struct Body { body: str }
+
+/// The run's messages that came from a web search.
+fn searched_in(run: str) -> Vec<agent.Message> needs { sql.Db } fails { sql.Error } {
+    let found: Vec<agent.Message> = []
+    for b in sql.query_as<Body>("SELECT body FROM events WHERE run = ? AND kind = 'message' AND body LIKE '%{\"Sources\":{%' ORDER BY seq", [sql.text(run)])? { found.push(body_as<agent.Message>(b.body)?) }
+    found
+}
+
+/// The user's conversation with this ID, or else the one that clients of another protocol know by
+/// `outside`. If there is neither, it's created with the ID `fresh`.
+fn session_known_as(name: str, outside: str, owner: str, fresh: str) -> str needs { sql.Db } fails { sql.Error } {
+    if session_exists(name, owner)? { return name.clone() }
+    let _ = sql.exec("INSERT INTO sessions(id, owner, outside) VALUES(?, ?, ?) ON CONFLICT (owner, outside) DO NOTHING", [sql.text(fresh), sql.text(owner), sql.text(outside)])?
+    sql.scalar<str>("SELECT id FROM sessions WHERE owner = ? AND outside = ?", [sql.text(owner), sql.text(outside)])?
+}
+
+/// Puts what was said elsewhere before the session's first run, as a run that is over.
+fn add_past(run: str, session: str, caller: Caller, agent: str, messages: Vec<agent.Message>) needs { sql.Db } fails { sql.Error } {
+    let bodies: Vec<str> = []
+    for m in messages { bodies.push(std.json.encode(m)) }
+    let _ = sql.exec(
+        "WITH r AS (INSERT INTO runs(id, session, agent, owner_email, status) VALUES(?, ?, ?, ?, 'completed') RETURNING id) INSERT INTO events(run, seq, kind, body) SELECT r.id, t.n, 'message', t.body FROM r, json_array_elements_text(?::json) WITH ORDINALITY AS t(body, n)",
+        [sql.text(run), sql.text(session), sql.text(agent), sql.text(caller.email), sql.text(std.json.encode(bodies))],
+    )?
+}
+
+/// What clients of another protocol call the conversation.
+fn outside_name(session: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT coalesce(outside, '') FROM sessions WHERE id = ?", [sql.text(session)])? ?? ""
+}
+
 fn session_exists(session: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
     sql.scalar<i64>("SELECT count(*) FROM sessions WHERE id = ? AND owner = ?", [sql.text(session), sql.text(owner)])? == 1
 }
@@ -125,22 +219,81 @@ fn active_run(session: str) -> Option<str> needs { sql.Db } fails { sql.Error } 
 }
 
 @derive(sql.Row)
-struct SavedMessage { run: str, body: str }
+struct SavedMessage { run: str, kind: str, body: str, answered: bool }
 
-/// Messages of every run in the session but `except`, oldest first. Runs that stopped in the middle
-/// of a tool call lose that last request, since models refuse a call without a result.
+@derive(std.Json)
+struct ShortenedBody { summary: str, kept: u64 }
+
+/// Messages of every run in the session but `except`, oldest first, or a summary with the latest of
+/// them if the conversation was shortened.
+///
+/// Runs that stopped in the middle of a tool call lose that last request, since models refuse a call
+/// without a result. Files that never got an answer are left out, since one that no model can read
+/// would otherwise break every later question.
 fn history(session: str, except: str) -> Vec<agent.Message> needs { sql.Db } fails { sql.Error } {
     let rows = sql.query_as<SavedMessage>(
-        "SELECT e.run, e.body FROM events e JOIN runs r ON r.id = e.run WHERE r.session = ? AND r.id <> ? AND e.kind = 'message' ORDER BY r.created_at, r.id, e.seq",
+        "SELECT e.run, e.kind, e.body, EXISTS (SELECT 1 FROM events a WHERE a.run = r.id AND a.kind = 'message' AND a.body LIKE '{\"role\":\"assistant\"%') AS answered FROM events e JOIN runs r ON r.id = e.run WHERE r.session = ? AND ((e.kind = 'message' AND r.id <> ?) OR e.kind = 'history.shortened') ORDER BY r.created_at, r.id, (e.kind = 'message'), e.seq",
         [sql.text(session), sql.text(except)],
     )?
     let messages: Vec<agent.Message> = []
     for i in 0..rows.len() {
+        if rows[i].kind == "history.shortened" {
+            let s = body_as<ShortenedBody>(rows[i].body)?
+            messages = agent.with_summary(messages, s.summary, s.kept)
+            continue
+        }
         let m = body_as<agent.Message>(rows[i].body)?
+        if !rows[i].answered { m = without_files(m) }
         let ends_run = i + 1 == rows.len() || rows[i + 1].run != rows[i].run
         if !(ends_run && m.role is .assistant && calls_tools(m)) { messages.push(move m) }
     }
     messages
+}
+
+fn without_files(m: agent.Message) -> agent.Message {
+    let parts: Vec<agent.Part> = []
+    for p in m.parts { parts.push(if p is .File { name, .. } { .Text { text: "[The file $name was here, but it never got an answer. The user can send it again.]" } } else { p.clone() }) }
+    agent.Message { role: m.role, parts }
+}
+
+@derive(sql.Row)
+struct FileData { name: str, media_type: str, data: str }
+
+fn add_file(session: str, file: agent.Part) needs { sql.Db } fails { sql.Error } {
+    if file is .File { id, name, media_type, data } {
+        let _ = sql.exec("INSERT INTO files(id, session, name, media_type, data) VALUES(?, ?, ?, ?, ?)", [sql.text(id), sql.text(session), sql.text(name), sql.text(media_type), sql.text(data)])?
+    }
+}
+
+fn delete_file(id: str) needs { sql.Db } fails { sql.Error } { let _ = sql.exec("DELETE FROM files WHERE id = ?", [sql.text(id)])? }
+
+fn file_bytes_in(session: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT coalesce(sum(octet_length(data)), 0)::bigint FROM files WHERE session = ?", [sql.text(session)])?
+}
+
+/// How many bytes of files the run's model will get to see.
+fn weight_of(run: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT coalesce(sum(octet_length(f.data)), 0)::bigint FROM files f JOIN runs r ON r.session = f.session WHERE r.id = ?", [sql.text(run)])?.to_u64()
+}
+
+fn file_of(id: str, owner: str) -> Option<FileData> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<FileData>("SELECT f.name, f.media_type, f.data FROM files f JOIN sessions s ON s.id = f.session WHERE f.id = ? AND s.owner = ?", [sql.text(id), sql.text(owner)])?.get_cloned(0)
+}
+
+/// Messages are saved without the contents of their files. This puts them back.
+fn with_files(messages: Vec<agent.Message>) -> Vec<agent.Message> needs { sql.Db } fails { sql.Error } {
+    let whole: Vec<agent.Message> = []
+    for m in messages {
+        let parts: Vec<agent.Part> = []
+        for p in m.parts {
+            parts.push(if p is .File { id, name, media_type, .. } {
+                let data = sql.scalar_opt<str>("SELECT data FROM files WHERE id = ?", [sql.text(id)])?
+                agent.Part.File { id: id.clone(), name: name.clone(), media_type: media_type.clone(), data: data ?? "" }
+            } else { p.clone() })
+        }
+        whole.push(agent.Message { role: m.role, parts })
+    }
+    whole
 }
 
 fn calls_tools(m: agent.Message) -> bool { m.parts.any({ p => p is .ToolCall { .. } }) }
@@ -201,10 +354,11 @@ fn resume_run(run: str, owner: str) -> Option<i64> needs { sql.Db } fails { sql.
 @derive(sql.Row)
 struct Listed { id: str, updated_ms: i64, question: str }
 
-/// The owner's latest conversations, newest first, each with the message it began with.
+/// The owner's latest conversations, newest first, each with the message it began with. Those from
+/// AG-UI are left out: its clients have a page of their own, and some begin a new thread each time.
 fn conversations(owner: str) -> Vec<Listed> needs { sql.Db } fails { sql.Error } {
     sql.query_as<Listed>(
-        "SELECT s.id, (extract(epoch FROM r.latest) * 1000)::bigint AS updated_ms, e.body AS question FROM sessions s JOIN LATERAL (SELECT max(created_at) AS latest, (array_agg(id ORDER BY created_at))[1] AS first FROM runs WHERE session = s.id) r ON r.first IS NOT NULL JOIN events e ON e.run = r.first AND e.seq = 1 WHERE s.owner = ? ORDER BY r.latest DESC LIMIT 100",
+        "SELECT s.id, (extract(epoch FROM r.latest) * 1000)::bigint AS updated_ms, e.body AS question FROM sessions s JOIN LATERAL (SELECT max(created_at) AS latest, (array_agg(id ORDER BY created_at))[1] AS first FROM runs WHERE session = s.id) r ON r.first IS NOT NULL JOIN events e ON e.run = r.first AND e.seq = 1 WHERE s.owner = ? AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = s.id) AND coalesce(s.outside, '') NOT LIKE 'ag-ui:%' ORDER BY r.latest DESC LIMIT 100",
         [sql.text(owner)],
     )?
 }

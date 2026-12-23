@@ -11,13 +11,13 @@ blood pkg fetch
 blood check
 blood test
 blood build testbed.main -o "$work/testbed"
-for suite in server trace mcp provider page; do
+for suite in server trace mcp provider protocol page; do
   if [ $suite = server ] || [ $suite = mcp ]; then run=python3; else run="uv run --quiet"; fi
   { $run tests/${suite}_tests.py "$work/testbed" > "$work/$suite.log" 2>&1 && echo ok || echo FAILED; } > "$work/$suite.result" &
 done
 wait
 failed=0
-for suite in server trace mcp provider page; do
+for suite in server trace mcp provider protocol page; do
   echo "$suite: $(cat "$work/$suite.result")"
   if [ "$(cat "$work/$suite.result")" != ok ]; then failed=1; cat "$work/$suite.log"; fi
 done

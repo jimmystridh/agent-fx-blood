@@ -33,7 +33,7 @@ pub layer Traces.Otlp(url: str, resource: otel.Resource): Traces
         let from = 0
         while from < spans.len() {
             let to = std.num.min(from + SPANS_AT_ONCE, spans.len())
-            let sent = try send_spans(url, resource, spans.slice(from, to))
+            let sent = try send_json(url, otel.encode_spans_json(resource, spans.slice(from, to)), LONGEST_SEND_MS)
             if sent is .Err(Untraced { why }) { std.sys.Stdio.eprintln("traces: ${spans.len() - from} spans dropped: $why"); return }
             from = to
         }
@@ -42,14 +42,14 @@ pub layer Traces.Otlp(url: str, resource: otel.Resource): Traces
 
 struct Untraced { why: str }
 
-fn send_spans(url: str, resource: otel.Resource, spans: Vec<otel.SpanData>)
+fn send_json(url: str, body: str, longest_ms: u64)
     needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Untraced }
 {
     provide { http.TlsNone } {
         try {
-            let request = http.ClientRequest.post(url).with_json_body(otel.encode_spans_json(resource, spans))
+            let request = http.ClientRequest.post(url).with_json_body(body)
             if agent.models.Credentials.bearer()? is .Some(token) { request = request.with_bearer(token)? }
-            request = request.with_timeout(http.ClientTimeout { headers_ms: LONGEST_SEND_MS, idle_ms: LONGEST_SEND_MS, total_ms: LONGEST_SEND_MS })
+            request = request.with_timeout(http.ClientTimeout { headers_ms: longest_ms, idle_ms: longest_ms, total_ms: longest_ms })
             let s = http.HttpStream.open(request, http.StreamConfig { allow_http: true, allow_private_ips: true })?
             defer http.HttpStream.close(move s)
             let answer = s.read_all_text()?
@@ -152,7 +152,7 @@ fn RunTrace.saw(mut t: RunTrace, step: str, event: agent.Event, now: u64) {
         .StepStarted { step: begun } => { let _ = t.branch(begun, now) }
         .StepFinished { step: done, .. } => { let which = t.branch(done, now); t.end_step(which, "", now) }
         .StepFailed { step: failed } => { let which = t.branch(failed, now); t.end_step(which, "failed", now) }
-        .MessageAdded { .. } => {}
+        .MessageAdded { .. } | .HistoryShortened { .. } => {}
     }
 }
 

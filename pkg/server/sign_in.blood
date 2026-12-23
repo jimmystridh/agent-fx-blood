@@ -2,7 +2,13 @@ namespace agent.server
 
 /// The signed-in user. `id` never changes; `email` is for display.
 @derive(std.Json, std.Eq, std.Show)
-pub struct Caller { id: str, email: str }
+pub struct Caller {
+    id: str
+    email: str
+    /// See [[Caller.introduction]].
+    facts: Vec<Fact> = []
+    documents: Vec<str> = []
+}
 
 pub struct Denied { why: str }
 

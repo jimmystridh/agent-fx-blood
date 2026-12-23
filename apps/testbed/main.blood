@@ -53,7 +53,7 @@ struct Plan { questions: Vec<str> }
 
 /// Plans, asks an agent about every question, and answers with what they found.
 fn flow(history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome needs { agent.Model, agent.Toolbox, agent.Events, std.tasks.Tasks } fails { agent.RunError } {
-    let config = agent.Config { model: "mock" }
+    let config = agent.Config { model: "mock", files: progress.files() }
     provide { agent.Steps.Of(progress) } {
         let plan: Plan = agent.ask_for("plan", config, progress.question())?
         let found = agent.ask_each("look", config, plan.questions)
@@ -108,19 +108,21 @@ fn Tried.server(t: Tried) -> agent.mcp.Server {
 }
 
 layer TestAgents(providers_url: str, tried: str): agent.server.Agents
-    needs { agent.Model, agent.Events, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, http.HostLookup }
+    needs { agent.Model, agent.Events, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, http.HostLookup }
 {
-    fn list() -> Vec<agent.server.AgentInfo> { [agent.server.AgentInfo { name: "trouble", about: "Uses tools that go wrong" }, agent.server.AgentInfo { name: "flow", about: "Plans, looks things up and sums up" }] }
+    fn list() -> Vec<agent.server.AgentInfo> { [agent.server.AgentInfo { name: "trouble", about: "Uses tools that go wrong" }, agent.server.AgentInfo { name: "flow", about: "Plans, looks things up and sums up" }, agent.server.AgentInfo { name: "brief", about: "Shortens what was said before" }] }
     fn run(name: str, caller: agent.server.Caller, history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome fails { agent.RunError } {
         if name == "mcp" {
             let server = std.json.decode<Tried>(tried) catch { std.json.Bad { .. } => fail .UnknownAgent { name: "mcp without MCP_SERVER" } }
             return provide { agent.Toolbox.Empty, agent.Toolbox.Mcp(server.server()) } { agent.resume(agent.Config { model: "mock" }, history, progress)? }
         }
-        provide { Trouble.Live(caller), agent.Toolbox.Empty, Trouble.Tools } {
+        if name == agent.server.READER { return provide { agent.Toolbox.Empty } { agent.resume(agent.Config { model: "mock", system: "read" }, history, progress)? } }
+        provide { Trouble.Live(caller), agent.server.Memory.OnServer, agent.server.Documents.OnServer, agent.Toolbox.Empty, Trouble.Tools, agent.server.Memory.Tools, agent.server.Documents.Tools } {
             if PROVIDERS.contains(name) { return on_provider(name, providers_url, history, progress)? }
             if name == "flow" { return flow(history, progress)? }
+            if name == "brief" { return agent.resume(agent.Config { model: "mock", shorten_above: 60 }, history, progress)? }
             if name != "trouble" { fail .UnknownAgent { name: name.clone() } }
-            agent.resume(agent.Config { model: "mock" }, history, progress)?
+            agent.resume(agent.Config { model: "mock", system: caller.introduction() }, history, progress)?
         }
     }
 }

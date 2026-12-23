@@ -7,7 +7,7 @@ as those from a browser and IAP, and both programs are stopped at the same time,
 
 Needs PGHOST, PGPORT, PGUSER and PGPASSWORD for a Postgres it may create databases in.
 """
-import concurrent.futures, http.client, json, os, pathlib, signal, socket, subprocess, sys, tempfile, threading, time, uuid
+import base64, concurrent.futures, http.client, json, os, pathlib, signal, socket, subprocess, sys, tempfile, threading, time, uuid
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import mock_model
 
@@ -75,12 +75,14 @@ class Server:
 
     def session(self): return self.call("POST", "/v1/sessions")[1]["id"]
 
-    def start(self, session, order):
-        reply = self.open("POST", f"/v1/sessions/{session}/runs", {"agent": order.split()[0] if order.startswith("flow") else "trouble", "input": order})
+    def start(self, session, order, agent=None, files=()):
+        reply = self.open("POST", f"/v1/sessions/{session}/runs", {"agent": agent or (order.split()[0] if order.startswith("flow") else "trouble"), "input": order, "files": list(files)})
         assert reply.status == 200, (reply.status, reply.read())
         return reply.headers["x-run-id"], events(reply)
 
-    def ask(self, order, session=None): return list(self.start(session or self.session(), order)[1])
+    def ask(self, order, session=None, **how): return list(self.start(session or self.session(), order, **how)[1])
+
+    def add(self, run, words): return self.call("POST", f"/v1/runs/{run}/messages", {"input": words})[0]
 
     def follow(self, run, after=0): return events(self.open("GET", f"/v1/runs/{run}/events?after={after}"))
 
@@ -154,7 +156,7 @@ def reconnects_without_losing_or_repeating_text(s):
 def remembers_the_conversation(s):
     session = s.session()
     s.ask("say first", session); s.ask("say second", session)
-    roles = next([m["role"] for m in r["messages"]] for r in reversed(mock_model.requests) if r["messages"][-1]["content"] == "say second")
+    roles = [m["role"] for m in conversation("say second")]
     assert roles == ["user", "assistant", "user"], roles
 
 def uses_tools_as_the_signed_in_user(s):
@@ -177,6 +179,14 @@ def only_harmless_tools_run_side_by_side(s):
     return f"{together:.1f} s and {apart:.1f} s"
 
 def results(es): return [p["ToolResult"] for e in es if e["type"] == "message" and e["data"]["role"] == "tool" for p in e["data"]["parts"]]
+
+def files_go_along_with_the_steps_of_a_workflow(s, database):
+    word = f"look at {uuid.uuid4().hex}"
+    run, stream = s.start(s.session(), "flow " + json.dumps({"questions": [f"say {word}"]}), files=[sent("a.png", "image/png", PNG)]); es = list(stream)
+    assert outcome(es)["status"] == "completed", es[-1]
+    assert "base64," in json.dumps(asked(f"say {word}")[-1]), asked(f"say {word}")
+    data = base64.b64encode(PNG).decode()
+    assert data not in json.dumps([e["data"] for e in es]) and psql(f"SELECT count(*) FROM events WHERE run = '{run}' AND body LIKE '%{data[:60]}%'", database) == "0"
 
 def a_crashing_tool_is_reported_to_the_model(s):
     _, other = s.start(s.session(), "say " + " ".join("w" for _ in range(30)))
@@ -287,14 +297,17 @@ def a_worker_waits_until_its_tool_call_is_saved(_):
         job = {"agent": "trouble", "caller": {"id": "1", "email": "a@example.com"}, "history": [], "progress": {"added": [{"role": "user", "parts": [{"Text": {"text": question}}]}]}}
         worker = subprocess.Popen([PROGRAM, "worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={"PATH": os.environ["PATH"], "MODEL_URL": f"http://127.0.0.1:{MODEL_PORT}/v1/chat/completions"})
         worker.stdin.write(json.dumps(job) + "\n"); worker.stdin.flush()
-        for line in worker.stdout:
-            if json.loads(line) == "Committing": break
+        def said():
+            for line in worker.stdout:
+                if "Asking" in line: worker.stdin.write("{}\n"); worker.stdin.flush()
+                else: yield json.loads(line)
+        next(line for line in said() if line == "Committing")
         time.sleep(0.3)
         assert not note.exists()
-        if answer: worker.stdin.write(answer); worker.stdin.flush(); lines = worker.stdout.readlines()
+        if answer: worker.stdin.write(answer); worker.stdin.flush(); lines = list(said())
         worker.stdin.close(); worker.wait(10)
         assert (note.read_text() if note.exists() else None) == written
-        assert not answer or json.loads(lines[-1]) == "Finished", lines[-1:]
+        assert not answer or lines[-1] == "Finished", lines[-1:]
 
 def conversations_are_listed_and_deleted(s, database):
     ann = Server(database, user=f"{uuid.uuid4()}@example.com").ready()
@@ -377,14 +390,14 @@ def others_cannot_see_it(s, database):
         assert other.call("POST", f"/v1/sessions/{session}/runs", {"agent": "trouble", "input": "say x"})[0] == 404
     finally: other.kill()
 
-def another_server_can_show_a_run(s, database):
-    other = Server(database).ready()
+def another_server_can_show_a_run(database):
+    s, other = Server(database).ready(), Server(database).ready()
     try:
         words = [f"w{i}" for i in range(40)]
         run, stream = s.start(s.session(), "say " + " ".join(words))
         elsewhere = list(other.follow(run))
         assert text(elsewhere).split() == words and outcome(elsewhere)["status"] == "completed"
-    finally: other.kill()
+    finally: s.kill(); other.kill()
 
 def a_killed_server_loses_nothing(database):
     first, second = Server(database).ready(), Server(database).ready()
@@ -526,7 +539,7 @@ def iap_tokens_are_checked(database):
     me = lambda token: s.call("GET", "/v1/me", headers={"x-goog-iap-jwt-assertion": token})
     try:
         with concurrent.futures.ThreadPoolExecutor(8) as pool: answers = list(pool.map(me, tokens["good"][1:]))
-        assert me(tokens["good"][0]) == (200, {"email": "ada@example.com", "agents": [{"name": "trouble", "about": "Uses tools that go wrong"}, {"name": "flow", "about": "Plans, looks things up and sums up"}]})
+        assert me(tokens["good"][0]) == (200, {"email": "ada@example.com", "agents": [{"name": "trouble", "about": "Uses tools that go wrong"}, {"name": "flow", "about": "Plans, looks things up and sums up"}, {"name": "brief", "about": "Shortens what was said before"}]})
         assert all(status == 200 for status, _ in answers), answers
         wrongly = [name for name, token in tokens["bad"].items() if me(token)[0] != 401]
         assert not wrongly, wrongly
@@ -540,11 +553,167 @@ def a_failed_run_does_not_break_the_conversation(s):
     sent = next(r["messages"] for r in reversed(mock_model.requests) if r["messages"][-1]["content"] == "say still here")
     assert not any("tool_calls" in m for m in sent), sent
 
-SHARED = [streams_text_as_it_is_written, replays_a_finished_run, reconnects_without_losing_or_repeating_text, remembers_the_conversation, uses_tools_as_the_signed_in_user, only_harmless_tools_run_side_by_side,
+PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256))
+def sent(name, kind, data): return {"name": name, "media_type": kind, "data": base64.b64encode(data).decode()}
+def asked(order): return next(r["messages"] for r in reversed(mock_model.requests) if any(order in json.dumps(m["content"], ensure_ascii=False) for m in r["messages"][-1:] + [m for m in r["messages"] if m["role"] == "user"][-1:]))
+def conversation(order): return [m for m in asked(order) if m["role"] != "system"]
+def system_of(messages): return next((m["content"] for m in messages if m["role"] == "system"), "")
+
+def files_reach_the_model_and_nobody_else(s, database):
+    session, name = s.session(), "å \n b.png"
+    es = s.ask("say seen", session, files=[sent(name, "image/jpeg", PNG), sent("c.csv", "text/csv", "å,b".encode())])
+    assert outcome(es)["status"] == "completed", es[-1]
+    parts = asked("say seen")[-1]["content"]
+    assert parts[0] == {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(PNG).decode()}} and "å,b" in parts[1]["text"], parts
+    file = es[0]["data"]["parts"][0]["File"]
+    assert (file["name"], file["media_type"], file["data"]) == ("å  b.png", "image/png", ""), file
+    reply = s.open("GET", f"/v1/files/{file['id']}")
+    assert reply.status == 200 and reply.read() == PNG and reply.headers["Content-Type"] == "image/png" and reply.headers["X-Content-Type-Options"] == "nosniff"
+    s.ask("say again", session)
+    assert conversation("say again")[0]["content"][0]["image_url"]["url"].endswith(base64.b64encode(PNG).decode())
+    other = Server(database, user="eve@example.com").ready()
+    try: assert other.call("GET", f"/v1/files/{file['id']}")[0] == 404
+    finally: other.kill()
+    only_a_file = s.ask("", session, files=[sent("d.png", "image/png", PNG)])
+    assert text(only_a_file) == "1 files", text(only_a_file)
+
+def unusable_files_are_refused(s):
+    session = s.session()
+    post = lambda *files: s.call("POST", f"/v1/sessions/{session}/runs", {"agent": "trouble", "input": "say x", "files": list(files)})
+    for files in ([sent("a.png", "image/png", b"\0\1\2")], [{"name": "a", "media_type": "text/plain", "data": "not base64!"}], [sent("a.txt", "text/plain", b"x")] * 6, [sent("a.txt", "text/plain", b"")]):
+        status, body = post(*files)
+        assert status == 400 and body["message"], (status, body)
+    big = sent("big.pdf", "application/pdf", b"%PDF-1.7" + b"x" * 9_000_000)
+    es = s.ask("say big", session, files=[big])
+    assert outcome(es)["status"] == "completed", json.dumps(es[1:])[:600]
+    assert post(big)[0] == 400
+    try: assert post({"name": "huge", "media_type": "text/plain", "data": "A" * 14_700_000})[0] == 413
+    except OSError: pass  # refused before all of it was sent
+
+def a_file_that_got_no_answer_is_left_out_later(s):
+    session = s.session()
+    assert outcome(s.ask("status 400", session, files=[sent("bad.png", "image/png", PNG)]))["status"] == "failed"
+    s.ask("say later", session)
+    assert "never got an answer" in json.dumps(conversation("say later")[0]) and "image_url" not in json.dumps(asked("say later"))
+
+def words_during_a_run_are_answered_in_it(s):
+    session = s.session()
+    run, stream = s.start(session, "say " + "w " * 30)
+    assert s.add(run, "say and more") == 202
+    es = list(stream)
+    assert outcome(es)["status"] == "completed" and text(es).split() == ["w"] * 30 + ["and", "more"], text(es)
+    assert [e["data"]["role"] for e in es if e["type"] == "message"] == ["user", "assistant", "user", "assistant"]
+    assert s.add(run, "say too late") == 409 and s.add("nothing", "say x") == 404 and s.add(run, " ") == 400
+    s.ask("say next", session)
+    assert [m["role"] for m in conversation("say next")] == ["user", "assistant", "user", "assistant", "user"]
+
+def words_nobody_read_are_dropped_with_the_run(s):
+    session = s.session()
+    run, stream = s.start(session, "say " + "w " * 60)
+    next(e for e in stream if e["type"] == "text.delta")
+    assert s.add(run, "say never read") == 202
+    s.call("DELETE", f"/v1/runs/{run}"); es = list(stream)
+    assert outcome(es)["status"] == "cancelled" and "never read" not in json.dumps([e["data"] for e in es])
+    es = list(events(s.open("POST", f"/v1/runs/{run}/resume", {})))
+    assert outcome(es)["status"] == "completed" and "never read" not in json.dumps([e["data"] for e in es]), es[-1]
+
+def no_words_are_lost_at_the_end_of_a_run(s):
+    def one(i):
+        run, stream = s.start(s.session(), "say a b")
+        time.sleep(i * 0.012)
+        accepted = s.add(run, f"say extra{i}")
+        es = list(stream)
+        assert outcome(es)["status"] == "completed", es[-1]
+        assert accepted in (202, 409) and (f"extra{i}" in text(es)) == (accepted == 202), (accepted, text(es))
+        assert kinds(es).count("run.finished") == 1
+        return accepted
+    with concurrent.futures.ThreadPoolExecutor(8) as pool: answers = list(pool.map(one, range(40)))
+    assert len(set(answers)) == 2, answers
+    return f"{answers.count(202)} in time, {answers.count(409)} too late"
+
+def facts_are_remembered_until_forgotten(s, database):
+    s.ask('tools [["remember", {"fact": "Likes tea"}], ["remember", {"fact": "Likes tea"}]]')
+    facts = [f for f in s.call("GET", "/v1/facts")[1]["facts"] if f["text"] == "Likes tea"]
+    assert len(facts) == 1, facts
+    s.ask("say hello facts")
+    assert f"[{facts[0]['id']}] Likes tea" in system_of(asked("say hello facts"))
+    other = Server(database, user="eve@example.com").ready()
+    try:
+        assert other.call("GET", "/v1/facts")[1]["facts"] == [] and other.call("DELETE", f"/v1/facts/{facts[0]['id']}")[0] == 404
+        assert results(other.ask('tools [["forget", {"number": %d}]]' % facts[0]["id"]))[0]["is_error"]
+    finally: other.kill()
+    es = s.ask('tools [["forget", {"number": %d}], ["remember", {"fact": "%s"}]]' % (facts[0]["id"], "x" * 501))
+    assert [r["is_error"] for r in results(es)] == [False, True], results(es)
+    assert not any(f["text"] == "Likes tea" for f in s.call("GET", "/v1/facts")[1]["facts"])
+
+def starting_leaves_the_tables_alone(database):
+    version = lambda: psql("SELECT count(*), min(version) FROM schema_is", database)
+    first = Server(database).ready(); before = version()
+    reader = subprocess.Popen([os.environ.get("PSQL", "psql"), "-qAt", "-d", database, "-c", "BEGIN; SELECT count(*) FROM runs, sessions; SELECT pg_sleep(5); COMMIT"], stdout=subprocess.DEVNULL)
+    time.sleep(0.5); began = time.monotonic(); second = Server(database).ready(); took = time.monotonic() - began
+    waited = reader.poll() is not None; reader.wait(); first.kill(); second.kill()
+    assert not waited and version() == before and before.startswith("1|"), (took, before)
+
+def documents_can_be_searched(s, database):
+    def found(s, words):
+        es = s.ask("tools " + json.dumps([["search_documents", {"words": words}]]))
+        assert results(es), json.dumps(es)[-900:]
+        return results(es)[0]
+    add = lambda name, kind, data: s.call("POST", "/v1/documents", sent(name, kind, data))
+    guide = "# Resor\n\nResor bokas av den som reser. Hotell får kosta 1500 kronor.\n\n# Food\n\nMeals are reimbursed, but it's not the case for O'Brien & co."
+    status, body = add("Guide.md", "text/markdown", guide.encode())
+    assert status == 201 and [(d["name"], d["status"]) for d in body["documents"]] == [("Guide.md", "ready")], body
+    assert "1500 kronor" in found(s, "hotellet kostnad")["content"] and "[Guide.md, passage 1 of 2]" in found(s, "boka resa")["content"]
+    assert "Meals" in found(s, "reimbursing a meal' | & !")["content"] and found(s, "the and")["is_error"] and found(s, "")["is_error"] and found(s, "zebra")["is_error"]
+    es = s.ask('tools [["read_document", {"name": "Guide.md", "from_passage": 2}], ["read_document", {"name": "Guide.md", "from_passage": 3}]]')
+    assert [r["is_error"] for r in results(es)] == [False, True] and "Hotell" not in results(es)[0]["content"]
+    assert "- Guide.md" in system_of(asked("read_document"))
+    assert add("Report.pdf", "application/pdf", b"%PDF-1.7\nThe quarterly walrus report.")[0] == 201
+    until(lambda: {d["name"]: d["status"] for d in s.call("GET", "/v1/documents")[1]["documents"]}["Report.pdf"] == "ready")
+    assert "quarterly walrus" in found(s, "walruses")["content"]
+    assert not any("walrus report" in c["title"] or c["title"] == "Report.pdf" for c in s.call("GET", "/v1/sessions")[1]["sessions"])
+    assert psql("SELECT count(*) FROM files WHERE name = 'Report.pdf'", database) == "0"
+    assert add("empty.pdf", "application/pdf", b"%PDF-1.7\n")[0] == 201
+    until(lambda: {d["name"]: d["status"] for d in s.call("GET", "/v1/documents")[1]["documents"]}["empty.pdf"] == "failed")
+    assert add("a.png", "image/png", PNG)[0] == 400
+    other = Server(database, user="eve@example.com").ready()
+    try:
+        assert found(other, "walruses")["is_error"] and other.call("GET", "/v1/documents")[1]["documents"] == []
+        assert other.call("DELETE", f"/v1/documents/{body['documents'][0]['id']}")[0] == 404
+    finally: other.kill()
+    add("Guide.md", "text/markdown", b"Nothing here now")
+    assert found(s, "hotell")["is_error"] and len(s.call("GET", "/v1/documents")[1]["documents"]) == 3
+    for d in s.call("GET", "/v1/documents")[1]["documents"]: assert s.call("DELETE", f"/v1/documents/{d['id']}")[0] == 204
+    assert found(s, "walruses")["is_error"]
+
+def long_conversations_are_shortened_once(s):
+    session = s.session()
+    for i in range(3): s.ask(f"say answer{i} " + "word " * 25, session, agent="brief")
+    es = s.ask("say final", session, agent="brief")
+    assert "history.shortened" in kinds(es) and text(es) == "final ", kinds(es)
+    sent = conversation("say final")
+    assert "summary of " in sent[0]["content"] and [m["role"] for m in sent] == ["user", "assistant", "user"], sent
+    es = s.ask("say after", session, agent="trouble")
+    sent = conversation("say after")
+    assert "summary of " in sent[0]["content"] and [m["content"] for m in sent[-3:]] == ["say final", "final ", "say after"], sent
+    shown = s.call("GET", f"/v1/sessions/{session}/runs")[1]["runs"]
+    assert len(shown) == 5 and "answer0" in json.dumps(shown[0])
+
+def search_suggestions_get_a_page_of_their_own(s, database):
+    run, stream = s.start(s.session(), "say x"); list(stream)
+    source = {"Sources": {"links": [{"title": "A", "url": "https://a.example"}], "marks": [], "suggestions": "<style>.chip{}</style><script>alert(1)</script>"}}
+    psql("UPDATE events SET body = '" + json.dumps({"role": "assistant", "parts": [source]}, separators=(",", ":")) + f"' WHERE run = '{run}' AND seq = (SELECT max(seq) - 1 FROM events WHERE run = '{run}')", database)
+    reply = s.open("GET", f"/v1/runs/{run}/suggestions"); page = reply.read().decode()
+    assert reply.status == 200 and ".chip" in page and "sandbox" in reply.headers["Content-Security-Policy"] and "script-src" not in reply.headers["Content-Security-Policy"]
+    assert "chip" not in json.dumps([e["data"] for e in s.follow(run)])
+
+SHARED = [files_go_along_with_the_steps_of_a_workflow, files_reach_the_model_and_nobody_else, unusable_files_are_refused, a_file_that_got_no_answer_is_left_out_later, words_during_a_run_are_answered_in_it, words_nobody_read_are_dropped_with_the_run, no_words_are_lost_at_the_end_of_a_run, facts_are_remembered_until_forgotten,
+          documents_can_be_searched, long_conversations_are_shortened_once, search_suggestions_get_a_page_of_their_own,
+          streams_text_as_it_is_written, replays_a_finished_run, reconnects_without_losing_or_repeating_text, remembers_the_conversation, uses_tools_as_the_signed_in_user, only_harmless_tools_run_side_by_side,
           a_crashing_tool_is_reported_to_the_model, a_tool_that_always_crashes_ends_the_run, a_workflow_keeps_its_steps_apart, a_failed_run_can_be_continued, an_impossible_position_is_harmless, long_answers_arrive_whole_even_when_read_slowly, a_long_conversation_comes_in_parts,
           a_running_answer_is_only_told_once, a_worker_waits_until_its_tool_call_is_saved, conversations_are_listed_and_deleted, a_tool_that_prints_fails_the_run, model_errors_reach_the_user, a_run_can_be_cancelled, one_run_at_a_time, bad_requests_are_refused,
-          unusual_text_survives, closed_browsers_are_forgotten, many_runs_at_once, a_failed_run_does_not_break_the_conversation, others_cannot_see_it, another_server_can_show_a_run]
-OWN = [a_killed_server_loses_nothing, a_lost_database_connection_does_not_stop_a_run, viewers_of_a_deleted_conversation_are_let_go, a_deployment_in_mid_answer_loses_nothing, a_short_answer_finishes_during_shutdown, a_run_that_takes_too_long_is_stopped, a_killed_workflow_repeats_nothing_that_finished,
+          unusual_text_survives, closed_browsers_are_forgotten, many_runs_at_once, a_failed_run_does_not_break_the_conversation, others_cannot_see_it]
+OWN = [another_server_can_show_a_run, starting_leaves_the_tables_alone, a_killed_server_loses_nothing, a_lost_database_connection_does_not_stop_a_run, viewers_of_a_deleted_conversation_are_let_go, a_deployment_in_mid_answer_loses_nothing, a_short_answer_finishes_during_shutdown, a_run_that_takes_too_long_is_stopped, a_killed_workflow_repeats_nothing_that_finished,
        a_tool_that_takes_too_long_is_reported_to_the_model, old_conversations_are_deleted,
        runs_wait_for_a_free_place, sign_in_cannot_be_switched_off_on_cloud_run, requests_without_a_token_are_refused, iap_tokens_are_checked]
 

@@ -9,6 +9,7 @@ against OpenTelemetry's own types. Needs the same Postgres settings as server_te
 """
 import base64, collections, concurrent.futures, http.server, json, os, threading, time
 from google.protobuf.json_format import ParseDict
+from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceRequest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 os.environ.setdefault("FIRST_PORT", "19600")
 from server_tests import MODEL_PORT, Server, free_port, mock_model, outcome, psql, until
@@ -18,12 +19,15 @@ class Receiver(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, mood="well"):
-        self.mood, self.bodies, self.spans, self.headers, self.problems = mood, [], [], [], []
+        self.mood, self.bodies, self.spans, self.metrics, self.headers, self.problems = mood, [], [], [], [], []
         super().__init__(("127.0.0.1", free_port()), Handler)
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     @property
     def url(self): return f"http://127.0.0.1:{self.server_address[1]}/v1/traces"
+
+    @property
+    def metrics_url(self): return self.url.replace("traces", "metrics")
 
     def of(self, run): return [s for s in self.spans if s["traceId"] == run]
 
@@ -36,6 +40,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.server.mood == "refusing": self.send_response(403); self.end_headers(); return
         try:
             request = json.loads(body)
+            if self.path == "/v1/metrics":
+                parsed = ParseDict(request, ExportMetricsServiceRequest())
+                self.server.metrics += [(m.name, m.unit, p) for r in parsed.resource_metrics for scope in r.scope_metrics for m in scope.metrics for p in m.histogram.data_points]
+                self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers(); return
             spans = [s for r in request["resourceSpans"] for scope in r["scopeSpans"] for s in scope["spans"]]
             self.server.bodies.append(body); self.server.headers.append(dict(self.headers)); self.server.spans += json.loads(json.dumps(spans))
             for s in spans:
@@ -75,6 +83,24 @@ def a_run_becomes_one_trace(database):
         assert not receiver.problems, receiver.problems
     finally: s.kill()
 
+def runs_are_measured(database):
+    receiver = Receiver()
+    s = Server(database, METRICS_URL=receiver.metrics_url).ready()
+    try:
+        for order in ('tools [["whoami", {}]]', "say x"): asked(s, order)
+        said = lambda p: {a.key: a.value.string_value for a in p.attributes}
+        count = lambda: sum(p.count for n, _, p in receiver.metrics if n == "gen_ai.client.operation.duration")
+        until(lambda: count() >= 6, 15)
+        assert not receiver.problems, receiver.problems
+        duration = "gen_ai.client.operation.duration"
+        whole = lambda key, value: sum(p.count for n, _, p in receiver.metrics if n == duration and said(p).get(key) == value)
+        assert (whole("gen_ai.request.model", "mock"), whole("gen_ai.tool.name", "whoami"), whole("gen_ai.agent.name", "trouble")) == (3, 1, 2), receiver.metrics
+        points = [(n, u, p) for n, u, p in receiver.metrics]
+        assert {(n, u) for n, u, _ in points} == {(duration, "s"), ("gen_ai.client.token.usage", "{token}")}
+        for _, _, p in points: assert sum(p.bucket_counts) == p.count and len(p.bucket_counts) == len(p.explicit_bounds) + 1 and p.start_time_unix_nano < p.time_unix_nano
+        seen = len(receiver.metrics); time.sleep(6); assert len(receiver.metrics) == seen, "told twice"
+    finally: s.kill()
+
 def failures_show_what_failed(database):
     receiver = Receiver()
     s = Server(database, TRACES_URL=receiver.url).ready()
@@ -112,7 +138,7 @@ def stopping_sends_the_last_traces(database):
 
 def a_bad_receiver_harms_nothing(database):
     refusing, hanging = Receiver("refusing"), Receiver("hanging")
-    servers = [Server(database, TRACES_URL=url).ready() for url in (refusing.url, hanging.url, f"http://127.0.0.1:{free_port()}/v1/traces")]
+    servers = [Server(database, TRACES_URL=url, METRICS_URL=url.replace("traces", "metrics")).ready() for url in (refusing.url, hanging.url, f"http://127.0.0.1:{free_port()}/v1/traces")]
     try:
         for _ in range(3):
             for s in servers: assert outcome(asked(s, "say a b c")[1])["status"] == "completed"
@@ -128,7 +154,7 @@ def a_bad_receiver_harms_nothing(database):
 
 def main():
     mock_model.start(MODEL_PORT)
-    tests = [a_run_becomes_one_trace, failures_show_what_failed, a_workflow_shows_its_steps, stopping_sends_the_last_traces, a_bad_receiver_harms_nothing]
+    tests = [runs_are_measured, a_run_becomes_one_trace, failures_show_what_failed, a_workflow_shows_its_steps, stopping_sends_the_last_traces, a_bad_receiver_harms_nothing]
     def attempt(i):
         database = f"agent_traces_{os.getpid()}_{i}"; psql(f"CREATE DATABASE {database}")
         try: return None, tests[i](database)

@@ -1,0 +1,40 @@
+namespace agent.server.metrics_tests
+
+fn span(seconds: u64, attributes: Vec<otel.Attribute>, is_root: bool = false) -> otel.SpanData {
+    otel.SpanData {
+        context: otel.SpanContext.new(otel.TraceId.from_halves(1, 2), otel.SpanId.from_u64(3), otel.TraceFlags.sampled(), false)
+        parent_span_id: if is_root { otel.SpanId.invalid() } else { otel.SpanId.from_u64(4) }
+        start_time_unix_nano: 0
+        end_time_unix_nano: seconds * 1000000000
+        attributes: attributes.clone()
+    }
+}
+
+fn chat(model: str, input: i64) -> Vec<otel.Attribute> {
+    [otel.Attribute.int("gen_ai.usage.input_tokens", input), otel.Attribute.int("gen_ai.usage.output_tokens", 3), otel.Attribute.str("gen_ai.operation.name", "chat"), otel.Attribute.str("gen_ai.request.model", model), otel.Attribute.str("gen_ai.conversation.id", "secret")]
+}
+
+fn step(name: str) -> Vec<otel.Attribute> { [otel.Attribute.str("gen_ai.operation.name", "invoke_agent"), otel.Attribute.str("gen_ai.agent.name", name), otel.Attribute.int("gen_ai.usage.input_tokens", 5)] }
+
+test "calls are counted per model, and whole runs per agent" {
+    let t = agent.server.Tally { since: 7 }
+    t.add(span(2, chat("m", 100)))
+    t.add(span(3, chat("m", 5000)))
+    t.add(span(200, chat("n", 1)))
+    t.add(span(4, step("read/1")))
+    t.add(span(9, step("Research"), true))
+    let v = std.json.Value.parse(t.encode(otel.Resource.with_service_name("s"), 9))?
+    assert t.encode(otel.Resource.with_service_name("s"), 9).contains("secret") == false
+    let metrics = v.get("resourceMetrics")?.at(0)?.get("scopeMetrics")?.at(0)?.get("metrics")?
+    let durations = metrics.at(0)?.get("histogram")?
+    assert durations.get("aggregationTemporality")?.as_i64() == .Some(1)
+    assert durations.get("dataPoints")?.len() == 3
+    let first = durations.get("dataPoints")?.at(0)?
+    assert first.get("count")?.as_str() == .Some("2") && first.get("sum")?.as_f64() == .Some(5.0)
+    assert first.get("bucketCounts")?.len() == first.get("explicitBounds")?.len() + 1
+    assert first.get("bucketCounts")?.at(8)?.as_str() == .Some("1") && first.get("bucketCounts")?.at(9)?.as_str() == .Some("1")
+    let slow = durations.get("dataPoints")?.at(1)?.get("bucketCounts")?
+    assert slow.at(slow.len() - 1)?.as_str() == .Some("1")
+    assert durations.get("dataPoints")?.at(2)?.encode().contains("Research")
+    assert metrics.at(1)?.get("histogram")?.get("dataPoints")?.len() == 4
+}

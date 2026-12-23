@@ -26,7 +26,24 @@ function copier(textOf) {
 
 // Limits on length and depth keep text that was made to be slow from freezing the page.
 const DEEPEST = 12;
-const INLINE = /(`+)([\s\S]{0,3000}?[^`])\1(?!`)|\*\*(?=\S)([\s\S]{0,3000}?\S)\*\*(?!\*)|~~(?=\S)([\s\S]{0,3000}?\S)~~|\*(?=[^\s*])([^*]{0,3000}[^\s*])\*|(?<![\w])_(?=[^\s_])([^_]{0,3000}[^\s_])_(?![\w])|\[([^\]]{0,1000})\]\(<?((?:[^\s()<>]|\([^\s()<>]*\))+)>?(?:\s+"[^"]*")?\)|<?(https?:\/\/[^\s<>]+)>?|\\([\\`*_{}[\]()#+\-.!|>~])/;
+const INLINE = /\uE000(\d+)\uE001|(`+)([\s\S]{0,3000}?[^`])\2(?!`)|\*\*(?=\S)([\s\S]{0,3000}?\S)\*\*(?!\*)|~~(?=\S)([\s\S]{0,3000}?\S)~~|\*(?=[^\s*])([^*]{0,3000}[^\s*])\*|(?<![\w])_(?=[^\s_])([^_]{0,3000}[^\s_])_(?![\w])|\[([^\]]{0,1000})\]\(<?((?:[^\s()<>]|\([^\s()<>]*\))+)>?(?:\s+"[^"]*")?\)|<?(https?:\/\/[^\s<>\uE000]+)>?|\\([\\`*_{}[\]()#+\-.!|>~])/;
+
+// Places that a web page backs up are marked with its number between two characters that mean nothing in text.
+const unmarked = text => text.replace(/\uE000\d+\uE001/g, "");
+
+/** Puts the numbers of `sources` into `text`. Their places are counted in UTF-8 bytes. */
+function withMarks(text, sources) {
+  text = text.replace(/[\uE000\uE001]/g, "");
+  if (!sources?.marks.length) return text;
+  const bytes = new TextEncoder().encode(text), decoder = new TextDecoder();
+  let out = "", from = 0;
+  for (const { end, link } of [...sources.marks].sort((a, b) => a.end - b.end || a.link - b.link)) {
+    if (end > bytes.length) break;
+    out += decoder.decode(bytes.slice(from, end)) + `\uE000${link + 1}\uE001`;
+    from = end;
+  }
+  return out + decoder.decode(bytes.slice(from));
+}
 
 function link(address, ...children) {
   let url;
@@ -47,17 +64,18 @@ function inline(text, depth = 0) {
     if (!m) { out.push(text); break; }
     if (m.index) out.push(text.slice(0, m.index));
     let rest = text.slice(m.index + m[0].length);
-    if (m[1]) out.push(make("code", "", m[2].trim() || m[2]));
-    else if (m[3]) out.push(make("strong", "", ...inline(m[3], depth + 1)));
-    else if (m[4]) out.push(make("s", "", ...inline(m[4], depth + 1)));
-    else if (m[5] ?? m[6]) out.push(make("em", "", ...inline(m[5] ?? m[6], depth + 1)));
-    else if (m[8]) out.push(link(m[8], ...inline(m[7], depth + 1)) ?? m[0]);
-    else if (m[9]) {
-      let address = m[9].replace(/[.,;:!?'"*_]+$/, "");
+    if (m[1]) out.push(make("sup", "mark", m[1]));
+    else if (m[2]) out.push(make("code", "", unmarked(m[3]).trim() || m[3]));
+    else if (m[4]) out.push(make("strong", "", ...inline(m[4], depth + 1)));
+    else if (m[5]) out.push(make("s", "", ...inline(m[5], depth + 1)));
+    else if (m[6] ?? m[7]) out.push(make("em", "", ...inline(m[6] ?? m[7], depth + 1)));
+    else if (m[9]) out.push(link(unmarked(m[9]), ...inline(m[8], depth + 1)) ?? m[0]);
+    else if (m[10]) {
+      let address = m[10].replace(/[.,;:!?'"*_]+$/, "");
       while (address.endsWith(")") && address.split(")").length > address.split("(").length) address = address.slice(0, -1);
-      if (!m[0].startsWith("<")) rest = m[9].slice(address.length) + rest;
+      if (!m[0].startsWith("<")) rest = m[10].slice(address.length) + rest;
       out.push(link(address, address) ?? address);
-    } else out.push(m[10]);
+    } else out.push(m[11]);
     text = rest;
   }
   return out;
@@ -69,7 +87,8 @@ const RULE = /^\s*([-*_])(\s*\1){2,}\s*$/;
 const ENDS_PARAGRAPH = /^\s*(>|#{1,6}\s|`{3}|~{3}|[-*+]\s+\S|1[.)]\s|([-*_])(\s*\2){2,}\s*$)/;
 const indentOf = line => line.length - line.trimStart().length;
 
-function codeBlock(text) {
+function codeBlock(marked) {
+  const text = unmarked(marked);
   const block = make("div", "block", make("pre", "", make("code", "", text)));
   block.append(copier(() => text));
   return block;
@@ -177,8 +196,51 @@ async function* eventsOf(reply) {
   }
 }
 
+// ---- Files.
+
+const MOST_FILES = 5, MOST_BYTES = 10_000_000, WIDEST = 2048;
+
+const base64 = blob => new Promise((done, failed) => {
+  const reader = new FileReader();
+  reader.onload = () => done(reader.result.slice(reader.result.indexOf(",") + 1));
+  reader.onerror = () => failed(new Error("The file can't be read."));
+  reader.readAsDataURL(blob);
+});
+
+/** Models see no more in larger pictures, so those are made smaller before they are sent. */
+async function smaller(file) {
+  if (!/^image\/(png|jpeg|webp)$/.test(file.type)) return file;
+  const picture = await createImageBitmap(file).catch(() => null);
+  const scale = picture && Math.min(1, WIDEST / Math.max(picture.width, picture.height));
+  if (!picture || scale === 1 && file.size < 1_500_000) return file;
+  const canvas = Object.assign(document.createElement("canvas"), { width: Math.round(picture.width * scale), height: Math.round(picture.height * scale) });
+  canvas.getContext("2d").drawImage(picture, 0, 0, canvas.width, canvas.height);
+  const kind = file.type === "image/png" ? "image/webp" : file.type;
+  const blob = await new Promise(done => canvas.toBlob(done, kind, 0.88));
+  return blob && blob.size < file.size ? new File([blob], file.name, { type: blob.type }) : file;
+}
+
+const sendable = async file => ({ name: file.name || "file", media_type: file.type || "text/plain", data: await base64(file) });
+
+function shownFile({ name, media_type, address }) {
+  const node = make("a", "file", media_type.startsWith("image/") ? Object.assign(make("img"), { src: address, alt: name }) : name);
+  node.href = address;
+  node.target = "_blank";
+  node.rel = "noopener";
+  node.title = name;
+  return node;
+}
+
+function shownQuestion(text, files) {
+  const node = make("div", "asked");
+  if (files.length) node.append(make("div", "files", ...files.map(shownFile)));
+  if (text) node.append(make("h2", "question", text));
+  return node;
+}
+
 // ---- One question and its answer, built from the run's events. Old and running answers use the same code.
 
+const partsOf = (message, kind) => message.parts.flatMap(p => p[kind] ? [p[kind]] : []);
 const textOf = message => message.parts.map(p => p.Text?.text ?? "").join("");
 const short = n => n < 1000 ? `${n}` : `${(n / 1000).toFixed(n < 10000 ? 1 : 0)}k`;
 const pretty = json => { try { return JSON.stringify(JSON.parse(json), null, 2); } catch { return json; } };
@@ -199,7 +261,9 @@ class Answer {
     this.agent = agent;
     this.node = make("article", "run");
     this.foot = make("div", "foot");
-    this.node.append(this.foot);
+    // What the user has said but the agent hasn't seen yet.
+    this.waiting = make("div", "waiting");
+    this.node.append(this.waiting, this.foot);
     this.calls = new Map();
     this.steps = new Map();
     this.used = { model: "", input: 0, output: 0 };
@@ -211,12 +275,38 @@ class Answer {
   forget() { this.block?.remove(); this.block = null; this.text = this.saved = ""; }
   dropUnsaved() { this.text = this.saved; if (this.block) this.show(); }
 
-  put(node) { this.foot.before(node); return node; }
+  put(node) { this.waiting.before(node); return node; }
 
-  ask(text) { if (!this.question) this.question = this.put(make("h2", "question", text)); }
+  say(text, files) {
+    const node = shownQuestion(text, files.map(f => ({ name: f.name, media_type: f.type, address: URL.createObjectURL(f) })));
+    node.unsent = { text, files };
+    this.waiting.append(node);
+    return node;
+  }
+
+  heard(message) {
+    this.waiting.firstElementChild?.remove();
+    this.put(shownQuestion(textOf(message), partsOf(message, "File").map(f => ({ ...f, address: `/v1/files/${f.id}` }))));
+  }
+
+  /** What was never seen, for the user to send again. */
+  takeUnheard() {
+    const unheard = [...this.waiting.children].map(node => node.unsent);
+    this.waiting.replaceChildren();
+    return unheard;
+  }
+
+  cite(sources, block) {
+    for (const mark of block.querySelectorAll("sup.mark")) {
+      const source = sources.links[mark.textContent - 1], to = source && link(source.url, mark.textContent);
+      if (to) { to.title = source.title; mark.replaceChildren(to); } else mark.remove();
+    }
+    if (sources.links.length) this.put(make("p", "sources", "Sources: ", ...sources.links.flatMap(({ title, url }, i) => [i ? " · " : "", `${i + 1} `, link(url, title || url) ?? title])));
+    if (sources.suggestions) this.suggestions = (this.suggestions ?? 0) + 1;
+  }
 
   work() {
-    const last = this.foot.previousElementSibling;
+    const last = this.waiting.previousElementSibling;
     return last?.classList.contains("work") ? last : this.put(make("div", "work"));
   }
 
@@ -224,7 +314,7 @@ class Answer {
     this.block ??= this.put(make("div", "text"));
     this.painting ??= requestAnimationFrame(() => {
       this.painting = null;
-      if (this.block) keepingBottom(() => this.block.replaceChildren(...markdown(this.text)));
+      if (this.block) keepingBottom(() => this.block.replaceChildren(...markdown(withMarks(this.text))));
     });
   }
 
@@ -272,13 +362,26 @@ class Answer {
       case "tool.finished": this.toolDone(`:${data.id}`, data); break;
       case "usage": this.count(data); break;
       case "message":
-        if (data.role === "user") this.ask(textOf(data));
+        if (data.role === "user") this.heard(data);
         if (data.role === "assistant") {
-          const text = textOf(data);
-          if (text) { this.text = text; this.whole = text; this.block ??= this.put(make("div", "text")); this.block.replaceChildren(...markdown(text)); this.block = null; }
+          const text = textOf(data), [sources] = partsOf(data, "Sources");
+          if (text) {
+            this.whole = text;
+            const block = this.block ?? this.put(make("div", "text"));
+            block.replaceChildren(...markdown(withMarks(text, sources)));
+            this.block = null;
+            if (sources) this.cite(sources, block);
+          }
           this.forget();
         }
         break;
+      case "history.shortened": {
+        const node = row("note", "Earlier messages were summed up", "");
+        node.settle(false, "");
+        node.append(make("div", "said text", ...markdown(withMarks(data.summary))));
+        this.work().append(node);
+        break;
+      }
       case "run.finished": this.finish(data); break;
     }
   }
@@ -298,7 +401,7 @@ class Answer {
       case "message": {
         const text = textOf(data);
         if (data.role === "user" && !step.asked) { step.asked = text; step.node.querySelector(".what").textContent = text; }
-        if (data.role === "assistant" && text && !/^\s*[{[]/.test(text)) { step.said = true; step.inner.after(make("div", "said text", ...markdown(text))); }
+        if (data.role === "assistant" && text && !/^\s*[{[]/.test(text)) { step.said = true; step.inner.after(make("div", "said text", ...markdown(withMarks(text)))); }
       }
     }
   }
@@ -313,6 +416,12 @@ class Answer {
       if (this.whole) this.foot.append(copier(() => this.whole));
     } else {
       this.problem = this.put(make("p", "problem", status === "cancelled" ? "Stopped." : error || "Something went wrong."));
+    }
+    if (this.suggestions) {
+      const frame = Object.assign(make("iframe", "suggestions"), { src: `/v1/runs/${this.id}/suggestions`, title: "Google Search suggestions" });
+      frame.setAttribute("sandbox", "allow-popups allow-popups-to-escape-sandbox");
+      frame.style.height = `${this.suggestions * 4}rem`;
+      this.put(frame);
     }
     this.foot.append(make("span", "", this.agent));
     if (this.used.output) this.foot.append(make("span", "", `${short(this.used.input)} tokens read, ${short(this.used.output)} written`));
@@ -330,7 +439,7 @@ class Answer {
 
 // ---- The page.
 
-let session = location.hash.slice(1), run = null, conversations = [];
+let session = location.hash.slice(1), run = null, current = null, attached = [], conversations = [];
 
 const nearBottom = () => $("scroll").scrollHeight - $("scroll").scrollTop - $("scroll").clientHeight < 120;
 function keepingBottom(change) {
@@ -353,6 +462,7 @@ async function follow(answer, reply, last = 0) {
         failures = 0;
         keepingBottom(() => answer.take(event));
         if (event.type === "run.finished") {
+          giveBack(answer.takeUnheard());
           if (event.data.status !== "completed") answer.offerRetry(() => again(answer, last));
           return;
         }
@@ -368,46 +478,107 @@ async function follow(answer, reply, last = 0) {
 
 const stopReady = () => { $("stop").disabled = false; $("stop").textContent = "Stop"; };
 
-async function answering(work) {
-  $("send").hidden = true;
-  $("stop").hidden = false;
+/** While an answer is written, there is something to stop, and only something to send once it's written. */
+function showButtons() {
+  $("stop").hidden = !run;
+  $("send").hidden = Boolean(run) && !$("input").value.trim() && !attached.length;
+  $("input").placeholder = run ? "Add something while it works" : "Ask something";
+}
+
+async function answering(answer, work) {
+  current = answer;
   stopReady();
+  showButtons();
   try { await work(); } catch (problem) { complain(problem); }
-  run = null;
-  $("send").hidden = false;
-  $("stop").hidden = true;
+  run = current = null;
+  showButtons();
   showList();
+}
+
+/** Puts what wasn't read back where it was written. */
+function giveBack(unheard) {
+  if (!unheard.length) return;
+  $("input").value = [...unheard.map(u => u.text), $("input").value].filter(Boolean).join("\n\n");
+  attached = [...unheard.flatMap(u => u.files), ...attached].slice(0, MOST_FILES);
+  showAttached();
+}
+
+function showAttached() {
+  $("files").hidden = !attached.length;
+  $("files").replaceChildren(...attached.map(file => {
+    const remove = button("Remove", () => { attached = attached.filter(f => f !== file); showAttached(); $("input").focus(); });
+    remove.setAttribute("aria-label", `Remove ${file.name}`);
+    return make("li", "", shownFile({ name: file.name, media_type: file.type, address: URL.createObjectURL(file) }), remove);
+  }));
+  showButtons();
+}
+
+async function attach(files) {
+  for (const file of files) {
+    const ready = await smaller(file);
+    if (attached.length >= MOST_FILES) { complain(new Error(`You can send ${MOST_FILES} files at a time.`)); break; }
+    if (attached.reduce((sum, f) => sum + f.size, ready.size) > MOST_BYTES) { complain(new Error(`${file.name} is too large. The files of one question can be 10 MB together.`)); continue; }
+    if (!ready.size) { complain(new Error(`${file.name} is empty.`)); continue; }
+    attached.push(ready);
+  }
+  showAttached();
+  $("input").focus();
 }
 
 function again(answer, last) {
   if (run) return;
   run = answer.id;
-  answering(async () => follow(answer, await call("POST", `/v1/runs/${answer.id}/resume`, {}), last));
+  answering(answer, async () => follow(answer, await call("POST", `/v1/runs/${answer.id}/resume`, {}), last));
 }
 
-function ask(input) {
-  if (!input || run) return;
+/** Takes what is written and attached out of the form. */
+function takeInput() {
+  const files = attached, input = $("input").value.trim();
+  $("input").value = "";
+  attached = [];
+  showAttached();
+  return { input, files };
+}
+
+/** Tells the running agent something more. */
+async function add() {
+  if (run === "starting") return;
+  const answer = current, id = run, { input, files } = takeInput(), node = answer.say(input, files);
+  toBottom();
+  try {
+    await call("POST", `/v1/runs/${id}/messages`, { input, files: await Promise.all(files.map(sendable)) });
+  } catch (problem) {
+    if (node.isConnected) { node.remove(); giveBack([node.unsent]); }
+    // The answer was finished in the meantime, so this becomes the next question.
+    if (problem.status !== 409) return complain(problem);
+    while (run) await pause(50);
+    ask();
+  }
+}
+
+function ask() {
+  if (!$("input").value.trim() && !attached.length) return;
+  if (run) return add();
   run = "starting";
   for (const old of $("log").querySelectorAll(".empty, #log > .problem")) old.remove();
-  const agent = $("agent").value, answer = new Answer(agent);
-  answer.ask(input);
+  const agent = $("agent").value, answer = new Answer(agent), { input, files } = takeInput();
+  answer.say(input, files);
   answer.working(true);
   $("log").append(answer.node);
   toBottom();
-  $("input").value = "";
-  answering(async () => {
+  answering(answer, async () => {
     try {
       if (!session) {
         session = (await (await call("POST", "/v1/sessions")).json()).id;
         history.pushState(null, "", `#${session}`);
       }
-      const reply = await call("POST", `/v1/sessions/${session}/runs`, { agent, input });
+      const reply = await call("POST", `/v1/sessions/${session}/runs`, { agent, input, files: await Promise.all(files.map(sendable)) });
       run = answer.id = reply.headers.get("x-run-id");
       showList();
       await follow(answer, reply);
     } catch (problem) {
       answer.node.remove();
-      $("input").value ||= input;
+      giveBack(answer.takeUnheard());
       throw problem;
     }
   });
@@ -448,13 +619,13 @@ async function showList() {
   document.title = conversations.find(c => c.id === session)?.title ?? "Agents";
 }
 
-const EXAMPLES = ["How many working days are left this year?", "How do I let a service principal call Azure OpenAI?", "Compare Azure Container Apps and Azure Functions for a small API, as a table"];
+const EXAMPLES = ["How many working days are left this year?", "What happened in the news today?", "Compare Azure Container Apps and Azure Functions for a small API, as a table"];
 
 function showEmpty() {
   $("log").replaceChildren(make("div", "empty", make("h2", "", "What do you want to know?"), ...EXAMPLES.map(text => {
     const node = make("button", "", text);
     node.type = "button";
-    node.addEventListener("click", () => ask(text));
+    node.addEventListener("click", () => { $("input").value = text; ask(); });
     return node;
   })));
 }
@@ -500,7 +671,7 @@ async function open() {
     if (!past.length) return showEmpty();
     const latest = past.at(-1), answer = answers.at(-1);
     if ([...$("agent").options].some(o => o.value === latest.agent)) choose(latest.agent);
-    if (["queued", "running"].includes(latest.status)) { run = latest.id; answering(() => follow(answer, null)); }
+    if (["queued", "running"].includes(latest.status)) { run = latest.id; answering(answer, () => follow(answer, null)); }
     else if (latest.status !== "completed") answer.offerRetry(() => again(answer, latest.events.at(-1).id));
   } catch (problem) { $("log").replaceChildren(); complain(problem); }
   showList();
@@ -511,7 +682,73 @@ function choose(name) {
   $("about").textContent = $("agent").selectedOptions[0]?.dataset.about ?? "";
 }
 
-$("ask").addEventListener("submit", event => { event.preventDefault(); ask($("input").value.trim()); });
+// ---- Documents and remembered facts.
+
+/** A button that has to be pressed twice. */
+function sureButton(label, name, act) {
+  const node = button(label, async () => {
+    if (!node.classList.contains("sure")) {
+      node.classList.add("sure");
+      node.textContent = "Sure?";
+      setTimeout(() => { node.classList.remove("sure"); node.textContent = label; }, 3000);
+    } else await act();
+  });
+  node.setAttribute("aria-label", `${label} ${name}`);
+  return node;
+}
+
+const STATES = { reading: "Being read…", partly: "Only the first part could be read", failed: "Couldn't be read" };
+const complainAbout = problem => { $("documents-problem").textContent = problem ?? ""; $("documents-problem").hidden = !problem; };
+
+function showDocuments(documents) {
+  $("documents").replaceChildren(...documents.map(({ id, name, status }) => make("li", status, make("span", "name", name), make("span", "state", STATES[status] ?? ""),
+    sureButton("Delete", name, async () => { await call("DELETE", `/v1/documents/${id}`).catch(problem => { if (problem.status !== 404) complainAbout(problem.message); }); showShelves(); }))));
+  return documents.some(d => d.status === "reading");
+}
+
+async function showShelves() {
+  clearTimeout(showShelves.next);
+  try {
+    const [{ documents }, { facts }] = await Promise.all(["/v1/documents", "/v1/facts"].map(async path => (await call("GET", path)).json()));
+    $("facts").replaceChildren(...facts.map(({ id, text }) => make("li", "", make("span", "name", text), sureButton("Forget", text, async () => { await call("DELETE", `/v1/facts/${id}`).catch(() => {}); showShelves(); }))));
+    if (showDocuments(documents) && $("shelves").open) showShelves.next = setTimeout(showShelves, 2000);
+  } catch (problem) { complainAbout(problem.message); }
+}
+
+async function addDocuments(files) {
+  $("add-documents").disabled = true;
+  const problems = [];
+  for (const file of files) {
+    if (file.size > MOST_BYTES) { problems.push(`${file.name} is larger than 10 MB.`); continue; }
+    try { await call("POST", "/v1/documents", await sendable(file)); } catch (problem) { problems.push(`${file.name}: ${problem.message}`); }
+    await showShelves();
+  }
+  $("add-documents").disabled = false;
+  complainAbout(problems.join(" "));
+}
+
+const picked = (picker, act) => picker.addEventListener("change", () => { const files = [...picker.files]; picker.value = ""; act(files); });
+$("shelf").addEventListener("click", () => { complainAbout(); $("shelves").showModal(); showShelves(); });
+$("shelves-close").addEventListener("click", () => $("shelves").close());
+$("shelves").addEventListener("click", event => { if (event.target === $("shelves")) $("shelves").close(); });
+$("add-documents").addEventListener("click", () => $("document-picker").click());
+picked($("document-picker"), addDocuments);
+
+$("attach").addEventListener("click", () => $("picker").click());
+picked($("picker"), attach);
+$("input").addEventListener("input", showButtons);
+$("input").addEventListener("paste", event => {
+  if (event.clipboardData.files.length && !event.clipboardData.getData("text/plain")) { event.preventDefault(); attach([...event.clipboardData.files]); }
+});
+const carriesFiles = event => event.dataTransfer?.types.includes("Files") && !$("shelves").open;
+addEventListener("dragover", event => { if (carriesFiles(event)) { event.preventDefault(); document.body.classList.add("dropping"); } });
+addEventListener("dragleave", event => { if (!event.relatedTarget) document.body.classList.remove("dropping"); });
+addEventListener("drop", event => {
+  document.body.classList.remove("dropping");
+  if (carriesFiles(event)) { event.preventDefault(); attach([...event.dataTransfer.files]); }
+});
+
+$("ask").addEventListener("submit", event => { event.preventDefault(); ask(); });
 $("input").addEventListener("keydown", event => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); $("ask").requestSubmit(); }
 });

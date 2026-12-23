@@ -1,0 +1,331 @@
+namespace agent.server
+
+// The ways in for programs that speak AG-UI, A2A or MCP. They reach the same agents, with the same
+// sign-in.
+
+/// A request that can't be served, with the HTTP status or the JSON-RPC error that says so, and words
+/// for a person.
+struct Refused { status: u16 = 400, code: str = "bad_request", why: str, rpc: i64 = BAD_PARAMS }
+
+fn refusal(r: Refused) -> http.Outcome { problem(r.status, r.code, r.why) }
+
+/// Starts a run and answers with what happens in it, in the listener's words.
+fn begin(viewer: u64, session: str, caller: Caller, name: str, message: agent.Message, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
+    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+{
+    let run = new_id()?
+    let created = create_run(run, session, caller, name, std.json.encode(message))?
+    if !(created is .Queued) { forget_files(message)? }
+    match created {
+        .Queued => {
+            let theirs = listener.clone()
+            theirs.run = run.clone()
+            let stream = watch(viewer, run, 0, theirs, "")?
+            let _ = jobs.try_send(run)
+            move stream
+        }
+        .NoSession => fail Refused { status: 404, code: "no_session", why: "There is no such conversation." }
+        .Busy => fail Refused { status: 409, code: "busy", why: "This conversation is still being answered.", rpc: UNSUPPORTED }
+        .Full => fail Refused { status: 503, code: "full", why: "Too many conversations are waiting. Try again in a minute.", rpc: INTERNAL }
+    }
+}
+
+fn acceptable(session: str, said: Words) -> agent.Message needs { sql.Db, std.sys.Random } fails { sql.Error, Refused } {
+    message_of(session, said.text, said.files) catch { Unacceptable { why } => fail Refused { status: 400, code: "no_input", why }, _ => ? }
+}
+
+/// Words and files from another protocol's message.
+struct Words { text: str = "", files: Vec<NewFile> = [] }
+
+fn Words.add(mut s: Words, text: str) {
+    if text.is_empty() { return }
+    if !s.text.is_empty() { s.text.push("\n\n") }
+    s.text.push(text)
+}
+
+fn text_at(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(found) { found.as_str() ?? "" } else { "" } }
+
+fn list_at(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let all: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(list) && list.is_array() { for i in 0..list.len() { if list.at_view(i) is .Some(x) { all.push(x.to_owned()) } } }
+    all
+}
+
+fn json_body(req: http.Request) -> std.json.Value fails { Refused } {
+    if !is_json(req) { fail Refused { status: 415, code: "json_only", why: "Send application/json." } }
+    std.json.Value.parse_bytes(req.body_bytes()) catch { std.json.Bad { .. } => fail Refused { why: "That isn't JSON." } }
+}
+
+fn agent_called(agents: [AgentInfo], slugged: str) -> AgentInfo fails { Refused } {
+    for a in agents { if slug(a.name, "-") == slugged { return a.clone() } }
+    fail Refused { status: 404, code: "no_agent", why: "There is no such agent." }
+}
+
+// ---- AG-UI
+
+fn ag_ui(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>) -> http.Outcome
+    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+{
+    let who = agent_called(agents, req.param(0) ?? "")?
+    let input = json_body(req)?
+    let thread = if text_at(input, "threadId").is_empty() { text_at(input, "thread_id") } else { text_at(input, "threadId") }
+    let its_run = if text_at(input, "runId").is_empty() { text_at(input, "run_id") } else { text_at(input, "runId") }
+    if thread.is_empty() { fail Refused { why: "Send a threadId." } }
+    let (before, said) = ag_ui_messages(list_at(input, "messages"))
+    let fresh = new_id()?
+    let session = session_known_as(thread, "ag-ui:$thread", caller.id, fresh)?
+    // The client keeps its own copy of the conversation. This server has the rest already, unless the
+    // conversation began elsewhere.
+    let message = acceptable(session, said)?
+    if session == fresh && !before.is_empty() { add_past(new_id()?, session, caller, who.name, before)? }
+    begin(meta.request_id, session, caller, who.name, message, jobs, Listener { style: .AgUi, thread, its_run })?
+}
+
+/// What was said up to the last answer, beginning with the user, and what the user has said since.
+fn ag_ui_messages(messages: Vec<std.json.Value>) -> (Vec<agent.Message>, Words) {
+    let before: Vec<agent.Message> = []
+    let now = Words {}
+    for m in messages {
+        let role = text_at(m, "role")
+        let said = ag_ui_content(m)
+        if role == "user" {
+            now.add(said.text)
+            for f in said.files { now.files.push(f.clone()) }
+        } else if role == "assistant" {
+            if !now.text.is_empty() { before.push(agent.Message.user(now.text)) }
+            if !said.text.is_empty() && !before.is_empty() { before.push(agent.Message { role: .assistant, parts: [.Text { text: said.text.clone() }] }) }
+            now = Words {}
+        }
+    }
+    (before, now)
+}
+
+fn ag_ui_content(m: std.json.Value) -> Words {
+    let said = Words { text: text_at(m, "content") }
+    for part in list_at(m, "content") {
+        let kind = text_at(part, "type")
+        if kind == "text" { said.add(text_at(part, "text")); continue }
+        let source = if part.get_view("source") is .Some(s) { s.to_owned() } else { part.clone() }
+        let data = if text_at(source, "value").is_empty() { text_at(source, "data") } else { text_at(source, "value") }
+        let media_type = if text_at(source, "mimeType").is_empty() { text_at(source, "mime_type") } else { text_at(source, "mimeType") }
+        let name = if text_at(part, "filename").is_empty() { kind.clone() } else { text_at(part, "filename") }
+        said.files.push(NewFile { name, media_type, data })
+    }
+    said
+}
+
+// ---- A2A
+
+/// Describes one agent, at the address the client used.
+fn agent_card(req: http.Request, a: AgentInfo) -> http.Outcome {
+    let host = req.header("host") ?? "localhost"
+    let here = host.starts_with("localhost") || host.starts_with("127.0.0.1") || host.starts_with("[::1]")
+    let url = "${if here { "http" } else { "https" }}://$host/a2a/${slug(a.name, "-")}"
+    let modes = "[\"text/plain\",\"application/pdf\",\"image/png\",\"image/jpeg\",\"image/gif\",\"image/webp\",\"application/json\"]"
+    let about = json(a.about)
+    let skill = "{\"id\":${json(slug(a.name, "-"))},\"name\":${json(a.name)},\"description\":$about,\"tags\":[\"chat\"]}"
+    .Reply(http.Response.text(200, "{\"name\":${json(a.name)},\"description\":$about,\"version\":\"1.0.0\",\"supportedInterfaces\":[{\"url\":${json(url)},\"protocolBinding\":\"JSONRPC\",\"protocolVersion\":\"1.0\"}],\"capabilities\":{\"streaming\":true,\"pushNotifications\":false,\"extendedAgentCard\":false},\"defaultInputModes\":$modes,\"defaultOutputModes\":[\"text/markdown\",\"text/plain\"],\"skills\":[$skill]}").with_content_type("application/json"))
+}
+
+fn rpc_error(id: str, r: Refused) -> http.Outcome {
+    json_reply("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":${r.rpc},\"message\":${json(r.why)}}}")
+}
+
+fn rpc_result(id: str, result: str) -> http.Outcome {
+    json_reply("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+}
+
+/// The request's ID as JSON, or nothing if the client expects no answer.
+fn rpc_id(request: std.json.Value) -> Option<str> { if request.get_view("id") is .Some(id) && (id.is_str() || id.is_number()) { .Some(id.encode()) } else { .None } }
+
+fn params_of(request: std.json.Value) -> std.json.Value { if request.get_view("params") is .Some(p) { p.to_owned() } else { std.json.Value.Null } }
+
+const NO_TASK: i64 = -32001
+const NOT_CANCELABLE: i64 = -32002
+const NO_PUSH: i64 = -32003
+const UNSUPPORTED: i64 = -32004
+const BAD_CONTENT: i64 = -32005
+const NO_EXTENDED_CARD: i64 = -32007
+const BAD_VERSION: i64 = -32009
+const NO_METHOD: i64 = -32601
+const BAD_PARAMS: i64 = -32602
+const INTERNAL: i64 = -32603
+
+fn a2a(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>) -> http.Outcome
+    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+{
+    let who = agent_called(agents, req.param(0) ?? "")?
+    let request = json_body(req)?
+    let id = rpc_id(request) ?? "null"
+    let version = req.header("a2a-version") ?? ""
+    if !version.is_empty() && !version.starts_with("1.") { return rpc_error(id, Refused { why: "This server speaks A2A 1.0.", rpc: BAD_VERSION }) }
+    a2a_call(meta.request_id, id, text_at(request, "method"), params_of(request), who, caller, jobs) catch { Refused { why, rpc, .. } => rpc_error(id, Refused { why, rpc }), _ => ? }
+}
+
+fn a2a_call(viewer: u64, id: str, method: str, params: std.json.Value, who: AgentInfo, caller: Caller, jobs: std.sync.Channel<str>) -> http.Outcome
+    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+{
+    let run = text_at(params, "id")
+    match method {
+        "SendMessage" => a2a_send(viewer, id, params, who, caller, jobs, .A2aWhole)?
+        "SendStreamingMessage" => a2a_send(viewer, id, params, who, caller, jobs, .A2a)?
+        "GetTask" => {
+            let status = task_status(run, caller)?
+            let (l, last) = heard_so_far(run, id, .A2aCancelled, caller)?
+            if last.is_empty() { rpc_result(id, l.task(state_of(status), "")) } else { json_reply(last) }
+        }
+        "SubscribeToTask" => {
+            if !is_going(task_status(run, caller)?) { fail Refused { why: "That task is already finished.", rpc: UNSUPPORTED } }
+            a2a_follow(viewer, id, run, .A2a, caller)?
+        }
+        "CancelTask" => {
+            if !is_going(task_status(run, caller)?) { fail Refused { why: "That task is already finished.", rpc: NOT_CANCELABLE } }
+            if request_cancel(run, caller.id)? { Hub.hurry(run) }
+            a2a_follow(viewer, id, run, .A2aCancelled, caller)?
+        }
+        "CreateTaskPushNotificationConfig" | "GetTaskPushNotificationConfig" | "ListTaskPushNotificationConfigs" | "DeleteTaskPushNotificationConfig" => fail Refused { why: "This server sends no push notifications.", rpc: NO_PUSH }
+        "GetExtendedAgentCard" => fail Refused { why: "The agent card is all there is.", rpc: NO_EXTENDED_CARD }
+        "ListTasks" => fail Refused { why: "This server doesn't list tasks.", rpc: UNSUPPORTED }
+        _ => fail Refused { why: "There is no such method.", rpc: NO_METHOD }
+    }
+}
+
+fn is_going(status: str) -> bool { status == "queued" || status == "running" }
+
+fn task_status(run: str, caller: Caller) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    let .Some(status) = status_of(run, caller.id)? else { fail Refused { why: "There is no such task.", rpc: NO_TASK } }
+    status
+}
+
+/// A message starts a task, or adds to one that is going on.
+fn a2a_send(viewer: u64, id: str, params: std.json.Value, who: AgentInfo, caller: Caller, jobs: std.sync.Channel<str>, style: Style) -> http.Outcome
+    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+{
+    let message = if params.get_view("message") is .Some(m) { m.to_owned() } else { fail Refused { why: "Send a message." } }
+    let said = a2a_content(message)?
+    let task = text_at(message, "taskId")
+    if !task.is_empty() {
+        if !is_going(task_status(task, caller)?) { fail Refused { why: "That task is already finished. Send the message without a taskId.", rpc: UNSUPPORTED } }
+        let words = acceptable(session_of(task, caller.id)? ?? "", said)?
+        if !say_in_run(task, caller.id, std.json.encode(words))? {
+            forget_files(words)?
+            fail Refused { why: "That task is already finished. Send the message without a taskId.", rpc: UNSUPPORTED }
+        }
+        return a2a_follow(viewer, id, task, style, caller)?
+    }
+    let wanted = text_at(message, "contextId")
+    let fresh = new_id()?
+    let session = if wanted.is_empty() { create_session(fresh, caller.id)?; fresh } else { session_known_as(wanted, "a2a:$wanted", caller.id, fresh)? }
+    let thread = if wanted.is_empty() { session } else { wanted }
+    let later = if params.get_view("configuration") is .Some(c) && c.get_view("returnImmediately") is .Some(r) { r.as_bool() ?? false } else { false }
+    let stream = begin(viewer, session, caller, who.name, acceptable(session, said)?, jobs, Listener { style, thread: thread.clone(), request: id.clone() })?
+    if !later || !(style is .A2aWhole) { return move stream }
+    let .Some(run) = active_run(session)? else { return move stream }
+    Hub.leave(viewer)
+    rpc_result(id, "{\"task\":${Listener { style, run, thread }.task("TASK_STATE_SUBMITTED", "")}}")
+}
+
+fn a2a_content(message: std.json.Value) -> Words fails { Refused } {
+    let said = Words {}
+    for part in list_at(message, "parts") {
+        let media_type = text_at(part, "mediaType")
+        if part.get_view("text") is .Some(t) { said.add(t.as_str() ?? "") }
+        else if part.get_view("data") is .Some(d) { said.add(d.encode()) }
+        else if part.get_view("raw") is .Some(raw) { said.files.push(NewFile { name: if text_at(part, "filename").is_empty() { "file" } else { text_at(part, "filename") }, media_type, data: raw.as_str() ?? "" }) }
+        else { fail Refused { why: "Send files as raw bytes. This server doesn't fetch addresses.", rpc: BAD_CONTENT } }
+    }
+    said
+}
+
+fn json_reply(body: str) -> http.Outcome { .Reply(http.Response.text(200, body.clone()).with_content_type("application/json")) }
+
+/// A listener that has heard all that is saved of the run, and what it says of the end if that was it.
+fn heard_so_far(run: str, id: str, style: Style, caller: Caller) -> (Listener, str) needs { sql.Db } fails { sql.Error, Refused } {
+    let _ = task_status(run, caller)?
+    let session = session_of(run, caller.id)? ?? ""
+    let outside = outside_name(session)?
+    let l = Listener { style, run: run.clone(), thread: if outside.starts_with("a2a:") { outside[4..outside.len()].clone() } else { session }, request: id.clone(), began: true }
+    let last = ""
+    for e in events_after(run, 0)? {
+        let said = l.frame(e.kind, e.body, false)
+        // A run that failed and was continued has ended before.
+        last = if e.kind == "run.finished" { said } else { "" }
+    }
+    (l, last)
+}
+
+/// Goes on from where the run is, beginning with the whole task as it is now.
+fn a2a_follow(viewer: u64, id: str, run: str, style: Style, caller: Caller) -> http.Outcome needs { sql.Db, Hub } fails { sql.Error, Refused } {
+    let seq = last_seq(run)?
+    let (l, ending) = heard_so_far(run, id, style, caller)?
+    let first = if style is .A2a { l.result("{\"task\":${l.task("TASK_STATE_WORKING", "")}}") } else { "" }
+    if !ending.is_empty() {
+        first.push(ending)
+        return if style.is_json() { json_reply(first) } else { .Reply(http.Response.text(200, first).with_content_type("text/event-stream")) }
+    }
+    let stream = watch(viewer, run, seq, l, first)?
+    move stream
+}
+
+// ---- MCP
+
+const MCP_MODERN: str = "2026-07-28"
+const MCP_LEGACY: Vec<str> = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+const MCP_SERVER: str = "{\"name\":\"agents\",\"title\":\"Agents\",\"version\":\"1.0.0\"}"
+const MCP_CAPABILITIES: str = "{\"tools\":{}}"
+const MCP_BAD_VERSION: i64 = -32022
+const FOR_EVERYONE_AWHILE: str = "\"resultType\":\"complete\",\"ttlMs\":300000,\"cacheScope\":\"public\""
+
+/// Offers every agent as a tool. No session is kept between requests, so any instance can answer.
+fn mcp(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>) -> http.Outcome
+    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+{
+    let request = json_body(req)?
+    let .Some(id) = rpc_id(request) else { return .Reply(http.Response.status(202)) }
+    let version = req.header("mcp-protocol-version") ?? ""
+    if !version.is_empty() && version != MCP_MODERN && !MCP_LEGACY.contains(version) {
+        return .Reply(http.Response.text(400, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$MCP_BAD_VERSION,\"message\":\"Unsupported protocol version\",\"data\":{\"supported\":[\"$MCP_MODERN\",\"${std.text.join(MCP_LEGACY, "\",\"")}\"],\"requested\":${json(version)}}}}").with_content_type("application/json"))
+    }
+    let params = params_of(request)
+    match text_at(request, "method") {
+        "server/discover" => rpc_result(id, "{\"supportedVersions\":[\"$MCP_MODERN\",\"${std.text.join(MCP_LEGACY, "\",\"")}\"],\"capabilities\":$MCP_CAPABILITIES,\"serverInfo\":$MCP_SERVER,$FOR_EVERYONE_AWHILE}")
+        "initialize" => {
+            let wanted = text_at(params, "protocolVersion")
+            let spoken = if MCP_LEGACY.contains(wanted) { wanted } else { MCP_LEGACY[0].clone() }
+            rpc_result(id, "{\"protocolVersion\":${json(spoken)},\"capabilities\":$MCP_CAPABILITIES,\"serverInfo\":$MCP_SERVER}")
+        }
+        "ping" => rpc_result(id, "{\"resultType\":\"complete\"}")
+        "tools/list" => {
+            let tools: Vec<str> = []
+            for a in agents { tools.push(mcp_tool(a)) }
+            rpc_result(id, "{\"tools\":[${std.text.join(tools, ",")}],$FOR_EVERYONE_AWHILE}")
+        }
+        "tools/call" => mcp_ask(meta.request_id, id, params, caller, jobs, agents) catch { Refused { status: 503, why, .. } => rpc_result(id, failed_tool(why)), Refused { status: 409, why, .. } => rpc_result(id, failed_tool(why)), Refused { why, rpc, .. } => rpc_error(id, Refused { why, rpc }), _ => ? }
+        _ => rpc_error(id, Refused { why: "Method not found", rpc: NO_METHOD })
+    }
+}
+
+fn mcp_tool(a: AgentInfo) -> str {
+    let about = "Asks the agent ${a.name}. ${a.about}. It can't see your conversation, so give it all it needs to know. To go on with an earlier answer, send its conversation again."
+    let input = "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\",\"description\":\"What to ask, with the context it needs.\"},\"conversation\":{\"type\":\"string\",\"description\":\"The conversation from an earlier answer, to go on with it.\"}},\"required\":[\"question\"],\"additionalProperties\":false}"
+    let output = "{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"},\"conversation\":{\"type\":\"string\"}},\"required\":[\"answer\",\"conversation\"]}"
+    "{\"name\":\"ask_${slug(a.name, "_")}\",\"title\":${json("Ask ${a.name}")},\"description\":${json(about)},\"inputSchema\":$input,\"outputSchema\":$output,\"annotations\":{\"openWorldHint\":true}}"
+}
+
+fn mcp_ask(viewer: u64, id: str, params: std.json.Value, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>) -> http.Outcome
+    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+{
+    let name = text_at(params, "name")
+    let who: Option<AgentInfo> = .None
+    for a in agents { if "ask_${slug(a.name, "_")}" == name { who = .Some(a.clone()) } }
+    let .Some(found) = who else { fail Refused { why: "There is no tool $name." } }
+    let args = if params.get_view("arguments") is .Some(a) { a.to_owned() } else { std.json.Value.Null }
+    let progress = if params.get_view("_meta") is .Some(m) && m.get_view("progressToken") is .Some(t) { t.encode() } else { "" }
+    let conversation = text_at(args, "conversation")
+    if conversation.is_empty() {
+        conversation = new_id()?
+        create_session(conversation, caller.id)?
+    } else if !session_exists(conversation, caller.id)? { return rpc_result(id, failed_tool("There is no such conversation. Leave it out to begin a new one.")) }
+    let message = acceptable(conversation, Words { text: text_at(args, "question") })?
+    begin(viewer, conversation, caller, found.name, message, jobs, Listener { style: .Mcp, thread: conversation.clone(), request: id.clone(), progress })?
+}

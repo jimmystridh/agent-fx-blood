@@ -7,7 +7,7 @@ letters at a time. "big N" streams N KiB of text. "tools JSON" asks for the list
 "say" and "calls" it says something before the calls. "flow JSON" answers with the JSON if the answer has to follow a schema, and otherwise repeats
 its instructions. "status N" fails with that HTTP status. "cut" ends the stream early.
 """
-import http.server, json, pathlib, sys, threading, time
+import base64, http.server, json, pathlib, sys, threading, time
 
 requests = []
 key_fetches = []
@@ -33,7 +33,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         requests.append(request)
         messages = request["messages"]
         last_user = max(i for i, m in enumerate(messages) if m["role"] == "user")
-        order, _, rest = messages[last_user]["content"].partition(" ")
+        said = messages[last_user]["content"]
+        system = next((m["content"] for m in messages if m["role"] == "system"), "")
+        if isinstance(said, list):
+            files = [p for p in said if p["type"] != "text"]
+            said = " ".join(p["text"] for p in said if p["type"] == "text") or "text " + json.dumps(f"{len(files)} files")
+            if system == "read": said = "text " + json.dumps(base64.b64decode(files[0]["file"]["file_data"].partition("base64,")[2]).decode().partition("\n")[2])
+        if system.startswith("Below is the beginning"): said = "text " + json.dumps(f"summary of {said.count('User: ')} questions")
+        order, _, rest = said.partition(" ")
         if order == "status":
             body = json.dumps({"error": {"message": "mock failure"}}).encode()
             self.send_response(int(rest)); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
@@ -57,7 +64,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 for _ in range(int(rest)): self.chunk({"content": "1234567 " * 128})
                 self.chunk({}, "stop", usage)
             elif order == "flow":
-                system = next((m["content"] for m in messages if m["role"] == "system"), "")
                 self.chunk({"content": rest if "response_format" in request else f"notes: {system}"}); self.chunk({}, "stop", usage)
             else:
                 for word in rest.split():

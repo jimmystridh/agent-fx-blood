@@ -11,6 +11,7 @@
 <nav id="side" aria-label="Conversations">
   <header><img src="/icon.svg" alt="" width="22" height="22"><h1>Agents</h1><button id="new" type="button">New</button></header>
   <ol id="list"></ol>
+  <button id="shelf" type="button">Documents and memory</button>
   <footer id="who"></footer>
 </nav>
 <div id="shade"></div>
@@ -18,11 +19,28 @@
   <button id="menu" type="button" aria-label="Show conversations" aria-expanded="false" aria-controls="side"></button>
   <div id="scroll"><div id="log" role="log" aria-live="polite"></div></div>
   <form id="ask">
-    <textarea id="input" rows="1" placeholder="Ask something" aria-label="Your question" required autofocus></textarea>
+    <ul id="files" aria-label="Attached files" hidden></ul>
+    <textarea id="input" rows="1" placeholder="Ask something" aria-label="Your question" autofocus></textarea>
     <div id="controls">
+      <button id="attach" type="button">Attach</button><input id="picker" type="file" multiple hidden>
       <select id="agent" aria-label="Who should answer"></select><span id="about"></span>
       <button id="send">Send</button><button id="stop" type="button" hidden>Stop</button>
     </div>
   </form>
 </main>
+<dialog id="shelves" aria-labelledby="shelves-title">
+  <header><h2 id="shelves-title">Documents and memory</h2><button id="shelves-close" type="button" class="small">Close</button></header>
+  <section>
+    <h3>Documents</h3>
+    <p>All agents that chat can search these when you ask about them. Only you can see them, and they stay until you delete them.</p>
+    <ul id="documents"></ul>
+    <p id="documents-problem" class="refused" role="alert" hidden></p>
+    <button id="add-documents" type="button" class="small">Add PDF or text files</button><input id="document-picker" type="file" multiple hidden accept=".pdf,.txt,.md,.csv,.json,.html,.xml,.yaml,.yml,.log,text/*,application/pdf">
+  </section>
+  <section>
+    <h3>Remembered about you</h3>
+    <p>Ask an agent to remember something, and it knows it in later conversations too.</p>
+    <ul id="facts"></ul>
+  </section>
+</dialog>
 </html>

@@ -23,7 +23,29 @@ enum Line {
     Failed { why: str }
     /// Waits for a line on standard input that says everything so far is saved.
     Committing
+    /// Waits for a line on standard input with what it asked for, as [[Told]].
+    Asking { ask: Ask }
 }
+
+/// What a worker can't do itself, since only the server has the database.
+@derive(std.Json)
+enum Ask {
+    /// What the user has said since the run began.
+    Heard
+    Remember { fact: str }
+    Forget { id: i64 }
+    Search { words: str }
+    Read { document: str, from: i64 }
+}
+
+@derive(std.Json)
+struct Told { text: str = "", problem: str = "", messages: Vec<agent.Message> = [] }
+
+/// The server, as a worker reaches it.
+pub shareable service Server { fn ask(ask: Ask) -> Told }
+
+/// For agents that run outside the server. Nothing can be remembered or searched.
+pub layer Server.Absent: Server { fn ask(ask: Ask) -> Told { Told { problem: "That isn't available here." } } }
 
 fn say(line: Line) needs { std.sys.Stdio } {
     let sent = try std.sys.Stdio.write_out("${std.json.encode(line)}\n")
@@ -34,7 +56,7 @@ fn say(line: Line) needs { std.sys.Stdio } {
 fn stop_without_server(server_is_there: bool) requires server_is_there {}
 
 /// Reports a worker's events to the server that started it, one whole line at a time.
-pub layer agent.Events.ToServer: agent.Events needs { std.sys.Clock, std.sys.Stdio } {
+pub layer agent.Events.ToServer: agent.Events, Server needs { std.sys.Clock, std.sys.Stdio } {
     let said: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
 
     fn emit(step: str, event: agent.Event) {
@@ -48,6 +70,18 @@ pub layer agent.Events.ToServer: agent.Events needs { std.sys.Clock, std.sys.Std
             n += 1
         } })
     }
+    fn heard() -> Vec<agent.Message> { question(said, .Heard).messages.clone() }
+    fn ask(ask: Ask) -> Told { question(said, ask) }
+}
+
+fn question(said: std.sync.Shared<std.sync.Mutex<u64>>, ask: Ask) -> Told needs { std.sys.Stdio } {
+    std.sync.Shared.with_mutex(said, { mut n =>
+        say(.Asking { ask: ask.clone() })
+        let line = read_line()
+        if line.is_empty() { stop_without_server(false) }
+        n += 1
+        std.json.decode<Told>(line) ?? Told { problem: "The server's answer can't be read." }
+    })
 }
 
 fn read_line() -> str needs { std.sys.Stdio } {

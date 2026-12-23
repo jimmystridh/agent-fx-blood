@@ -7,7 +7,7 @@ Needs the same Postgres settings as server_tests.py. BROWSER=chromium uses Playw
 
     uv run tests/page_tests.py TESTBED_PROGRAM [name ...]
 """
-import json, os, sys, time, uuid
+import json, os, struct, sys, time, uuid, zlib
 from playwright.sync_api import expect, sync_playwright
 os.environ.setdefault("FIRST_PORT", "19800")
 from server_tests import MODEL_PORT, Server, mock_model, psql
@@ -98,7 +98,7 @@ def common_markdown_is_understood(page):
 
 def a_tool_call_can_be_opened_and_looks_the_same_after_a_reload(page):
     ask(page, 'tools {"say": "Let me look.", "calls": [["whoami", {}], ["missing", {}]]}'); finished(page)
-    assert page.locator(".run > *").evaluate_all("all => all.map(n => n.className)") == ["question", "text", "work", "text", "foot"], page.locator(".run > *").evaluate_all("all => all.map(n => n.className)")
+    assert page.locator(".run > *").evaluate_all("all => all.map(n => n.className)") == ["asked", "text", "work", "text", "waiting", "foot"], page.locator(".run > *").evaluate_all("all => all.map(n => n.className)")
     assert page.locator(".tool .state").all_inner_texts() == ["", "failed"]
     page.locator(".tool summary").first.click()
     assert "ada@example.com" in page.locator(".tool pre").nth(1).inner_text()
@@ -202,6 +202,92 @@ def shift_enter_makes_a_new_line(page):
     page.keyboard.press("Enter"); finished(page)
     assert page.locator(".question").inner_text() == "say one\ntwo"
 
+def picture(width, height):
+    """A PNG of noise, so that it doesn't compress."""
+    rows = b"".join(b"\0" + os.urandom(width * 3) for _ in range(height))
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+def file(name, kind, data): return {"name": name, "mimeType": kind, "buffer": data}
+
+def files_are_sent_and_shown(page):
+    page.set_input_files("#picker", [file("small.png", "image/png", picture(20, 10)), file("notes <b>.txt", "text/plain", b"hello"), file("extra.txt", "text/plain", b"x")])
+    page.locator("#files li").nth(2).get_by_role("button", name="Remove").click()
+    expect(page.locator("#files li")).to_have_count(2)
+    ask(page, "say seen"); finished(page)
+    expect(page.locator("#files")).to_be_hidden()
+    shown = page.locator(".asked .file")
+    assert shown.nth(1).inner_text() == "notes <b>.txt" and shown.count() == 2
+    page.wait_for_function("(i => i.complete && i.naturalWidth === 20 && i.src.includes('/v1/files/'))(document.querySelector('.asked img'))")
+    same_after_reload(page)
+
+def a_large_picture_is_made_smaller(page):
+    page.set_input_files("#picker", [file("large.png", "image/png", picture(3000, 1500))])
+    expect(page.locator("#files li")).to_have_count(1)
+    ask(page, ""); finished(page)
+    page.wait_for_function("document.querySelector('.asked img')?.naturalWidth === 2048")
+
+def files_can_be_dropped_and_pasted(page):
+    send = """(kind) => { const data = new DataTransfer(); data.items.add(new File(["a,b"], kind + ".csv", { type: "text/csv" }));
+      const event = kind === "paste" ? new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }) : new DragEvent("drop", { dataTransfer: data, bubbles: true, cancelable: true });
+      document.querySelector("#input").dispatchEvent(event); }"""
+    page.evaluate(send, "paste"); expect(page.locator("#files li")).to_have_count(1)
+    page.evaluate(send, "drop"); expect(page.locator("#files li")).to_have_count(2)
+
+def unusable_files_come_back_with_the_reason(page):
+    page.set_input_files("#picker", [file("odd.bin", "application/octet-stream", b"\0\1\2")])
+    ask(page, "say x"); expect(page.locator(".problem")).to_contain_text("odd.bin isn't a picture, PDF or text file")
+    assert page.input_value("#input") == "say x" and page.locator("#files li").count() == 1 and page.locator(".run").count() == 0
+
+def something_can_be_added_while_it_answers(page):
+    ask(page, "say " + "one " * 40); page.wait_for_selector(".text")
+    expect(page.locator("#send")).to_be_hidden()
+    page.fill("#input", "say two"); expect(page.locator("#send")).to_be_visible(); page.keyboard.press("Enter")
+    expect(page.locator(".waiting .question")).to_have_text("say two")
+    expect(page.locator(".run > .text")).to_have_count(2, timeout=15000); finished(page)
+    assert page.locator(".run").count() == 1 and page.locator(".waiting > *").count() == 0
+    same_after_reload(page)
+
+def what_was_not_read_can_be_sent_again(page):
+    ask(page, "say " + "one " * 80); page.wait_for_selector(".text")
+    page.fill("#input", "say two"); page.keyboard.press("Enter"); expect(page.locator(".waiting .question")).to_have_count(1)
+    page.click("#stop"); expect(page.locator(".problem")).to_have_text("Stopped.")
+    assert page.input_value("#input") == "say two" and page.locator(".waiting > *").count() == 0
+
+def sources_are_linked_where_they_belong(page):
+    text = "Öl kostar **5 kr**. `x`\n\n- Ja\n"
+    ask(page, "text " + json.dumps(text)); finished(page)
+    at = lambda words: len(text[:text.index(words) + len(words)].encode())
+    links = [{"title": "A <b>", "url": "https://a.example/1"}, {"title": "bad", "url": "javascript:alert(1)"}]
+    source = {"Sources": {"links": links, "marks": [{"end": at("kr**."), "link": 0}, {"end": at("Ja"), "link": 1}, {"end": 9999, "link": 0}], "suggestions": "<style>a{color:red}</style><a href='https://google.example'>chip</a>"}}
+    message = json.dumps({"role": "assistant", "parts": [{"Text": {"text": text}}, source]}, separators=(",", ":")).replace("'", "''")
+    run = psql("SELECT id FROM runs ORDER BY created_at DESC LIMIT 1", page.database)
+    psql(f"UPDATE events SET body = '{message}' WHERE run = '{run}' AND seq = (SELECT max(seq) - 1 FROM events WHERE run = '{run}')", page.database)
+    page.reload(); page.wait_for_selector(".sources")
+    assert page.locator(".run > .text p").first.inner_text() == "Öl kostar 5 kr.1 x" and page.locator(".run > .text li").inner_text() == "Ja"
+    assert page.locator(".mark a").get_attribute("href") == "https://a.example/1" and page.locator(".sources a").count() == 1
+    assert page.locator(".sources").inner_text() == "Sources: 1 A <b> · 2 bad"
+    expect(page.frame_locator(".suggestions").locator("a")).to_have_text("chip")
+
+def a_shortened_conversation_says_so(page):
+    for i in range(3): ask(page, f"say {i} " + "word " * 25, "brief"); finished(page)
+    ask(page, "say end", "brief"); finished(page)
+    note = page.locator(".note").last
+    expect(note).to_contain_text("Earlier messages were summed up"); note.locator("summary").click()
+    expect(note.locator(".said")).to_contain_text("summary of"); note.evaluate("node => node.removeAttribute('open')")
+    same_after_reload(page)
+
+def documents_and_facts_can_be_managed(page):
+    ask(page, 'tools [["remember", {"fact": "Likes <i>tea</i>"}]]'); finished(page)
+    page.click("#shelf"); expect(page.locator("#facts li .name")).to_have_text("Likes <i>tea</i>")
+    page.set_input_files("#document-picker", [file("Guide.md", "text/markdown", b"# Guide"), file("Report.pdf", "application/pdf", b"%PDF-1.7\nwords"), file("a.png", "image/png", picture(2, 2))])
+    expect(page.locator("#documents li")).to_have_count(2); expect(page.locator("#documents-problem")).to_contain_text("Pictures can be sent with a question")
+    expect(page.locator("#documents li.ready")).to_have_count(2, timeout=10000)
+    for row in ("#facts li", "#documents li", "#documents li"):
+        before = page.locator(row).count(); remove = page.locator(row).first.locator("button"); remove.click(); remove.click()
+        expect(page.locator(row)).to_have_count(before - 1)
+    page.keyboard.press("Escape"); expect(page.locator("#shelves")).to_be_hidden()
+
 def everything_fits_on_a_phone(page):
     page.set_viewport_size({"width": 360, "height": 640})
     ask(page, "text " + json.dumps(HOSTILE + "\n" + "long" * 60 + "\n\n| a | b | c | d | e | f |\n|--|--|--|--|--|--|\n| 1 | 2 | 3 | 4 | 5 | 6 |\n")); finished(page)
@@ -210,7 +296,8 @@ def everything_fits_on_a_phone(page):
     page.click("#menu"); expect(page.locator("#side")).to_be_visible()
     page.keyboard.press("Escape"); expect(page.locator("#side")).to_be_hidden()
 
-TESTS = [model_text_never_becomes_markup, common_markdown_is_understood, a_tool_call_can_be_opened_and_looks_the_same_after_a_reload, steps_of_a_workflow_are_shown_with_their_results, a_stopped_answer_can_be_continued,
+TESTS = [files_are_sent_and_shown, a_large_picture_is_made_smaller, files_can_be_dropped_and_pasted, unusable_files_come_back_with_the_reason, something_can_be_added_while_it_answers, what_was_not_read_can_be_sent_again,
+         sources_are_linked_where_they_belong, a_shortened_conversation_says_so, documents_and_facts_can_be_managed, model_text_never_becomes_markup, common_markdown_is_understood, a_tool_call_can_be_opened_and_looks_the_same_after_a_reload, steps_of_a_workflow_are_shown_with_their_results, a_stopped_answer_can_be_continued,
          a_failure_is_explained, a_lost_connection_loses_and_repeats_nothing, problems_are_said_in_plain_words, another_conversation_can_be_opened_while_one_answers, a_long_answer_is_followed_to_its_end, a_long_conversation_can_be_read_from_the_start, deleting_a_conversation_takes_two_clicks,
          shift_enter_makes_a_new_line, everything_fits_on_a_phone]
 
@@ -226,6 +313,7 @@ def main():
             for test in chosen:
                 began, complaints = time.monotonic(), []
                 page = browser.new_context().new_page()
+                page.database = database
                 page.on("pageerror", lambda problem: complaints.append(str(problem)))
                 page.on("console", lambda m: complaints.append(m.text) if "Content Security Policy" in m.text else None)
                 page.goto(f"http://127.0.0.1:{server.port}/"); page.wait_for_selector("#agent option", state="attached")

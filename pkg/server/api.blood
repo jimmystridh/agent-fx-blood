@@ -15,8 +15,31 @@ const CONVERSATIONS: u32 = 12
 const FORGET: u32 = 13
 const PAST_RUNS: u32 = 14
 const RESUME: u32 = 15
+const FILE: u32 = 16
+const SUGGESTIONS: u32 = 17
+const SAY: u32 = 18
+const FACTS: u32 = 19
+const FORGET_FACT: u32 = 20
+const DOCUMENTS: u32 = 21
+const ADD_DOCUMENT: u32 = 22
+const DELETE_DOCUMENT: u32 = 23
+const AG_UI: u32 = 24
+const A2A: u32 = 25
+const AGENT_CARD: u32 = 26
+const FIRST_AGENT_CARD: u32 = 27
+const MCP: u32 = 28
 
 const LARGEST_INPUT_BYTES: u64 = 262144
+/// Files are sent as base64, which is a third larger than they are.
+const LARGEST_UPLOAD_BYTES: u64 = 14680064
+const MOST_FILES: u64 = 5
+/// Models read all of a conversation's files again with every question, and Google takes 20 MB at once.
+const MOST_FILE_BYTES: i64 = 18000000
+
+const PAGE_POLICY: str = "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'"
+/// Google's search suggestions bring their own styles, and links that open in a new tab. They can
+/// do nothing else.
+const SUGGESTIONS_POLICY: str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'self'"
 
 /// Answers static files and health checks at once, and leaves everything else to [[Api]].
 layer Front: http.Exchange needs { Hub } {
@@ -33,7 +56,21 @@ layer Front: http.Exchange needs { Hub } {
         b.add_with_plan(.Get, "/v1/sessions/{id}", SESSION, waits)?
         b.add_with_plan(.Delete, "/v1/sessions/{id}", FORGET, waits)?
         b.add_with_plan(.Get, "/v1/sessions/{id}/runs", PAST_RUNS, waits)?
-        b.add_with_plan(.Post, "/v1/sessions/{id}/runs", NEW_RUN, waits)?
+        let uploads = http.BodyPlan.Worker { max_bytes: .Some(LARGEST_UPLOAD_BYTES) }
+        b.add_with_plan(.Post, "/v1/sessions/{id}/runs", NEW_RUN, uploads)?
+        b.add_with_plan(.Post, "/v1/runs/{id}/messages", SAY, uploads)?
+        b.add_with_plan(.Get, "/v1/runs/{id}/suggestions", SUGGESTIONS, waits)?
+        b.add_with_plan(.Get, "/v1/files/{id}", FILE, waits)?
+        b.add_with_plan(.Post, "/ag-ui/{agent}", AG_UI, uploads)?
+        b.add_with_plan(.Post, "/a2a/{agent}", A2A, uploads)?
+        b.add_with_plan(.Get, "/a2a/{agent}/.well-known/agent-card.json", AGENT_CARD, waits)?
+        b.add_with_plan(.Get, "/.well-known/agent-card.json", FIRST_AGENT_CARD, waits)?
+        b.add_with_plan(.Post, "/mcp", MCP, uploads)?
+        b.add_with_plan(.Get, "/v1/facts", FACTS, waits)?
+        b.add_with_plan(.Delete, "/v1/facts/{id}", FORGET_FACT, waits)?
+        b.add_with_plan(.Get, "/v1/documents", DOCUMENTS, waits)?
+        b.add_with_plan(.Post, "/v1/documents", ADD_DOCUMENT, uploads)?
+        b.add_with_plan(.Delete, "/v1/documents/{id}", DELETE_DOCUMENT, waits)?
         b.add_with_plan(.Get, "/v1/runs/{id}/events", RUN_EVENTS, waits)?
         b.add_with_plan(.Delete, "/v1/runs/{id}", CANCEL, waits)?
         b.add_with_plan(.Post, "/v1/runs/{id}/resume", RESUME, waits)?
@@ -48,8 +85,10 @@ layer Front: http.Exchange needs { Hub } {
             _ => http.Response.status(meta.match_status)
         })
     }
-    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
-        head = add_header(add_header(add_header(move head, "Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'"), "X-Content-Type-Options", "nosniff"), "Cache-Control", "no-store")
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let policy = if meta.route_id == SUGGESTIONS { SUGGESTIONS_POLICY } else { PAGE_POLICY }
+        let caching = if meta.route_id == FILE { "private, max-age=86400" } else { "no-store" }
+        head = add_header(add_header(add_header(move head, "Content-Security-Policy", policy), "X-Content-Type-Options", "nosniff"), "Cache-Control", caching)
     }
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { Hub.drain(flight.raw(), mut out) }
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { Hub.leave(meta.request_id) }
@@ -61,7 +100,19 @@ fn add_header(move head: http.ResponseHead, name: str, value: str) -> http.Respo
 }
 
 @derive(std.Json)
-struct NewRun { agent: str, input: str }
+struct NewFile { name: str, media_type: str, data: str }
+
+@derive(std.Json)
+struct NewRun { agent: str, input: str, files: Vec<NewFile> = [] }
+
+@derive(std.Json)
+struct NewMessage { input: str, files: Vec<NewFile> = [] }
+
+@derive(std.Json)
+struct Facts { facts: Vec<Fact> }
+
+@derive(std.Json)
+struct DocumentList { documents: Vec<Document> }
 
 @derive(std.Json)
 struct NewSession { id: str }
@@ -82,6 +133,7 @@ const LONGEST_TITLE: u64 = 80
 
 fn title_of(question: agent.Message) -> str {
     let line = question.text().trim().replace("\n", " ")
+    if line.is_empty() { for p in question.parts { if p is .File { name, .. } { return name.clone() } } }
     if line.len() <= LONGEST_TITLE { line } else { "${line[0..line.floor_char_boundary(LONGEST_TITLE)]}…" }
 }
 
@@ -105,6 +157,66 @@ fn past_runs(runs: Vec<PastRun>, events: Vec<PastEvent>) -> str {
     }
     out.push_str("]}")
     out.to_str() ?? "{\"earlier\":false,\"runs\":[]}"
+}
+
+/// A file that can't be accepted, and why, in words for the user.
+struct Unacceptable { why: str }
+
+fn starts_with(bytes: [u8], start: [u8]) -> bool { bytes.len >= start.len && bytes[0..start.len] == start }
+
+/// The kind of file that `bytes` really are, as far as models can read them.
+fn kind_of(bytes: [u8], claimed: str) -> Option<str> {
+    if starts_with(bytes, [0x89, 'P', 'N', 'G']) { return .Some("image/png") }
+    if starts_with(bytes, [0xFF, 0xD8, 0xFF]) { return .Some("image/jpeg") }
+    if starts_with(bytes, ['G', 'I', 'F', '8']) { return .Some("image/gif") }
+    if starts_with(bytes, ['R', 'I', 'F', 'F']) && bytes.len > 12 && bytes[8..12] == ['W', 'E', 'B', 'P'] { return .Some("image/webp") }
+    if starts_with(bytes, ['%', 'P', 'D', 'F', '-']) { return .Some("application/pdf") }
+    let text: Option<str> = try std.text.from_utf8_slice(bytes)
+    if text is .Some(t) && !t.is_empty() && !t.contains("\0") { .Some(if claimed.starts_with("text/") { claimed.clone() } else { "text/plain" }) } else { .None }
+}
+
+const LONGEST_NAME: u64 = 200
+
+/// The file with an ID of its own, if it is what it claims to be.
+fn accepted(file: NewFile) -> agent.Part needs { std.sys.Random } fails { sql.Error, Unacceptable } {
+    let name = ""
+    for c in file.name.chars() { if c >= ' ' && c != 0x7F { std.text.push_char(mut name, std.text.Char(c)) } }
+    if name.trim().is_empty() { name = "file" }
+    if name.len() > LONGEST_NAME { name = name[0..name.floor_char_boundary(LONGEST_NAME)].clone() }
+    let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(file.data), .Standard)
+    let kind: Option<str> = if bytes is .Some(b) { kind_of(b, file.media_type) } else { .None }
+    let .Some(media_type) = kind else { fail Unacceptable { why: "$name isn't a picture, PDF or text file that can be read." } }
+    .File { id: new_id()?, name, media_type, data: file.data.clone() }
+}
+
+/// Saves the files in the session, and returns the message without their contents.
+fn message_of(session: str, input: str, files: Vec<NewFile>) -> agent.Message needs { sql.Db, std.sys.Random } fails { sql.Error, Unacceptable } {
+    if input.trim().is_empty() && files.is_empty() { fail Unacceptable { why: "Write something first." } }
+    if files.len() > MOST_FILES { fail Unacceptable { why: "Send at most $MOST_FILES files at a time." } }
+    let whole: Vec<agent.Part> = []
+    let bytes = if files.is_empty() { 0 } else { file_bytes_in(session)? }
+    for f in files { bytes += f.data.len().to_i64(); whole.push(accepted(f)?) }
+    if bytes > MOST_FILE_BYTES { fail Unacceptable { why: "This conversation has no room for more files. Start a new one, or send smaller files." } }
+    for f in whole { add_file(session, f)? }
+    without_contents(agent.Message.user_with(whole, input))
+}
+
+fn forget_files(m: agent.Message) needs { sql.Db } fails { sql.Error } {
+    for p in m.parts { if p is .File { id, .. } { delete_file(id)? } }
+}
+
+/// The file as a browser may show it. Text is never shown as anything but text.
+fn file_response(f: FileData) -> http.Response {
+    let bytes: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(f.data), .Standard) ?? []
+    let name = ""
+    std.enc.push_percent(mut name, f.name, .Component)
+    http.Response.bytes(200, move bytes).with_content_type(if f.media_type.starts_with("text/") { "text/plain; charset=utf-8" } else { f.media_type }).with_header("Content-Disposition", "inline; filename*=UTF-8''$name")
+}
+
+fn suggestions_page(messages: Vec<agent.Message>) -> str {
+    let html = "<!doctype html><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light dark\"><base target=\"_blank\"><style>body{margin:0}</style>"
+    for m in messages { for p in m.parts { if p is .Sources { suggestions, .. } { html.push(suggestions) } } }
+    html
 }
 
 fn problem(status: u16, code: str, message: str) -> http.Outcome { .Reply(http.Response.error_json(status, code, message)) }
@@ -169,7 +281,7 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
             let resumed = try resume_run(id, caller.id)
             if resumed is .Err(.UniqueViolation) { return problem(409, "busy", "This conversation is still being answered.") }
             let .Some(last) = resumed? else { return problem(409, "not_resumable", "Only the latest answer can be continued, if it failed or was stopped.") }
-            let stream = watch(meta.request_id, id, last)?
+            let stream = watch(meta.request_id, id, last, Listener {}, "")?
             let _ = jobs.try_send(id)
             move stream
         }
@@ -178,25 +290,67 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
             let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
             let wanted = std.json.decode<NewRun>(text) catch { std.json.Bad { .. } => return problem(400, "bad_request", "Send an agent and an input.") }
             if !agents.any({ a => a.name == wanted.agent }) { return problem(400, "no_agent", "There is no such agent.") }
-            if wanted.input.trim().is_empty() { return problem(400, "no_input", "Write something first.") }
-            let run = new_id()?
-            match create_run(run, id, caller, wanted.agent, std.json.encode(agent.Message.user(wanted.input)))? {
-                .Queued => {
-                    let stream = watch(meta.request_id, run, 0)?
-                    let _ = jobs.try_send(run)
-                    move stream
-                }
-                .NoSession => problem(404, "no_session", "There is no such conversation.")
-                .Busy => problem(409, "busy", "This conversation is still being answered.")
-                .Full => problem(503, "full", "Too many conversations are waiting. Try again in a minute.")
-            }
+            if !session_exists(id, caller.id)? { return problem(404, "no_session", "There is no such conversation.") }
+            let message = message_of(id, wanted.input, wanted.files) catch { Unacceptable { why } => return problem(400, "no_input", why), _ => ? }
+            begin(meta.request_id, id, caller, wanted.agent, message, jobs, Listener {}) catch { Refused { status, code, why, .. } => problem(status, code, why), _ => ? }
         }
         RUN_EVENTS => {
             let .Some(status) = status_of(id, caller.id)? else { return problem(404, "no_run", "There is no such run.") }
-            let stream = watch(meta.request_id, id, std.num.min(number(query_param(req, "after") ?? req.header("last-event-id") ?? "0"), last_seq(id)?))?
+            let stream = watch(meta.request_id, id, std.num.min(number(query_param(req, "after") ?? req.header("last-event-id") ?? "0"), last_seq(id)?), Listener {}, "")?
             if status != "queued" && status != "running" { Hub.end(meta.request_id) }
             move stream
         }
+        SAY => {
+            if !is_json(req) { return problem(415, "json_only", "Send application/json.") }
+            let .Some(session) = session_of(id, caller.id)? else { return problem(404, "no_run", "There is no such run.") }
+            let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let wanted = std.json.decode<NewMessage>(text) catch { std.json.Bad { .. } => return problem(400, "bad_request", "Send an input.") }
+            let message = message_of(session, wanted.input, wanted.files) catch { Unacceptable { why } => return problem(400, "no_input", why), _ => ? }
+            if say_in_run(id, caller.id, std.json.encode(message))? { return .Reply(http.Response.status(202)) }
+            forget_files(message)?
+            problem(409, "over", "That answer is already finished.")
+        }
+        SUGGESTIONS => {
+            if status_of(id, caller.id)?.is_none() { return problem(404, "no_run", "There is no such run.") }
+            .Reply(http.Response.text(200, suggestions_page(searched_in(id)?)).with_content_type("text/html; charset=utf-8"))
+        }
+        FILE => {
+            let .Some(file) = file_of(id, caller.id)? else { return problem(404, "no_file", "There is no such file.") }
+            .Reply(file_response(file))
+        }
+        FACTS => .Reply(http.Response.json(200, Facts { facts: facts_of(caller.id)? }))
+        FORGET_FACT => if forget_fact(caller.id, number(id))? { .Reply(http.Response.status(204)) } else { problem(404, "no_fact", "There is no such fact.") }
+        DOCUMENTS => .Reply(http.Response.json(200, DocumentList { documents: documents_of(caller.id)? }))
+        ADD_DOCUMENT => {
+            if !is_json(req) { return problem(415, "json_only", "Send application/json.") }
+            let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let wanted = std.json.decode<NewFile>(text) catch { std.json.Bad { .. } => return problem(400, "bad_request", "Send a name, a media type and the data.") }
+            let file = accepted(wanted) catch { Unacceptable { why } => return problem(400, "bad_file", why), _ => ? }
+            let .File { id: document, name, media_type, .. } = file else { return problem(400, "bad_file", "Send a file.") }
+            if media_type.starts_with("image/") { return problem(400, "bad_file", "Add PDFs and text files here. Pictures can be sent with a question.") }
+            if !add_document(document, caller.id, name)? { return problem(409, "full", "You have $MOST_DOCUMENTS documents, and that's the most. Delete some first.") }
+            if media_type.starts_with("text/") {
+                let bytes: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(wanted.data), .Standard) ?? []
+                mark_document(document, if index_document(document, std.text.from_utf8_lossy(bytes))? > 0 { "ready" } else { "failed" })?
+            } else {
+                create_session(document, caller.id)?
+                add_file(document, file)?
+                let run = new_id()?
+                let message = agent.Message { role: .user, parts: [.File { id: document.clone(), name: name.clone(), media_type: media_type.clone(), data: "" }] }
+                if !(create_run(run, document, caller, READER, std.json.encode(message))? is .Queued) {
+                    let _ = delete_document(document, caller.id)?
+                    return problem(503, "full", "Too many conversations are waiting. Try again in a minute.")
+                }
+                let _ = jobs.try_send(run)
+            }
+            .Reply(http.Response.json(201, DocumentList { documents: documents_of(caller.id)? }))
+        }
+        DELETE_DOCUMENT => if delete_document(id, caller.id)? { .Reply(http.Response.status(204)) } else { problem(404, "no_document", "There is no such document.") }
+        AG_UI => ag_ui(meta, req, caller, jobs, agents) catch { Refused { status, code, why, .. } => problem(status, code, why), _ => ? }
+        A2A => a2a(meta, req, caller, jobs, agents) catch { Refused { status, code, why, .. } => problem(status, code, why), _ => ? }
+        MCP => mcp(meta, req, caller, jobs, agents) catch { Refused { status, code, why, .. } => problem(status, code, why), _ => ? }
+        AGENT_CARD => agent_card(req, agent_called(agents, id) catch { Refused { status, code, why, .. } => return problem(status, code, why) })
+        FIRST_AGENT_CARD => agent_card(req, agents[0])
         CANCEL => {
             if status_of(id, caller.id)?.is_none() { return problem(404, "no_run", "There is no such run.") }
             if request_cancel(id, caller.id)? { Hub.hurry(id) }
@@ -206,13 +360,14 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
     }
 }
 
-/// Streams the run's events after `cursor`, starting with the saved ones.
-fn watch(viewer: u64, run: str, cursor: i64) -> http.Outcome needs { sql.Db, Hub } fails { sql.Error } {
-    Hub.join(viewer, run, cursor)
+/// Streams the run's events after `cursor`, starting with the saved ones, as `listener` puts them.
+fn watch(viewer: u64, run: str, cursor: i64, listener: Listener, first: str) -> http.Outcome needs { sql.Db, Hub } fails { sql.Error } {
+    Hub.join(viewer, run, cursor, listener, first)
     let missed = try events_after(run, cursor)
     if missed is .Err(e) { Hub.leave(viewer); fail e }
     if missed is .Ok(events) { for e in events { Hub.saved(run, e, false) } }
-    .Pull { head: add_header(http.ResponseHead.sse(), "X-Run-Id", run), flight: http.FlightId.new(viewer) }
+    let head = if listener.style.is_json() { add_header(http.ResponseHead.ok(), "Content-Type", "application/json") } else { http.ResponseHead.sse() }
+    .Pull { head: add_header(move head, "X-Run-Id", run), flight: http.FlightId.new(viewer) }
 }
 
 fn query_param(req: http.Request, name: str) -> Option<str> {

@@ -1,0 +1,22 @@
+namespace agent.server.shelf_tests
+
+test "text is split at paragraphs, under its headings" {
+    let long = std.text.repeat("word ", 400)
+    let found = agent.server.passages("# Travel\n\nBook early.\n\nKeep receipts.\n\n# Food\n\n$long\n\nThe end.\0")
+    assert found[0] == "# Travel\n\nBook early.\n\nKeep receipts."
+    assert found[1].starts_with("# Food\n\nword word")
+    assert found.len() == 3 && found[2].starts_with("# Food\n\nword")
+    assert found[2].ends_with("word\n\nThe end.")
+    for p in found { assert p.len() <= 1420 }
+    assert agent.server.passages("  \n\n ").is_empty()
+    assert agent.server.passages(std.text.repeat("å", 3000)).len() == 5
+}
+
+test "files are what their first bytes say" {
+    assert agent.server.kind_of([0x89, 'P', 'N', 'G', 13], "image/jpeg") == .Some("image/png")
+    assert agent.server.kind_of(std.bytes.of_str("%PDF-1.7"), "text/plain") == .Some("application/pdf")
+    assert agent.server.kind_of(std.bytes.of_str("a,b"), "text/csv") == .Some("text/csv")
+    assert agent.server.kind_of(std.bytes.of_str("<svg/>"), "image/svg+xml") == .Some("text/plain")
+    assert agent.server.kind_of([0xFF, 0xFE, 0], "text/plain") is .None
+    assert agent.server.kind_of([], "text/plain") is .None
+}

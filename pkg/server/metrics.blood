@@ -1,0 +1,115 @@
+namespace agent.server
+
+/// The buckets that OpenTelemetry advises for language models.
+const TOKEN_BOUNDS: Vec<f64> = [1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0, 65536.0, 262144.0, 1048576.0, 4194304.0, 16777216.0, 67108864.0]
+const SECOND_BOUNDS: Vec<f64> = [0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92]
+
+const TOKENS: str = "gen_ai.client.token.usage"
+const DURATION: str = "gen_ai.client.operation.duration"
+
+/// Names of tools and models come from outside, so there is a limit to how many are told apart.
+const MOST_SERIES: u64 = 1000
+
+/// Every value of one measure with the same `attributes`, which are JSON.
+struct Series { measure: str, attributes: str, count: u64 = 0, sum: f64 = 0.0, least: f64 = 0.0, most: f64 = 0.0, buckets: Vec<u64> }
+
+fn bounds_of(measure: str) -> Vec<f64> { if measure == TOKENS { TOKEN_BOUNDS } else { SECOND_BOUNDS } }
+
+/// What has been measured since `since`, in nanoseconds since 1970.
+struct Tally { since: u64, series: Vec<Series> = [] }
+
+fn Tally.measure(mut t: Tally, measure: str, attributes: Vec<otel.Attribute>, value: f64) {
+    let written = attributes_json(attributes)
+    let bounds = bounds_of(measure)
+    let at = t.series.find_index({ s => s.measure == measure && s.attributes == written }) ?? t.series.len()
+    if at == t.series.len() {
+        if at >= MOST_SERIES { return }
+        let buckets: Vec<u64> = []
+        for _ in 0..=bounds.len() { buckets.push(0) }
+        t.series.push(Series { measure: measure.clone(), attributes: written, least: value, most: value, buckets })
+    }
+    let bucket = bounds.find_index({ b => value <= b }) ?? bounds.len()
+    t.series[at].buckets[bucket] += 1
+    t.series[at].count += 1
+    t.series[at].sum += value
+    t.series[at].least = std.num.min(t.series[at].least, value)
+    t.series[at].most = std.num.max(t.series[at].most, value)
+}
+
+const TOLD_APART: Vec<str> = ["gen_ai.operation.name", "gen_ai.provider.name", "gen_ai.request.model", "gen_ai.tool.name", "error.type"]
+
+/// Counts what a finished span tells of. Steps have names of their own in every workflow, so only
+/// whole runs are measured under their agent's name.
+fn Tally.add(mut t: Tally, span: otel.SpanData) {
+    let is_root = !span.parent_span_id.is_valid()
+    let kept: Vec<otel.Attribute> = []
+    let tokens: Vec<(str, i64)> = []
+    for a in span.attributes {
+        match a.value {
+            .Str(_) => if TOLD_APART.contains(a.key) || (is_root && a.key == "gen_ai.agent.name") { kept.push(a.clone()) }
+            .Int(n) => if a.key == "gen_ai.usage.input_tokens" { tokens.push(("input", n)) } else if a.key == "gen_ai.usage.output_tokens" { tokens.push(("output", n)) }
+            _ => {}
+        }
+    }
+    let is_chat = kept.any({ a => a.key == "gen_ai.request.model" })
+    let is_tool = kept.any({ a => a.key == "gen_ai.tool.name" })
+    if !is_root && !is_chat && !is_tool { return }
+    t.measure(DURATION, kept, span.duration_ns().to_f64() / 1000000000.0)
+    if !is_chat { return }
+    for (kind, n) in tokens {
+        let with_kind = kept.clone()
+        with_kind.push(otel.Attribute.str("gen_ai.token.type", kind))
+        t.measure(TOKENS, with_kind, n.to_f64())
+    }
+}
+
+fn attributes_json(attributes: Vec<otel.Attribute>) -> str {
+    let all: Vec<str> = []
+    for a in attributes { if a.value is .Str(v) { all.push("{\"key\":${json(a.key)},\"value\":{\"stringValue\":${json(v)}}}") } }
+    "[${std.text.join(all, ",")}]"
+}
+
+/// The tally as an OTLP request. Each request holds only what is new, which is what Datadog needs:
+/// it drops running totals without a word.
+fn Tally.encode(t: Tally, resource: otel.Resource, now: u64) -> str {
+    let metrics: Vec<str> = []
+    for (name, unit) in [(DURATION, "s"), (TOKENS, "{token}")] {
+        let points: Vec<str> = []
+        for s in t.series {
+            if s.measure != name { continue }
+            let counts: Vec<str> = []
+            for n in s.buckets { counts.push("\"$n\"") }
+            let bounds: Vec<str> = []
+            for b in bounds_of(name) { bounds.push(std.json.encode(b)) }
+            points.push("{\"attributes\":${s.attributes},\"startTimeUnixNano\":\"${t.since}\",\"timeUnixNano\":\"$now\",\"count\":\"${s.count}\",\"sum\":${std.json.encode(s.sum)},\"min\":${std.json.encode(s.least)},\"max\":${std.json.encode(s.most)},\"bucketCounts\":[${std.text.join(counts, ",")}],\"explicitBounds\":[${std.text.join(bounds, ",")}]}")
+        }
+        if !points.is_empty() { metrics.push("{\"name\":\"$name\",\"unit\":\"$unit\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[${std.text.join(points, ",")}]}}") }
+    }
+    "{\"resourceMetrics\":[{\"resource\":{\"attributes\":${attributes_json(resource.attributes)}},\"scopeMetrics\":[{\"scope\":{\"name\":\"agent.server\"},\"metrics\":[${std.text.join(metrics, ",")}]}]}]}"
+}
+
+/// Metrics are sent after the traces, within what is left of the time for stopping.
+const LONGEST_METRICS_SEND_MS: u64 = 1500
+
+fn new_tally() -> std.sync.Shared<std.sync.Mutex<Tally>> needs { std.sys.Clock } { std.sync.Shared.new_mutex(Tally { since: wall_ns() }) }
+
+/// Measures how long models, tools and whole runs take and how many tokens they use, from the traces
+/// on their way to the layer below. Sent as OTLP JSON to `url`, like [[Traces.Otlp]].
+pub layer Traces.Measured(url: str, resource: otel.Resource): Traces
+    needs { Traces, agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup }
+{
+    let tally: std.sync.Shared<std.sync.Mutex<Tally>> = new_tally()
+
+    fn keep(spans: Vec<otel.SpanData>) {
+        std.sync.Shared.with_mutex(tally, { mut t => for s in spans { t.add(s) } })
+        Traces.keep(spans)
+    }
+    fn send() {
+        Traces.send()
+        let now = wall_ns()
+        let due = std.sync.Shared.with_mutex(tally, { mut t => std.mem.replace(mut t, Tally { since: now }) })
+        if due.series.is_empty() { return }
+        let sent = try send_json(url, due.encode(resource, now), LONGEST_METRICS_SEND_MS)
+        if sent is .Err(Untraced { why }) { std.sys.Stdio.eprintln("metrics: a few seconds of them dropped: $why") }
+    }
+}
