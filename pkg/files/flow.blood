@@ -1,0 +1,615 @@
+namespace agent.files
+
+/// The agents that a workflow can call by name. A `step` names each call within the run.
+pub service FlowAgents {
+    /// `said` is the conversation so far, seen from that agent, and `given` what the workflow tells it
+    /// besides that.
+    fn answer(step: str, name: str, said: Vec<agent.Message>, given: Vec<(str, str)>) -> str fails { agent.RunError }
+}
+
+/// Runs agents that are described in files, with the program's model and tools. In an agent's instructions,
+/// `{{Name}}` stands for what the workflow gives it under that name. What isn't mentioned there comes after them.
+pub layer FlowAgents.Of(agents: Vec<AgentFile>): FlowAgents needs { agent.Model, agent.Toolbox, agent.Events, agent.Steps, std.tasks.Tasks } {
+    fn answer(step: str, name: str, said: Vec<agent.Message>, given: Vec<(str, str)>) -> str fails { agent.RunError } {
+        let .Some(at) = agents.find_index({ a => a.name == name }) else { fail .UnknownAgent { name: name.clone() } }
+        let config = agents[at].config.clone()
+        config.system = with_given(config.system, given)
+        let others: Vec<str> = []
+        for s in agent.Toolbox.specs() { if !agents[at].tools.contains(s.name) { others.push(s.name.clone()) } }
+        let before = said.slice(0, said.len() - 1)
+        provide { agent.Toolbox.Without(others) } { agent.ask_after(step, config, before, said[said.len() - 1].text())? }
+    }
+}
+
+/// An agent's instructions with what a workflow gives it.
+pub fn with_given(system: str, given: Vec<(str, str)>) -> str {
+    let out = system.clone()
+    let rest = ""
+    for (name, value) in given {
+        let place = "{{${name}}}"
+        if system.contains(place) { out = out.replace(place, value) } else { rest.push("\n- $name: $value") }
+    }
+    if rest.is_empty() { out } else { "$out\n\nYou are given:$rest" }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Header { name: str, value: str }
+
+/// A request that a workflow makes to a web address.
+@derive(std.Eq, std.Show)
+pub struct WebRequest { method: str, url: str, headers: Vec<Header> = [], body: str = "", content_type: str = "", timeout_ms: u64 = 0 }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WebAnswer { status: u64, headers: Vec<Header> = [], body: str }
+
+/// What a workflow reaches outside of the program. Formulas put addresses together from what a user wrote,
+/// so a layer has to check where a request goes.
+pub shareable service Outside {
+    fn fetch(request: WebRequest) -> WebAnswer fails { agent.ToolError }
+    fn call_mcp(server_url: str, tool: str, args: str, headers: Vec<Header>) -> str fails { agent.ToolError }
+}
+
+/// For workflows that only use agents and the program's own tools.
+pub layer Outside.Nothing: Outside {
+    fn fetch(request: WebRequest) -> WebAnswer fails { agent.ToolError } { fail agent.ToolError { why: "this program doesn't let workflows make web requests" } }
+    fn call_mcp(server_url: str, tool: str, args: str, headers: Vec<Header>) -> str fails { agent.ToolError } { fail agent.ToolError { why: "this program doesn't let workflows use MCP servers" } }
+}
+
+/// What became of a tool or a request, as it's saved. A failure is saved too, so that it isn't tried again.
+@derive(std.Json)
+struct Got { value: str = "", problem: str = "" }
+
+/// Something said in a conversation: by the user if `who` is empty, or else by an agent.
+struct Said { who: str, text: str }
+
+fn said_by(who: str, text: str) -> Said { Said { who: who.clone(), text: text.clone() } }
+
+struct Talk { id: str, said: Vec<Said> = [] }
+
+/// The items that a loop goes through, and how many it has done.
+struct Round { at: u64, items: Vec<std.json.Value>, done: u64 = 0 }
+
+struct FlowRun { flow: Flow, state: std.json.Value, talks: Vec<Talk>, visits: Map<str, u64>, rounds: Vec<Round> = [], sent: Vec<agent.Message> = [], known: u64, step: str = "" }
+
+const MAIN_TALK: str = "main"
+const GO_ON: str = "Go on."
+
+fn FlowRun.bad(r: FlowRun, why: str) -> agent.RunError { .Unusable { step: r.step.clone(), why: why.clone() } }
+
+/// Runs a workflow on the user's question. Agents, tools and questions are steps, so a run that was
+/// interrupted goes through the file again with their saved results. `Workflow.Inputs` has the fields of the
+/// question if that is JSON, or else its text as `input` and as the only input that the file declares.
+/// Whatever the workflow says is a message of its own. If it says nothing, its outputs are the answer.
+pub fn run_flow(flow: Flow, history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome
+    needs { FlowAgents, Outside, agent.Toolbox, agent.Events, agent.Steps } fails { agent.RunError }
+{
+    let question = progress.question()
+    let main = Talk { id: MAIN_TALK.clone() }
+    for m in history { if !m.text().is_empty() { main.said.push(Said { who: if m.role is .user { "" } else { "assistant" }, text: m.shown_text() }) } }
+    main.said.push(Said { who: "", text: question.clone() })
+    let r = FlowRun { flow: flow.clone(), state: flow.first_state(question), talks: [main], visits: Map.new(), known: progress.added.filter({ m => m.role is .assistant }).len() }
+    r.go()?
+    if r.sent.is_empty() {
+        let outputs = part_of(part_of(r.state, "Workflow"), "Outputs")
+        r.say(if outputs.is_null() { "Done." } else if outputs.len() == 1 && outputs.is_object() { words(part_of(outputs, keys_of(outputs)[0])) } else { outputs.encode() })
+    }
+    let texts: Vec<str> = []
+    for m in r.sent { texts.push(m.text()) }
+    let added: Vec<agent.Message> = [progress.added[0].clone()]
+    for m in r.sent { added.push(m.clone()) }
+    agent.Outcome { text: std.text.join(texts, "\n\n"), stop: .EndTurn, added, usage: agent.Usage {}, turns: 0 }
+}
+
+fn Flow.first_state(f: Flow, question: str) -> std.json.Value {
+    let read = try std.json.Value.parse(question)
+    let given = if read is .Ok(v) && v.is_object() { v.clone() } else { std.json.Value.Null }
+    let inputs = given.clone()
+    if given.is_null() { inputs = object_of(["input", "text"], [text_value(question), text_value(question)]) }
+    for i in f.inputs {
+        let value = part_of(inputs, i.name)
+        if value.is_null() && given.is_null() && f.inputs.len() == 1 { value = text_value(question) }
+        if value.is_null() { value = i.otherwise.clone() }
+        if value is .Str { value: text } && i.kind is "integer" | "number" { let n = try amount(value); if n is .Ok(x) && !text.trim().is_empty() { value = number_value(x) } }
+        if !value.is_null() { inputs = with_part(inputs, [i.name.clone()], value) }
+    }
+    let state = with_part(.Null, ["Workflow", "Inputs"], inputs)
+    state = with_part(state, ["System", "ConversationId"], text_value(MAIN_TALK))
+    if !f.env.is_null() { state = with_part(state, ["Env"], f.env) }
+    with_last_message(state, "user", question)
+}
+
+fn with_last_message(state: std.json.Value, role: str, text: str) -> std.json.Value {
+    with_part(with_part(state, ["System", "LastMessage"], message_value(role, text)), ["System", "LastMessageText"], text_value(text))
+}
+
+/// Says something to the user. What an earlier attempt at this run said already isn't said again.
+fn FlowRun.say(mut r: FlowRun, text: str) needs { agent.Events } {
+    if text.trim().is_empty() { return }
+    let m = agent.Message { role: .assistant, parts: [.Text { text: text.clone() }] }
+    if r.sent.len() >= r.known { agent.Events.emit("", .MessageAdded { message: m.clone() }) }
+    r.sent.push(m)
+}
+
+// ---- Settings
+
+fn FlowRun.work_out(r: FlowRun, formula: str) -> std.json.Value fails { agent.RunError } {
+    try { read_formula(formula)?.work_out(Known { state: r.state.clone() })? } catch { BadFormula { why } => fail r.bad("$formula: $why") }
+}
+
+/// What a setting comes to: a formula if it begins with `=`, and the setting itself otherwise.
+fn FlowRun.value(r: FlowRun, v: std.json.Value) -> std.json.Value fails { agent.RunError } {
+    match v {
+        .Str { value } => if value.starts_with("=") { r.work_out(value[1..value.len()].clone())? } else { v.clone() }
+        .Object { .. } => {
+            let keys = keys_of(v)
+            let values: Vec<std.json.Value> = []
+            for k in keys { values.push(r.value(part_of(v, k))?) }
+            object_of(keys, values)
+        }
+        .List { .. } => {
+            let all: Vec<std.json.Value> = []
+            for x in items_in(v) { all.push(r.value(x)?) }
+            list_of(all)
+        }
+        _ => v.clone()
+    }
+}
+
+/// A setting that is text for people, with what is in braces filled in.
+fn FlowRun.text(r: FlowRun, v: std.json.Value) -> str fails { agent.RunError } {
+    let given = if v.is_object() { part_of(v, "text") } else { v.clone() }
+    if given is .List { .. } {
+        let lines: Vec<str> = []
+        for line in items_in(given) { lines.push(r.text(line)?) }
+        return std.text.join(lines, "\n")
+    }
+    if given is .Str { value } && !value.starts_with("=") {
+        return words(read_template(value).work_out(Known { state: r.state.clone() }) catch { BadFormula { why } => fail r.bad("${shortened(value)}: $why") })
+    }
+    words(r.value(given)?)
+}
+
+fn FlowRun.is_true(r: FlowRun, v: std.json.Value, otherwise: bool) -> bool fails { agent.RunError } {
+    if v.is_null() { return otherwise }
+    let given = r.value(v)?
+    holds(given) catch { BadFormula { why } => fail r.bad(why) }
+}
+
+fn FlowRun.set(mut r: FlowRun, variable: std.json.Value, value: std.json.Value) {
+    let path = path_of(words(variable))
+    if !path.is_empty() { r.state = with_part(r.state, path, value) }
+}
+
+fn FlowRun.get(r: FlowRun, variable: std.json.Value) -> std.json.Value {
+    let v = r.state.clone()
+    for name in path_of(words(variable)) { v = part_of(v, name) }
+    v
+}
+
+// ---- Going through it
+
+fn FlowRun.go(mut r: FlowRun) needs { FlowAgents, Outside, agent.Toolbox, agent.Events, agent.Steps } fails { agent.RunError } {
+    let at: u64 = 0
+    let done: u64 = 0
+    loop {
+        let act = r.flow.acts[at].clone()
+        if act.kind.starts_with("end") || act.kind.starts_with("cancel") { return }
+        if !act.id.is_empty() {
+            done += 1
+            if done > r.flow.most_acts { fail r.bad("the workflow was stopped after ${r.flow.most_acts} actions") }
+            let visit = (r.visits.lookup(act.id) ?? 0) + 1
+            r.visits.insert(act.id.clone(), visit)
+            r.step = if visit == 1 { act.id.clone() } else { "${act.id}/$visit" }
+        }
+        at = match act.kind {
+            "jump" => act.to
+            "nothing" => at + 1
+            "branch" => if r.is_true(act.body, false)? { at + 1 } else { act.to }
+            "begin loop" => {
+                let source = if part_of(act.body, "items").is_null() { part_of(act.body, "source") } else { part_of(act.body, "items") }
+                r.rounds.retain({ l => l.at != at + 1 })
+                r.rounds.push(Round { at: at + 1, items: rows_in(r.value(source)?) })
+                at + 1
+            }
+            "next round" => r.next_round(at, act)
+            "leave loop" => {
+                r.rounds.retain({ l => l.at != act.to })
+                r.flow.acts[act.to].to
+            }
+            _ => { r.act(act)?; at + 1 }
+        }
+    }
+}
+
+/// A round that nobody began, because of a jump into the loop, ends it.
+fn FlowRun.next_round(mut r: FlowRun, at: u64, act: Act) -> u64 {
+    let .Some(i) = r.rounds.find_index({ l => l.at == at }) else { return act.to }
+    let n = r.rounds[i].done
+    if n >= r.rounds[i].items.len() { r.rounds.retain({ l => l.at != at }); return act.to }
+    let item = r.rounds[i].items[n].clone()
+    r.rounds[i].done = n + 1
+    for (key, value) in [("value", item.clone()), ("itemName", item), ("index", number_value(n.to_f64())), ("indexName", number_value(n.to_f64()))] {
+        r.set(part_of(act.body, key), value)
+    }
+    at + 1
+}
+
+fn FlowRun.act(mut r: FlowRun, act: Act) needs { FlowAgents, Outside, agent.Toolbox, agent.Events, agent.Steps } fails { agent.RunError } {
+    let b = act.body.clone()
+    match act.kind {
+        "setvalue" | "setvariable" => { let v = r.value(part_of(b, "value"))?; r.set(text_value(target_of(b)), v) }
+        "settextvariable" => { let v = r.text(if part_of(b, "value").is_null() { part_of(b, "text") } else { part_of(b, "value") })?; r.set(part_of(b, "variable"), text_value(v)) }
+        "setmultiplevariables" => for one in items_in(part_of(b, "assignments")) { let v = r.value(part_of(one, "value"))?; r.set(text_value(target_of(one)), v) }
+        "resetvariable" => r.set(part_of(b, "variable"), .Null)
+        "clearallvariables" => r.state = with_part(r.state, ["Local"], .Null)
+        "sendactivity" | "sendmessage" => { let text = r.text(part_of(b, if act.kind == "sendmessage" { "message" } else { "activity" }))?; r.say(text) }
+        "parsevalue" => { let v = r.parsed(r.value(part_of(b, "value"))?, part_of(b, "valueType"))?; r.set(part_of(b, "variable"), v) }
+        "edittable" | "edittablev2" => r.edit_table(b)?
+        "createconversation" => {
+            let id = "conversation_${r.talks.len()}"
+            r.talks.push(Talk { id: id.clone() })
+            r.set(part_of(b, "conversationId"), text_value(id))
+        }
+        "addconversationmessage" => {
+            let at = r.talk(part_of(b, "conversationId"))? ?? 0
+            let text = ""
+            let content = part_of(b, "content")
+            for piece in items_or_one(content) { text.push(r.text(if piece.is_object() && !part_of(piece, "value").is_null() { part_of(piece, "value") } else { piece })?) }
+            let who = if std.text.ascii_lower_str(words(r.value(part_of(b, "role"))?)) is "agent" | "assistant" { "assistant" } else { "" }
+            r.talks[at].said.push(Said { who, text })
+            let v = r.message_at(at, r.talks[at].said.len() - 1)
+            r.set(part_of(b, "message"), v)
+        }
+        "copyconversationmessages" => {
+            let at = r.talk(part_of(b, "conversationId"))? ?? 0
+            let news = r.value(part_of(b, "messages"))?
+            for m in rows_in(news) { r.talks[at].said.push(Said { who: if word_at(m, "role") == "user" { "" } else { "assistant" }, text: message_text(m) }) }
+        }
+        "retrieveconversationmessage" => {
+            let at = r.talk(part_of(b, "conversationId"))? ?? 0
+            let id = words(r.value(part_of(b, "messageId"))?)
+            let found = std.json.Value.Null
+            for i in 0..r.talks[at].said.len() { let m = r.message_at(at, i); if word_at(m, "id") == id { found = m } }
+            r.set(part_of(b, "message"), found)
+        }
+        "retrieveconversationmessages" => {
+            let at = r.talk(part_of(b, "conversationId"))? ?? 0
+            let all: Vec<std.json.Value> = []
+            for i in 0..r.talks[at].said.len() { all.push(r.message_at(at, i)) }
+            if std.text.ascii_lower_str(words(r.value(part_of(b, "sortOrder"))?)).contains("newest") { all.reverse() }
+            let limit = r.value(part_of(b, "limit"))?.as_u64() ?? all.len()
+            r.set(part_of(b, "messages"), list_of(all.slice(0, std.num.min(limit, all.len()))))
+        }
+        "invokeazureagent" => r.call_agent(b)?
+        "invokefunctiontool" => {
+            let name = r.text(part_of(b, "functionName"))?
+            let args = r.arguments(b)?
+            let is_known = agent.Toolbox.specs().any({ s => s.name == name })
+            if !is_known { fail r.bad("there is no tool called $name") }
+            let asks = r.is_true(part_of(b, "requireApproval"), false)? || agent.Toolbox.specs().any({ s => s.name == name && s.needs_approval })
+            if asks && r.refused("Use $name with $args")? is .Some(why) {
+                r.keep_result(b, object_of(["approved", "rejected", "reason"], [yes(false), yes(true), text_value(why)]), "The user didn't approve this.", false)?
+                return
+            }
+            let step = r.step.clone()
+            let is_safe = agent.Toolbox.specs().any({ s => s.name == name && s.safe_to_retry })
+            let got = if is_safe { agent.step<Got>(step, { => got_from(try agent.Toolbox.call(name, args)) })? } else { agent.step_once<Got>(step, "use $name with $args", { => got_from(try agent.Toolbox.call(name, args)) })? ?? unknown() }
+            if got.problem.is_empty() { r.keep_result(b, result_of(got.value), "", true)? } else { r.keep_result(b, object_of(["error"], [text_value(got.problem)]), "Error: ${got.problem}", false)? }
+        }
+        "invokemcptool" => {
+            let (url, name) = (r.text(part_of(b, "serverUrl"))?, r.text(part_of(b, "toolName"))?)
+            let args = r.arguments(b)?
+            let headers = r.headers(b)?
+            let what = "$name at ${without_query(url)} with $args"
+            if r.is_true(part_of(b, "requireApproval"), false)? && r.refused("Use $what")? is .Some(_) { r.keep_error(b, "MCP tool invocation was not approved by user.")?; return }
+            let step = r.step.clone()
+            let got = agent.step_once<Got>(step, "use $what", { => got_from(try Outside.call_mcp(url, name, args, headers)) })? ?? unknown()
+            if got.problem.is_empty() { r.keep_result(b, result_of(got.value), "", true)? } else { r.keep_error(b, got.problem)? }
+        }
+        "httprequestaction" => r.fetch(b)?
+        "question" => {
+            let said = part_of(b, "question")
+            for key in ["prompt", "text"] { if said.is_null() { said = part_of(b, key) } }
+            r.ask(b, if said.is_null() { "" } else { r.text(said)? }, "Local.answer")?
+        }
+        "requestexternalinput" => r.ask(b, r.text(if part_of(b, "prompt").is_null() { part_of(b, "message") } else { part_of(b, "prompt") })?, "Local.externalInput")?
+        kind => fail r.bad("$kind can't be done")
+    }
+}
+
+fn got_from(r: Result<str, agent.ToolError>) -> Got { match r { .Ok(value) => Got { value: value.clone() }, .Err(e) => Got { problem: if e.why.is_empty() { "it failed" } else { e.why.clone() } } } }
+
+fn unknown() -> Got { Got { problem: "it was interrupted, and it isn't known whether it was done" } }
+
+/// A result as a value if it's JSON, and as text otherwise.
+fn result_of(text: str) -> std.json.Value { std.json.Value.parse(text) catch { std.json.Bad { .. } => text_value(text) } }
+
+/// An address as people may see it. What comes after the question mark can hold a key.
+pub fn without_query(url: str) -> str { let parts = url.split("?"); if parts.len() == 1 { url.clone() } else { "${parts[0]}?…" } }
+
+fn FlowRun.arguments(r: FlowRun, b: std.json.Value) -> str fails { agent.RunError } {
+    let args = r.value(part_of(b, "arguments"))?
+    if args.is_null() { "{}" } else { args.encode() }
+}
+
+fn FlowRun.pairs(r: FlowRun, v: std.json.Value) -> Vec<(str, str)> fails { agent.RunError } {
+    let all: Vec<(str, str)> = []
+    for k in keys_of(v) { all.push((k.clone(), words(r.value(part_of(v, k))?))) }
+    all
+}
+
+fn FlowRun.headers(r: FlowRun, b: std.json.Value) -> Vec<Header> fails { agent.RunError } {
+    let all: Vec<Header> = []
+    for (name, value) in r.pairs(part_of(b, "headers"))? { all.push(Header { name: name.clone(), value: value.clone() }) }
+    all
+}
+
+/// What the user said when they didn't approve something. None if they did.
+fn FlowRun.refused(r: FlowRun, what: str) -> Option<str> needs { agent.Events, agent.Steps } fails { agent.RunError } {
+    let d = agent.approve("${r.step}/approval", what)?
+    if d.is_approved() { .None } else { .Some(d.note.clone()) }
+}
+
+fn FlowRun.keep_error(mut r: FlowRun, b: std.json.Value, why: str) needs { agent.Events } fails { agent.RunError } { r.keep_result(b, text_value("Error: $why"), "Error: $why", false)? }
+
+/// Saves what came of a tool. If it wasn't done, the workflow goes on all the same and can look at `value`, as in
+/// Agent Framework.
+fn FlowRun.keep_result(mut r: FlowRun, b: std.json.Value, value: std.json.Value, why: str, was_done: bool) needs { agent.Events } fails { agent.RunError } {
+    let output = part_of(b, "output")
+    let text = if was_done { words(value) } else { why.clone() }
+    r.set(part_of(output, "result"), value)
+    r.set(part_of(output, "messages"), list_of([message_value("tool", text)]))
+    if !was_done { return }
+    if r.is_true(part_of(output, "autoSend"), true)? { r.say(text) }
+    if !part_of(b, "conversationId").is_null() { if r.talk(part_of(b, "conversationId"))? is .Some(at) { r.talks[at].said.push(Said { who: "tool", text }) } }
+}
+
+fn fetched(request: WebRequest) -> Got needs { Outside } {
+    let answer = try Outside.fetch(request)
+    match answer { .Ok(a) => Got { value: std.json.encode(a) }, .Err(e) => Got { problem: e.why.clone() } }
+}
+
+fn FlowRun.fetch(mut r: FlowRun, b: std.json.Value) needs { Outside, agent.Events, agent.Steps } fails { agent.RunError } {
+    let method = r.text(part_of(b, "method"))?
+    let request = WebRequest { method: if method.is_empty() { "GET" } else { std.text.ascii_upper_str(method) }, url: r.text(part_of(b, "url"))?, headers: r.headers(b)? }
+    for (k, v) in r.pairs(part_of(b, "queryParameters"))? { let before = request.url.clone(); request.url = ""; std.url.push_with_query(mut request.url, before, k, v) }
+    let body = part_of(b, "body")
+    if !body.is_null() {
+        let is_typed = body.is_object() && !part_of(body, "content").is_null()
+        let content = if is_typed { r.value(part_of(body, "content"))? } else { r.value(body)? }
+        let given_type = if is_typed { words(part_of(body, "contentType")) } else { "" }
+        request.body = if content.is_str() { words(content) } else { content.encode() }
+        request.content_type = if !given_type.is_empty() { given_type } else if content.is_str() { "text/plain" } else { "application/json" }
+    }
+    request.timeout_ms = r.value(part_of(b, "requestTimeoutInMilliseconds"))?.as_u64() ?? 0
+    let step = r.step.clone()
+    let shown = without_query(request.url)
+    let got = if request.method is "GET" | "HEAD" { agent.step<Got>(step, { => fetched(request) })? } else { agent.step_once<Got>(step, "send ${request.method} to $shown with ${shortened(request.body)}", { => fetched(request) })? ?? unknown() }
+    if !got.problem.is_empty() { fail r.bad(got.problem) }
+    let a: WebAnswer = std.json.decode(got.value) catch { std.json.Bad { .. } => fail r.bad("the saved answer can't be read") }
+    if a.status < 200 || a.status > 299 { fail r.bad("$shown answered with ${a.status}: ${shortened(a.body)}") }
+    let value = std.json.Value.parse(a.body) catch { std.json.Bad { .. } => text_value(a.body) }
+    r.set(part_of(b, "response"), value)
+    let (keys, values): (Vec<str>, Vec<std.json.Value>) = ([], [])
+    for h in a.headers { keys.push(h.name.clone()); values.push(text_value(h.value)) }
+    r.set(part_of(b, "responseHeaders"), object_of(keys, values))
+    if !part_of(b, "conversationId").is_null() { if r.talk(part_of(b, "conversationId"))? is .Some(at) { r.talks[at].said.push(Said { who: "tool", text: a.body.clone() }) } }
+}
+
+// ---- Conversations and agents
+
+/// Which conversation a setting means. A name that is new begins one. None if the setting isn't there.
+fn FlowRun.talk(mut r: FlowRun, v: std.json.Value) -> Option<u64> fails { agent.RunError } {
+    if v.is_null() { return .None }
+    let id = words(r.value(v)?)
+    if id.is_empty() { return .None }
+    if r.talks.find_index({ t => t.id == id }) is .Some(at) { return .Some(at) }
+    r.talks.push(Talk { id })
+    .Some(r.talks.len() - 1)
+}
+
+fn FlowRun.message_at(r: FlowRun, talk: u64, i: u64) -> std.json.Value {
+    let s = r.talks[talk].said[i].clone()
+    with_part(message_value(if s.who.is_empty() { "user" } else { "assistant" }, s.text), ["id"], text_value("${r.talks[talk].id}/${i + 1}"))
+}
+
+/// A conversation as `name` sees it: what it said itself, and in between what everybody else said. It ends
+/// with something to answer.
+fn seen_by(name: str, said: Vec<Said>) -> Vec<agent.Message> {
+    let all: Vec<agent.Message> = []
+    let waiting: Vec<str> = []
+    for s in said {
+        if s.who == name || s.who == "assistant" {
+            all.push(agent.Message.user(if waiting.is_empty() { GO_ON.clone() } else { std.text.join(waiting, "\n\n") }))
+            waiting.clear()
+            all.push(agent.Message { role: .assistant, parts: [.Text { text: s.text.clone() }] })
+        } else { waiting.push(if s.who.is_empty() { s.text.clone() } else { "[${s.who}] ${s.text}" }) }
+    }
+    all.push(agent.Message.user(if waiting.is_empty() { GO_ON.clone() } else { std.text.join(waiting, "\n\n") }))
+    all
+}
+
+const MOST_ROUNDS_WITH_USER: u64 = 100
+
+fn FlowRun.call_agent(mut r: FlowRun, b: std.json.Value) needs { FlowAgents, agent.Events, agent.Steps } fails { agent.RunError } {
+    let name = r.text(text_value(agent_setting(b)))?
+    if name.is_empty() { fail r.bad("it doesn't say which agent") }
+    let (input, output) = (part_of(b, "input"), part_of(b, "output"))
+    let given = r.pairs(part_of(input, "arguments"))?
+    let news = r.value(part_of(input, "messages"))?
+    let own = Talk { id: "" }
+    let shared = r.talk(part_of(b, "conversationId"))?
+    let said = if shared is .Some(at) { r.talks[at].said.clone() } else { own.said.clone() }
+    let new_ones: Vec<Said> = []
+    for m in items_or_one(news) {
+        let text = message_text(m)
+        if !text.trim().is_empty() { new_ones.push(Said { who: if word_at(m, "role") == "assistant" { "assistant" } else { "" }, text }) }
+    }
+    for n in new_ones { said.push(n.clone()) }
+    if said.is_empty() { said.push(Said { who: "", text: words(part_of(part_of(r.state, "System"), "LastMessageText")) }) }
+    let again = part_of(input, "externalLoop")
+    let most = r.value(part_of(again, "maxIterations"))?.as_u64() ?? MOST_ROUNDS_WITH_USER
+    let step = r.step.clone()
+    let asking = step.clone()
+    let rounds: u64 = 0
+    loop {
+        let answer = FlowAgents.answer(asking, name, seen_by(name, said), given)?
+        said.push(said_by(name, answer))
+        if r.is_true(part_of(output, "autoSend"), true)? { r.say(answer) }
+        let message = message_value("assistant", answer)
+        r.state = with_last_message(r.state, "assistant", answer)
+        r.set(part_of(output, "messages"), list_of([message]))
+        for key in ["response", "property", "result"] { r.set(part_of(output, key), text_value(answer)) }
+        r.set(part_of(b, "resultProperty"), text_value(answer))
+        let read = value_in(answer)
+        r.set(part_of(output, "responseObject"), read)
+        rounds += 1
+        // Without an answer that can be read, nobody knows whether to go on.
+        if again.is_null() || (!part_of(output, "responseObject").is_null() && read.is_null()) || !r.is_true(part_of(again, "when"), false)? || rounds >= most { break }
+        let d = agent.ask_in_form("$step/question $rounds", "$name is waiting for your answer.", form_of("{\"type\":\"string\"}"))?
+        let reply = if d.is_approved() { words(answer_in(d.answer)) } else { d.note.clone() }
+        if reply.trim().is_empty() { break }
+        said.push(Said { who: "", text: reply.clone() })
+        r.state = with_last_message(r.state, "user", reply)
+        asking = "$step/answer ${rounds + 1}"
+    }
+    if shared is .Some(at) { r.talks[at].said = said }
+}
+
+/// The items of a list, or a single value as the only one.
+fn items_or_one(v: std.json.Value) -> Vec<std.json.Value> { if v is .List { .. } { items_in(v) } else if v.is_null() { [] } else { let one: Vec<std.json.Value> = [v.clone()]; one } }
+
+/// The value in an agent's answer, which may have words or a fence around it. Blank if there is none.
+fn value_in(answer: str) -> std.json.Value {
+    let whole = try std.json.Value.parse(answer.trim())
+    if whole is .Ok(v) { return v.clone() }
+    let (from, to) = (first_of(answer, '{', '['), last_of(answer, '}', ']'))
+    if from is .Some(a) && to is .Some(z) && a < z {
+        let inside = try std.json.Value.parse(answer[a..z + 1])
+        if inside is .Ok(v) { return v.clone() }
+    }
+    .Null
+}
+
+fn first_of(text: str, a: u8, b: u8) -> Option<u64> {
+    for i in 0..text.len() { if text.byte(i) == a || text.byte(i) == b { return .Some(i) } }
+    .None
+}
+
+fn last_of(text: str, a: u8, b: u8) -> Option<u64> {
+    for n in 0..text.len() { let i = text.len() - 1 - n; if text.byte(i) == a || text.byte(i) == b { return .Some(i) } }
+    .None
+}
+
+// ---- Questions
+
+fn form_of(schema: str) -> str { "{\"type\":\"object\",\"properties\":{\"answer\":$schema},\"required\":[\"answer\"],\"additionalProperties\":false}" }
+
+/// A form with a text field for each of the names.
+fn form_with(fields: Vec<std.json.Value>) -> str {
+    let kinds: Vec<str> = []
+    let names: Vec<str> = []
+    for f in fields { names.push(words(f)); kinds.push("${std.json.encode(words(f))}:{\"type\":\"string\"}") }
+    "{\"type\":\"object\",\"properties\":{${std.text.join(kinds, ",")}},\"required\":${std.json.encode(names)},\"additionalProperties\":false}"
+}
+
+fn answer_in(json: str) -> std.json.Value { part_of(value_in(json), "answer") }
+
+fn FlowRun.ask(mut r: FlowRun, b: std.json.Value, question: str, otherwise: str) needs { agent.Events, agent.Steps } fails { agent.RunError } {
+    let nested = part_of(part_of(b, "output"), "property")
+    let target = if !part_of(b, "variable").is_null() { part_of(b, "variable") } else if !nested.is_null() { nested } else if !part_of(b, "property").is_null() { part_of(b, "property") } else { text_value(otherwise) }
+    // A variable that has a value already isn't asked for, unless the workflow comes back to the question.
+    let is_first = (r.visits.lookup(word_at(b, "id")) ?? 1) == 1 || std.text.ascii_lower_str(word_at(b, "skipQuestionMode")).starts_with("alwaysskip")
+    if is_first && !r.is_true(part_of(b, "alwaysPrompt"), false)? && !is_blank(r.get(target)) { return }
+    // Each choice has what the user sees and what the variable gets.
+    let choices: Vec<(str, std.json.Value)> = []
+    for c in items_in(r.value(part_of(b, "choices"))?) { if c.is_object() { let value = part_of(c, "value"); choices.push((if word_at(c, "label").is_empty() { words(value) } else { word_at(c, "label") }, value)) } else { choices.push((words(c), c.clone())) } }
+    let entity = part_of(b, "entity")
+    for c in items_in(part_of(part_of(entity, "definition"), "items")) { choices.push((if word_at(c, "displayName").is_empty() { word_at(c, "id") } else { word_at(c, "displayName") }, part_of(c, "id"))) }
+    let labels: Vec<str> = []
+    for (label, _) in choices { labels.push(label.clone()) }
+    let is_free = labels.is_empty() || (!part_of(b, "choices").is_null() && r.is_true(part_of(b, "allowFreeText"), true)?)
+    let kind = match std.text.ascii_lower_str(word_at(entity, "kind")) { "numberprebuiltentity" | "ageprebuiltentity" => "number", "booleanprebuiltentity" => "boolean", _ => "string" }
+    let about = if is_free && !labels.is_empty() { ",\"description\":${std.json.encode("For example: ${std.text.join(labels, ", ")}")}" } else { "" }
+    let schema = if is_free { "{\"type\":\"$kind\"$about}" } else { "{\"type\":\"string\",\"enum\":${std.json.encode(labels)}}" }
+    let fields = items_in(part_of(b, "requiredFields"))
+    let d = agent.ask_in_form(r.step, if question.trim().is_empty() { "Please answer." } else { question.clone() }, if fields.is_empty() { form_of(schema) } else { form_with(fields) })?
+    let answer = if !d.is_approved() { std.json.Value.Null } else if fields.is_empty() { answer_in(d.answer) } else { value_in(d.answer) }
+    for (label, value) in choices { if words(answer) == label { answer = value.clone(); break } }
+    if is_blank(answer) { answer = r.value(if part_of(b, "default").is_null() { part_of(b, "defaultValue") } else { part_of(b, "default") })? }
+    r.set(target, answer)
+    if !d.is_approved() || !r.is_true(part_of(b, "autoSend"), true)? { return }
+    r.talks[0].said.push(Said { who: "", text: words(answer) })
+    r.state = with_last_message(r.state, "user", words(answer))
+}
+
+// ---- Values
+
+fn FlowRun.parsed(r: FlowRun, v: std.json.Value, kind: std.json.Value) -> std.json.Value fails { agent.RunError } {
+    let name = std.text.ascii_lower_str(if kind.is_object() { word_at(kind, "kind") } else { words(kind) })
+    try {
+        match name {
+            "number" | "integer" | "float" => number_value(amount(v)?)
+            "boolean" => yes(holds(v)?)
+            "string" | "text" => text_value(words(v))
+            _ => {
+                if !v.is_str() { return v.clone() }
+                let read = value_in(words(v))
+                if read.is_null() && !is_blank(v) && !name.is_empty() { fail BadFormula { why: "\"${shortened(words(v))}\" can't be read as a $name" } }
+                if read.is_null() { v.clone() } else { read }
+            }
+        }
+    } catch { BadFormula { why } => fail r.bad(why) }
+}
+
+fn FlowRun.edit_table(mut r: FlowRun, b: std.json.Value) fails { agent.RunError } {
+    let target = if part_of(b, "itemsVariable").is_null() { part_of(b, "table") } else { part_of(b, "itemsVariable") }
+    let change = part_of(b, "changeType")
+    let named = if change.is_object() { word_at(change, "kind") } else if change.is_null() { word_at(b, "operation") } else { words(change) }
+    let op = std.text.ascii_lower_str(named).replace("itemoperation", "").replace("operation", "")
+    let raw = if change.is_object() { part_of(change, "value") } else if part_of(b, "value").is_null() { part_of(b, "item") } else { part_of(b, "value") }
+    let item = r.value(raw)?
+    let index = r.value(part_of(b, "index"))?.as_u64()
+    let rows = items_in(r.get(target))
+    let result = std.json.Value.Null
+    match op {
+        "add" | "insert" | "" => {
+            let at = std.num.min(index ?? rows.len(), rows.len())
+            let after = rows.slice(at, rows.len())
+            rows = rows.slice(0, at)
+            rows.push(item.clone())
+            for x in after { rows.push(x.clone()) }
+            result = item
+        }
+        "clear" => rows.clear()
+        "takefirst" => if !rows.is_empty() { result = rows[0].clone(); rows = rows.slice(1, rows.len()) }
+        "takelast" => if !rows.is_empty() { result = rows[rows.len() - 1].clone(); rows = rows.slice(0, rows.len() - 1) }
+        "remove" => {
+            let gone = items_or_one(item)
+            let kept: Vec<std.json.Value> = []
+            for i in 0..rows.len() { if index != .Some(i) && !gone.any({ g => is_same(g, rows[i]) || fits_key(rows[i], g, word_at(b, "key")) }) { kept.push(rows[i].clone()) } }
+            rows = kept
+        }
+        "set" | "update" | "addorupdate" => {
+            let at = index ?? (rows.find_index({ x => fits_key(x, item, word_at(b, "key")) }) ?? rows.len())
+            if at < rows.len() { rows[at] = item.clone() } else if op == "addorupdate" { rows.push(item.clone()) }
+            result = item
+        }
+        "filter" => {
+            let kept: Vec<std.json.Value> = []
+            let condition = words(part_of(b, "condition"))
+            let asked = try { read_formula(if condition.starts_with("=") { condition[1..condition.len()].clone() } else { condition.clone() })? } catch { BadFormula { why } => fail r.bad(why) }
+            for x in rows {
+                let known = Known { state: r.state.clone(), rows: [with_part(x, ["item"], x)] }
+                let fits = try { holds(asked.work_out(known)?)? } catch { BadFormula { why } => fail r.bad(why) }
+                if fits { kept.push(x.clone()) }
+            }
+            rows = kept
+        }
+        _ => fail r.bad("a table can't be changed with $named")
+    }
+    r.set(target, list_of(rows))
+    r.set(part_of(b, "resultVariable"), result)
+}
+
+fn fits_key(a: std.json.Value, b: std.json.Value, key: str) -> bool { !key.is_empty() && !part_of(a, key).is_null() && is_same(part_of(a, key), part_of(b, key)) }

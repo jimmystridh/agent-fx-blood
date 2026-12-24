@@ -1,0 +1,329 @@
+namespace agent.files.flow_tests
+
+shareable service Voice {
+    fn say(told: str) -> str
+    fn heard() -> Vec<str>
+}
+
+/// Says these things one after the other, and keeps what it was told.
+layer Voice.Of(answers: Vec<str>): Voice {
+    let all: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    fn say(told: str) -> str {
+        let n = std.sync.Shared.with_mutex(all, { mut a => a.push(told.clone()); a.len() - 1 })
+        if n < answers.len() { answers[n].clone() } else { "no more" }
+    }
+    fn heard() -> Vec<str> { std.sync.Shared.with_mutex(all, { a => a.clone() }) }
+}
+
+layer agent.files.FlowAgents.Scripted: agent.files.FlowAgents needs { Voice, agent.Steps, agent.Events } {
+    fn answer(step: str, name: str, said: Vec<agent.Message>, given: Vec<(str, str)>) -> str fails { agent.RunError } {
+        let told = "$name:"
+        for m in said { told.push(" ${if m.role is .user { "<" } else { ">" }}${m.text()}") }
+        for (k, v) in given { told.push(" $k=$v") }
+        say_in(step, told)?
+    }
+}
+
+fn say_in(step: str, told: str) -> str needs { Voice, agent.Steps, agent.Events } fails { agent.RunError } { agent.step<str>(step, { => Voice.say(told) })? }
+
+layer agent.files.Outside.Pretended: agent.files.Outside {
+    fn fetch(request: agent.files.WebRequest) -> agent.files.WebAnswer fails { agent.ToolError } {
+        if request.url.contains("broken") { return agent.files.WebAnswer { status: 500, body: "Oh no" } }
+        let sent = "${request.method} ${request.url} ${request.content_type} ${request.body}"
+        agent.files.WebAnswer { status: 200, headers: [agent.files.Header { name: "x-n", value: "7" }], body: "{\"sent\":${std.json.encode(sent)}}" }
+    }
+    fn call_mcp(server_url: str, tool: str, args: str, headers: Vec<agent.files.Header>) -> str fails { agent.ToolError } {
+        if tool == "missing" { fail agent.ToolError { why: "there is no such tool" } }
+        "$server_url $tool $args ${headers.len()}"
+    }
+}
+
+/// A person who answers each question, by the name of its step.
+layer agent.Events.Answering(answers: Vec<agent.Decision>): agent.Events needs { agent.Events } {
+    fn decide(step: str, proposals: Vec<agent.Proposal>) -> Vec<agent.Decision> {
+        let all: Vec<agent.Decision> = []
+        for p in proposals { for a in answers { if a.id == step { let d = a.clone(); d.id = p.id.clone(); all.push(d) } } }
+        all
+    }
+    fn emit(step: str, event: agent.Event) { agent.Events.emit(step, event) }
+    fn commit() { agent.Events.commit() }
+    fn heard() -> Vec<agent.Message> { [] }
+}
+
+@derive(agent.Tools)
+shareable service Shop {
+    /// The price of something.
+    @agent.tool(safe_to_retry: true)
+    fn price(item: str) -> f64
+
+    /// Buys something.
+    @agent.tool(needs_approval: true)
+    fn buy(item: str) -> str
+}
+
+layer Shop.Live: Shop {
+    fn price(item: str) -> f64 { if item == "tea" { 2.5 } else { 4.0 } }
+    fn buy(item: str) -> str { "bought $item" }
+}
+
+bundle Room = { std.tasks.PoolTasks, Shop.Live, agent.Toolbox.Empty, Shop.Tools, agent.Events.Record, agent.files.Outside.Pretended }
+
+fn reply(step: str, answer: str) -> agent.Decision { agent.Decision { id: step.clone(), verdict: .approved, answer: "{\"answer\":$answer}" } }
+
+fn read(text: str) -> agent.files.Flow needs { std.sys.Env } fails { agent.files.BadFile } {
+    agent.files.parse_flow(text, "w.yaml") catch { agent.files.BadFile { path, why } => { dbg(why.clone()); fail agent.files.BadFile { path, why } } }
+}
+
+/// What a workflow says, one message for each line.
+fn said(o: agent.Outcome) -> str {
+    let all: Vec<str> = []
+    for m in o.added { if m.role is .assistant { all.push(m.text()) } }
+    std.text.join(all, "|")
+}
+
+fn begun(question: str) -> agent.Progress { agent.Progress { added: [agent.Message.user(question)] } }
+
+const MATHS: str = """
+kind: Workflow
+trigger:
+  kind: OnConversationStart
+  id: maths
+  actions:
+    - kind: SetVariable
+      id: start
+      variable: Local.Turns
+      value: 0
+    - kind: InvokeAzureAgent
+      id: student
+      conversationId: =System.ConversationId
+      agent: {name: Student}
+    - kind: InvokeAzureAgent
+      id: teacher
+      conversationId: =System.ConversationId
+      agent: {name: Teacher}
+      output: {messages: Local.Answer}
+    - kind: SetVariable
+      id: count
+      variable: Local.Turns
+      value: =Local.Turns + 1
+    - kind: ConditionGroup
+      id: check
+      conditions:
+        - condition: =!IsBlank(Find("CONGRATULATIONS", Upper(MessageText(Local.Answer))))
+          id: done
+          actions:
+            - {kind: SendActivity, id: gold, activity: GOLD STAR!}
+        - condition: =Local.Turns < 4
+          id: again
+          actions:
+            - {kind: GotoAction, id: back, actionId: student}
+      elseActions:
+        - {kind: SendActivity, id: tired, activity: "Let's try again later after {Local.Turns}."}
+"""
+
+test "two agents talk until one is content" {
+    provide { std.sys.Host } {
+        let flow = read(MATHS)?
+        assert flow.name == "maths" && flow.agents() == ["Student", "Teacher"]
+        provide { Room, agent.Steps.Of(begun("7 * 8?")), Voice.Of(["54", "Not quite.", "56", "Congratulations!"]), agent.files.FlowAgents.Scripted } {
+            let out = agent.files.run_flow(flow, [], begun("7 * 8?"))?
+            assert said(out) == "54|Not quite.|56|Congratulations!|GOLD STAR!"
+            assert Voice.heard() == ["Student: <7 * 8?", "Teacher: <7 * 8?\n\n[Student] 54", "Student: <7 * 8? >54 <[Teacher] Not quite.", "Teacher: <7 * 8?\n\n[Student] 54 >Not quite. <[Student] 56"]
+        }
+        provide { Room, agent.Steps.Of(begun("7 * 8?")), Voice.Of([]), agent.files.FlowAgents.Scripted } {
+            assert said(agent.files.run_flow(flow, [], begun("7 * 8?"))?).ends_with("|Let's try again later after 4.")
+        }
+    }
+}
+
+test "an interrupted workflow goes on where it was, and says nothing twice" {
+    provide { std.sys.Host } {
+        let flow = read(MATHS)?
+        let half = begun("7 * 8?")
+        half.added.push(agent.Message { role: .assistant, parts: [.Text { text: "54" }] })
+        for (step, answer) in [("student", "54"), ("teacher", "Not quite."), ("student/2", "56")] { half.steps.push(agent.StepProgress { step: step.clone(), result: .Some(std.json.encode(answer)) }) }
+        provide { Room, agent.Steps.Of(half.clone()), Voice.Of(["Congratulations!"]), agent.files.FlowAgents.Scripted } {
+            assert said(agent.files.run_flow(flow, [], half)?) == "54|Not quite.|56|Congratulations!|GOLD STAR!"
+            assert Voice.heard().len() == 1
+            let news: Vec<str> = []
+            for e in agent.Recorded.events("") { if e is .MessageAdded { message } { news.push(message.text()) } }
+            assert news == ["Not quite.", "56", "Congratulations!", "GOLD STAR!"]
+        }
+    }
+}
+
+test "loops, tables and outputs" {
+    let text = """
+name: sums
+inputs:
+  n: {type: integer, default: 2}
+actions:
+  - kind: SetValue
+    id: list
+    path: Local.Numbers
+    value: =[1, 2, 3, 4, 5]
+  - kind: Foreach
+    id: each
+    items: =Local.Numbers
+    value: Local.One
+    index: Local.At
+    actions:
+      - kind: If
+        id: skip
+        condition: =Local.One = 2
+        then: [{kind: ContinueLoop}]
+      - kind: If
+        id: stop
+        condition: =Local.One > 4
+        then: [{kind: BreakLoop}]
+        else:
+          - {kind: SetVariable, id: add, variable: Local.Sum, value: =Local.Sum + Local.One * Workflow.Inputs.n}
+      - {kind: EditTable, id: keep, itemsVariable: Local.Kept, changeType: Add, value: '={id: Local.One, at: Local.At}'}
+  - {kind: EditTableV2, id: drop, itemsVariable: Local.Kept, changeType: {kind: TakeFirstItemOperation}, resultVariable: Local.First}
+  - {kind: EditTableV2, id: change, table: Local.Kept, operation: addOrUpdate, key: id, item: {id: 4, at: 9}}
+  - {kind: EditTableV2, id: only, table: Local.Kept, operation: filter, condition: "=id > 3"}
+  - kind: SetMultipleVariables
+    id: out
+    assignments:
+      - {variable: Workflow.Outputs.Sum, value: =Local.Sum}
+      - {variable: Workflow.Outputs.Kept, value: =Local.Kept}
+      - {variable: Workflow.Outputs.First, value: =Local.First.id}
+"""
+    provide { std.sys.Host } {
+        let flow = read(text)?
+        for (question, sum) in [("3", "24"), ("Hello", ""), ("{\"n\": 1}", "8"), ("{}", "16")] {
+            provide { Room, agent.Steps.Of(begun(question)), Voice.Of([]), agent.files.FlowAgents.Scripted } {
+                let run = try agent.files.run_flow(flow, [], begun(question))
+                if question == "Hello" { assert run is .Err(.Unusable { step, why }) && step == "add" && why.contains("isn't a number"); continue }
+                assert run is .Ok(out) && said(out) == "{\"Sum\":$sum,\"Kept\":[{\"id\":4,\"at\":9}],\"First\":1}"
+            }
+        }
+    }
+}
+
+test "tools, web requests and MCP servers are steps" {
+    let text = """
+actions:
+  - {kind: InvokeFunctionTool, id: ask, functionName: price, arguments: {item: =System.LastMessageText}, output: {result: Local.Price, autoSend: false}}
+  - {kind: InvokeFunctionTool, id: buy, functionName: buy, arguments: {item: tea}, output: {result: Local.Bought}}
+  - kind: HttpRequestAction
+    id: post
+    method: post
+    url: https://example.com/a?b=1
+    queryParameters: {q: "=\\"a b\\""}
+    body: {kind: JsonRequestContent, content: {price: =Local.Price}}
+    response: Local.Got
+    responseHeaders: Local.Headers
+  - {kind: InvokeMcpTool, id: docs, serverUrl: "https://learn", toolName: search, headers: {a: b}, arguments: {q: x}, output: {result: Local.Docs, autoSend: false}}
+  - {kind: SendMessage, message: "{Local.Got.sent} / {Local.Headers.x-n} / {Local.Docs}"}
+"""
+    provide { std.sys.Host } {
+        let flow = read(text.replace("{Local.Headers.x-n}", "{Local.Headers.'x-n'}"))?
+        provide { Room, agent.Steps.Of(begun("tea")), agent.Events.Answering([agent.Decision { id: "buy/approval", verdict: .approved }]), Voice.Of([]), agent.files.FlowAgents.Scripted } {
+            assert said(agent.files.run_flow(flow, [], begun("tea"))?) == "bought tea|POST https://example.com/a?b=1&q=a+b application/json {\"price\":2.5} / 7 / https://learn search {\"q\":\"x\"} 1"
+        }
+        provide { Room, agent.Steps.Of(begun("tea")), agent.Events.Answering([agent.Decision { id: "buy/approval", verdict: .declined }]), Voice.Of([]), agent.files.FlowAgents.Scripted } {
+            assert said(agent.files.run_flow(flow, [], begun("tea"))?).starts_with("POST https://example.com/a?b=1&q=a+b ")
+        }
+        for (action, why) in [("{kind: HttpRequestAction, id: x, url: 'https://broken'}", "https://broken answered with 500: Oh no"), ("{kind: InvokeFunctionTool, id: x, functionName: fly}", "there is no tool called fly")] {
+            provide { Room, agent.Steps.Of(begun("tea")), Voice.Of([]), agent.files.FlowAgents.Scripted } {
+                let short = read("actions: [$action]")?
+                let run = try agent.files.run_flow(short, [], begun("tea"))
+                assert run is .Err(.Unusable { step, why: said }) && step == "x" && said == why
+            }
+        }
+    }
+}
+
+test "questions wait for a person" {
+    let text = """
+actions:
+  - kind: Question
+    id: size
+    question: {text: "Which size, {System.LastMessage.Text}?"}
+    variable: Local.Size
+    choices: [{value: s, label: Small}, {value: l, label: Large}]
+    allowFreeText: false
+  - {kind: Question, id: many, prompt: How many?, property: Local.Many, entity: {kind: NumberPrebuiltEntity}, defaultValue: 1}
+  - {kind: Question, id: known, prompt: Again?, variable: Local.Size}
+  - {kind: RequestExternalInput, id: rest, prompt: Where to?, variable: Local.Where, requiredFields: [street, town]}
+  - {kind: SendActivity, activity: "{Local.Many} {Local.Size} to {Local.Where.town}, {System.LastMessageText}"}
+"""
+    provide { std.sys.Host } {
+        let flow = read(text)?
+        let where = agent.Decision { id: "rest", verdict: .approved, answer: "{\"street\":\"Main\",\"town\":\"Oslo\"}" }
+        provide { Room, agent.Steps.Of(begun("Ada")), agent.Events.Answering([reply("size", "\"Large\""), reply("many", "3"), where.clone()]), Voice.Of([]), agent.files.FlowAgents.Scripted } {
+            assert said(agent.files.run_flow(flow, [], begun("Ada"))?) == "3 l to Oslo, {\"street\":\"Main\",\"town\":\"Oslo\"}"
+        }
+        provide { Room, agent.Steps.Of(begun("Ada")), agent.Events.Answering([reply("size", "\"Large\""), agent.Decision { id: "many", verdict: .declined }, where.clone()]), Voice.Of([]), agent.files.FlowAgents.Scripted } {
+            assert said(agent.files.run_flow(flow, [], begun("Ada"))?).starts_with("1 l to Oslo")
+        }
+    }
+}
+
+test "an agent can go on with the user until its answer says that it's done" {
+    let text = """
+actions:
+  - {kind: CreateConversation, id: new, conversationId: Local.Desk}
+  - kind: InvokeAzureAgent
+    id: desk
+    agent: {name: Desk}
+    conversationId: =Local.Desk
+    input:
+      messages: =UserMessage("Help with: " & System.LastMessage.Text)
+      arguments: {Tone: kind}
+      externalLoop: {when: "=Not(Local.State.is_done)"}
+    output: {responseObject: Local.State, autoSend: false}
+  - {kind: AddConversationMessage, id: note, conversationId: =Local.Desk, role: user, content: [{type: Text, value: "Thanks for {Local.State.about}"}]}
+  - {kind: RetrieveConversationMessages, id: all, conversationId: =Local.Desk, messages: Local.All}
+  - {kind: SendActivity, activity: "{CountRows(Local.All)} messages, the last is {Last(Local.All).text}"}
+"""
+    provide { std.sys.Host } {
+        provide { Room, agent.Steps.Of(begun("tea")), agent.Events.Answering([reply("desk/question 1", "\"Green\"")]), Voice.Of(["{\"is_done\": false}", "Here: {\"is_done\": true, \"about\": \"green tea\"}"]), agent.files.FlowAgents.Scripted } {
+            assert said(agent.files.run_flow(read(text)?, [], begun("tea"))?) == "5 messages, the last is Thanks for green tea"
+            assert Voice.heard() == ["Desk: <Help with: tea Tone=kind", "Desk: <Help with: tea >{\"is_done\": false} <Green Tone=kind"]
+        }
+    }
+}
+
+test "agents in files play the parts" {
+    let flow = "actions: [{kind: InvokeAzureAgent, id: a, agent: {name: Poet}, input: {messages: =System.LastMessage, arguments: {Mood: glad, Town: Oslo}}, output: {response: Workflow.Outputs.Poem, autoSend: false}}]"
+    provide { std.sys.Host } {
+        let poet = agent.files.parse_agent("kind: Prompt\nname: Poet\ninstructions: Be {{Mood}}.\nmodel: {id: m}\ntools: [{kind: function, name: price}]", "p.yaml")?
+        provide { Room, agent.Steps.Of(begun("Write")), agent.Model.Script([.say("Roses")]), agent.files.FlowAgents.Of([poet]) } {
+            assert said(agent.files.run_flow(read(flow)?, [], begun("Write"))?) == "Roses"
+            let asked = agent.Script.requests()[0].clone()
+            assert asked.system == "Be glad.\n\nYou are given:\n- Town: Oslo" && asked.tools.len() == 1 && asked.tools[0].name == "price"
+            assert asked.messages.len() == 1 && asked.messages[0].text() == "Write"
+            let other = read(flow.replace("Poet", "Critic"))?
+            let run = try agent.files.run_flow(other, [], begun("Write"))
+            assert run is .Err(.UnknownAgent { name }) && name == "Critic"
+        }
+    }
+}
+
+test "a workflow that goes round in circles is stopped" {
+    provide { std.sys.Host } {
+        provide { Room, agent.Steps.Of(begun("Go")), Voice.Of([]), agent.files.FlowAgents.Scripted } {
+            let flow = read("maxTurns: 9\nactions: [{kind: ResetVariable, id: a, variable: X}, {kind: GotoAction, id: b, actionId: a}]")?
+            let run = try agent.files.run_flow(flow, [], begun("Go"))
+            assert run is .Err(.Unusable { why, .. }) && why == "the workflow was stopped after 9 actions"
+        }
+    }
+}
+
+test "what is wrong with a workflow file is said when it's read" {
+    provide { std.sys.Host } {
+        for (text, why) in [
+            ("kind: Workflow", "it has no actions"), ("actions: [{kind: Dance}]", "actions of the kind \"Dance\" aren't supported"), ("actions: [{kind: SetVariable, id: a, value: 1}]", "a has no variable")
+            ("actions: [{kind: EndWorkflow, id: a}, {kind: EndWorkflow, id: a}]", "there are two actions called a"), ("actions: [{kind: GotoAction, id: a, actionId: b}]", "there is no action b to go to"), ("actions: [{kind: BreakLoop, id: a}]", "a isn't in a loop")
+            ("actions: [{kind: SetVariable, id: a, variable: X, value: =1 +}]", "the formula \"=1 +\" of a can't be read: something is missing at the end"), ("actions: [{kind: SendActivity, id: a, activity: Hi, speak: Hi}]", "speak of a isn't supported")
+            ("actions: [{kind: SetVariable, id: a, variable: Env.X, value: 1}]", "variable of a isn't the name of a variable"), ("actions: [{kind: SendActivity, id: a, activity: =Env.NOT_THERE}]", "NOT_THERE isn't set in the environment")
+            ("actions: [{kind: InvokeAzureAgent, id: a, agent: {name: X, model: m}}]", "model in agent of a isn't supported"), ("actions: [{kind: If, id: a, condition: =true, then: [{kind: Sing}]}]", "actions of the kind \"Sing\" aren't supported"),
+        ] {
+            let e = try read(text)
+            if e is .Err(b) && b.why != why { dbg((b.why.clone(), why.clone())) }
+            assert e is .Err(bad) && bad.why == why
+        }
+    }
+}

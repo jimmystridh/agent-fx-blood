@@ -1,0 +1,498 @@
+namespace agent.files
+
+// The expressions of workflow files: the part of Power Fx that Agent Framework's workflows use. Blank is null.
+
+/// What is wrong with a formula.
+@derive(std.Eq, std.Show)
+struct BadFormula { why: str }
+
+/// `op` is an operator, or one of value, name, field, call, list, record and text. `word` is the name that
+/// goes with it, and for a record the names of its fields are those of `parts`.
+struct Formula { op: str, word: str = "", value: std.json.Value = .Null, parts: Vec<Formula> = [] }
+
+const DEEPEST_FORMULA: u64 = 60
+
+/// A row of operators becomes a tree as deep as it's long.
+const LONGEST_FORMULA: u64 = 1000
+
+struct FormulaReader { text: str, at: u64 = 0, depth: u64 = 0, length: u64 = 0 }
+
+fn FormulaReader.count(mut r: FormulaReader) fails { BadFormula } {
+    r.length += 1
+    if r.length > LONGEST_FORMULA { fail BadFormula { why: "it's too long" } }
+}
+
+/// Every function there is, with how few and how many arguments it takes. Those that give something else
+/// each time, such as `Now`, are missing on purpose: a run that is resumed goes through its formulas again.
+const FUNCTIONS: Vec<(str, u64, u64)> = [
+    ("Abs", 1, 1), ("AgentMessage", 1, 1), ("And", 1, 99), ("AssistantMessage", 1, 1), ("Average", 1, 99), ("Blank", 0, 0), ("Boolean", 1, 1), ("Char", 1, 1)
+    ("Coalesce", 1, 99), ("Concat", 1, 99), ("Concatenate", 1, 99), ("Count", 1, 1), ("CountIf", 2, 2), ("CountRows", 1, 1), ("Distinct", 2, 2), ("EndsWith", 2, 2)
+    ("Filter", 2, 9), ("Find", 2, 2), ("First", 1, 1), ("FirstN", 1, 2), ("ForAll", 2, 2), ("If", 2, 99), ("Index", 2, 2), ("Int", 1, 1), ("IsBlank", 1, 1)
+    ("IsEmpty", 1, 1), ("JSON", 1, 1), ("Last", 1, 1), ("LastN", 1, 2), ("Left", 2, 2), ("Len", 1, 1), ("LookUp", 2, 3), ("Lower", 1, 1), ("Max", 1, 99)
+    ("MessageText", 1, 1), ("Mid", 2, 3), ("Min", 1, 99), ("Mod", 2, 2), ("Not", 1, 1), ("Or", 1, 99), ("ParseJSON", 1, 1), ("Right", 2, 2), ("Round", 2, 2)
+    ("Search", 3, 9), ("Split", 2, 2), ("StartsWith", 2, 2), ("Substitute", 3, 3), ("Sum", 1, 99), ("Switch", 3, 99), ("SystemMessage", 1, 1), ("Table", 0, 99)
+    ("Text", 1, 1), ("Trim", 1, 1), ("Upper", 1, 1), ("UserMessage", 1, 1), ("Value", 1, 1),
+]
+
+/// Reads a formula, without the `=` before it.
+fn read_formula(text: str) -> Formula fails { BadFormula } {
+    let r = FormulaReader { text: text.clone() }
+    let f = r.either()?
+    r.skip()
+    if r.at < r.text.len() { fail r.bad("something is left over") }
+    f
+}
+
+fn FormulaReader.bad(r: FormulaReader, why: str) -> BadFormula {
+    let from = r.text.floor_char_boundary(r.at)
+    let to = r.text.floor_char_boundary(std.num.min(from + 24, r.text.len()))
+    let place = if from >= r.text.len() { "at the end" } else { "at \"${r.text[from..to]}\"" }
+    BadFormula { why: "$why $place" }
+}
+
+fn FormulaReader.byte(r: FormulaReader, ahead: u64) -> u8 { if r.at + ahead < r.text.len() { r.text.byte(r.at + ahead) } else { 0 } }
+
+/// Byte by byte, since `at` can be in the middle of a character.
+fn FormulaReader.is_at(r: FormulaReader, what: str) -> bool {
+    for i in 0..what.len() { if r.byte(i) != what.byte(i) { return false } }
+    true
+}
+
+fn FormulaReader.skip(mut r: FormulaReader) {
+    while r.at < r.text.len() {
+        let c = r.byte(0)
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { r.at += 1 }
+        else if r.is_at("//") { while r.at < r.text.len() && r.byte(0) != '\n' { r.at += 1 } }
+        else if r.is_at("/*") { r.at = std.num.min((r.text.find_from("*/", r.at + 2) catch { NotFound { .. } => r.text.len() }) + 2, r.text.len()) }
+        else { return }
+    }
+}
+
+fn FormulaReader.eat(mut r: FormulaReader, what: str) -> bool {
+    r.skip()
+    if !r.is_at(what) { return false }
+    r.at += what.len()
+    true
+}
+
+fn is_in_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128 }
+
+/// An operator that is a word, such as `And`.
+fn FormulaReader.eat_word(mut r: FormulaReader, word: str) -> bool {
+    r.skip()
+    if !r.is_at(word) || is_in_name(r.byte(word.len())) { return false }
+    r.at += word.len()
+    true
+}
+
+fn FormulaReader.name(mut r: FormulaReader) -> str fails { BadFormula } {
+    r.skip()
+    let from = r.at
+    if r.byte(0) == '\'' {
+        let end = r.text.find_from("'", r.at + 1) catch { NotFound { .. } => fail r.bad("a name isn't closed") }
+        r.at = end + 1
+        return r.text[from + 1..end].clone()
+    }
+    while r.at < r.text.len() && is_in_name(r.byte(0)) { r.at += 1 }
+    if r.at == from || (r.text.byte(from) >= '0' && r.text.byte(from) <= '9') { fail r.bad("expected a name") }
+    r.text[from..r.at].clone()
+}
+
+fn joined(op: str, move left: Formula, move right: Formula) -> Formula { Formula { op: op.clone(), parts: [left, right] } }
+
+fn FormulaReader.either(mut r: FormulaReader) -> Formula fails { BadFormula } {
+    r.depth += 1
+    defer r.depth -= 1
+    if r.depth > DEEPEST_FORMULA { fail BadFormula { why: "it's nested too deeply" } }
+    let left = r.both()?
+    while r.eat("||") || r.eat_word("Or") { left = joined("or", left, r.both()?) }
+    left
+}
+
+fn FormulaReader.both(mut r: FormulaReader) -> Formula fails { BadFormula } {
+    let left = r.compared()?
+    while r.eat("&&") || r.eat_word("And") { left = joined("and", left, r.compared()?) }
+    left
+}
+
+fn FormulaReader.compared(mut r: FormulaReader) -> Formula fails { BadFormula } {
+    let left = r.texts()?
+    loop {
+        let op = if r.eat("<>") { "<>" } else if r.eat("<=") { "<=" } else if r.eat(">=") { ">=" } else if r.eat("=") { "=" } else if r.eat("<") { "<" } else if r.eat(">") { ">" }
+            else if r.eat_word("exactin") { "exactin" } else if r.eat_word("in") { "in" } else { return left }
+        left = joined(op, left, r.texts()?)
+    }
+}
+
+fn FormulaReader.texts(mut r: FormulaReader) -> Formula fails { BadFormula } {
+    let left = r.sum()?
+    loop {
+        r.skip()
+        if r.is_at("&&") || !r.eat("&") { return left }
+        left = joined("&", left, r.sum()?)
+    }
+}
+
+fn FormulaReader.sum(mut r: FormulaReader) -> Formula fails { BadFormula } {
+    let left = r.product()?
+    loop {
+        let op = if r.eat("+") { "+" } else if r.eat("-") { "-" } else { return left }
+        left = joined(op, left, r.product()?)
+    }
+}
+
+fn FormulaReader.product(mut r: FormulaReader) -> Formula fails { BadFormula } {
+    let left = r.power()?
+    loop {
+        r.skip()
+        let op = if r.eat("*") { "*" } else if r.eat("/") { "/" } else { return left }
+        left = joined(op, left, r.power()?)
+    }
+}
+
+fn FormulaReader.power(mut r: FormulaReader) -> Formula fails { BadFormula } {
+    let left = r.sign()?
+    if r.eat("^") { joined("^", left, r.power()?) } else { left }
+}
+
+fn FormulaReader.sign(mut r: FormulaReader) -> Formula fails { BadFormula } {
+    r.depth += 1
+    defer r.depth -= 1
+    if r.depth > DEEPEST_FORMULA { fail BadFormula { why: "it's nested too deeply" } }
+    if r.eat("-") { return Formula { op: "negative", parts: [r.sign()?] } }
+    if r.eat("!") { return Formula { op: "not", parts: [r.sign()?] } }
+    let f = r.single()?
+    loop {
+        r.count()?
+        r.skip()
+        if r.is_at(".") && is_in_name(r.byte(1)) || r.is_at(".'") { r.at += 1; f = Formula { op: "field", word: r.name()?, parts: [f] } }
+        else if r.eat("%") { f = Formula { op: "percent", parts: [f] } }
+        else { return f }
+    }
+}
+
+fn constant(move value: std.json.Value) -> Formula { Formula { op: "value", value } }
+
+fn FormulaReader.single(mut r: FormulaReader) -> Formula fails { BadFormula } {
+    r.skip()
+    if r.at >= r.text.len() { fail r.bad("something is missing") }
+    if r.eat("(") {
+        let f = r.either()?
+        r.close(")")?
+        return f
+    }
+    if r.eat("[") { return Formula { op: "list", parts: r.listed("]")? } }
+    if r.eat("$\"") { return r.interpolated('"')? }
+    if r.eat("\"") { return constant(.Str { value: r.quoted_text()? }) }
+    if r.eat("{") { return r.record()? }
+    let c = r.byte(0)
+    if c >= '0' && c <= '9' || c == '.' { return r.number()? }
+    let word = r.name()?
+    if r.byte(0) == '(' {
+        r.at += 1
+        let parts = r.listed(")")?
+        let known = FUNCTIONS.find_index({ f => f.0 == word })
+        let .Some(at) = known else { fail BadFormula { why: "there is no function $word here" } }
+        if parts.len() < FUNCTIONS[at].1 || parts.len() > FUNCTIONS[at].2 { fail BadFormula { why: "$word can't take ${parts.len()} arguments" } }
+        return Formula { op: "call", word, parts }
+    }
+    match word {
+        "true" => constant(.Bool { value: true })
+        "false" => constant(.Bool { value: false })
+        _ => Formula { op: "name", word }
+    }
+}
+
+/// What closes a bracket may be left out at the very end, as it is in some of Agent Framework's own files.
+fn FormulaReader.close(mut r: FormulaReader, bracket: str) fails { BadFormula } {
+    if !r.eat(bracket) && r.at < r.text.len() { fail r.bad("expected $bracket") }
+}
+
+fn FormulaReader.listed(mut r: FormulaReader, bracket: str) -> Vec<Formula> fails { BadFormula } {
+    let all: Vec<Formula> = []
+    if r.eat(bracket) { return all }
+    loop {
+        all.push(r.either()?)
+        if r.eat(",") || r.eat(";") { continue }
+        r.close(bracket)?
+        return all
+    }
+}
+
+fn FormulaReader.record(mut r: FormulaReader) -> Formula fails { BadFormula } {
+    let f = Formula { op: "record" }
+    if r.eat("}") { return f }
+    loop {
+        r.skip()
+        let name = if r.eat("\"") { r.quoted_text()? } else { r.name()? }
+        if !r.eat(":") { fail r.bad("expected :") }
+        f.parts.push(Formula { op: "named", word: name, parts: [r.either()?] })
+        if r.eat(",") { continue }
+        r.close("}")?
+        return f
+    }
+}
+
+fn FormulaReader.number(mut r: FormulaReader) -> Formula fails { BadFormula } {
+    let from = r.at
+    while (r.byte(0) >= '0' && r.byte(0) <= '9') || (r.byte(0) == '.' && r.byte(1) >= '0' && r.byte(1) <= '9') { r.at += 1 }
+    let n: Option<f64> = try std.num.parse_f64(r.text[from..r.at])
+    let .Some(value) = n else { fail r.bad("that isn't a number") }
+    constant(number_value(value))
+}
+
+/// A text up to its closing quote. Two quotes in a row stand for one.
+fn FormulaReader.quoted_text(mut r: FormulaReader) -> str fails { BadFormula } {
+    let out = ""
+    loop {
+        let end = r.text.find_from("\"", r.at) catch { NotFound { .. } => fail BadFormula { why: "a text isn't closed" } }
+        out.push(r.text[r.at..end])
+        r.at = end + 1
+        if r.byte(0) != '"' { return out }
+        out.push("\"")
+        r.at += 1
+    }
+}
+
+/// A text with formulas in braces, up to `closing`, or to the end if that is zero. Doubled braces are braces.
+fn FormulaReader.interpolated(mut r: FormulaReader, closing: u8) -> Formula fails { BadFormula } {
+    let f = Formula { op: "text" }
+    let from = r.at
+    loop {
+        if r.at >= r.text.len() {
+            if closing != 0 { fail BadFormula { why: "a text isn't closed" } }
+            f.parts.push(constant(.Str { value: r.text[from..r.at].clone() }))
+            return f
+        }
+        let c = r.byte(0)
+        if c == closing && closing != 0 {
+            f.parts.push(constant(.Str { value: r.text[from..r.at].clone() }))
+            r.at += 1
+            if r.byte(0) != closing { return f }
+            from = r.at
+            r.at += 1
+        } else if r.is_at("{{") || r.is_at("}}") {
+            f.parts.push(constant(.Str { value: r.text[from..r.at + 1].clone() }))
+            r.at += 2
+            from = r.at
+        } else if c == '{' {
+            f.parts.push(constant(.Str { value: r.text[from..r.at].clone() }))
+            r.at += 1
+            f.parts.push(r.either()?)
+            if !r.eat("}") { fail r.bad("expected }") }
+            from = r.at
+        } else { r.at += 1 }
+    }
+}
+
+/// Text in a file, where only what looks like a variable or a function in braces is one: `{Local.Name}`.
+fn read_template(text: str) -> Formula {
+    let f = Formula { op: "text" }
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) != '{' { at += 1; continue }
+        let r = FormulaReader { text: text.clone(), at: at + 1 }
+        let read = try r.either()
+        let is_closed = r.eat("}")
+        if read is .Ok(inner) && is_closed && refers(inner) {
+            f.parts.push(constant(.Str { value: text[from..at].clone() }))
+            f.parts.push(inner.clone())
+            at = r.at
+            from = at
+        } else { at += 1 }
+    }
+    f.parts.push(constant(.Str { value: text[from..text.len()].clone() }))
+    f
+}
+
+/// Whether a formula in a text is more than a word in braces.
+fn refers(f: Formula) -> bool { f.op == "call" || (f.op == "field" && (f.parts[0].op == "name" && !scope_named(f.parts[0].word).is_empty() || refers(f.parts[0]))) }
+
+// ---- Values
+
+fn number_value(n: f64) -> std.json.Value {
+    if std.f64.trunc(n) == n && std.f64.abs(n) < 9007199254740992.0 { std.json.Value.from_i64(n.to_i64()) } else { std.json.Value.from_f64(n) }
+}
+
+fn yes(b: bool) -> std.json.Value { .Bool { value: b } }
+
+fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+fn object_of(move keys: Vec<str>, move values: Vec<std.json.Value>) -> std.json.Value { .Object { keys: keys.items, values: values.items } }
+
+fn list_of(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
+
+fn items_in(v: std.json.Value) -> Vec<std.json.Value> {
+    let all: Vec<std.json.Value> = []
+    if v is .List { .. } { for i in 0..v.len() { if v.at_view(i) is .Some(x) { all.push(x.to_owned()) } } }
+    all
+}
+
+/// The rows of a table. A single record counts as one row.
+fn rows_in(v: std.json.Value) -> Vec<std.json.Value> { if v is .Object { .. } { [v.clone()] } else { items_in(v) } }
+
+/// The part of a record with that name, in whatever case. Blank if there is none. Of a table, the whole column.
+fn part_of(v: std.json.Value, name: str) -> std.json.Value {
+    if v.get_view(name) is .Some(found) { return found.to_owned() }
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() { if std.text.ascii_lower_str(keys[i]) == std.text.ascii_lower_str(name) { if v.get_view(keys[i].clone()) is .Some(found) { return found.to_owned() } } }
+    }
+    if v is .List { .. } {
+        let column: Vec<std.json.Value> = []
+        for row in items_in(v) { column.push(if row is .Object { .. } { part_of(row, name) } else { row.clone() }) }
+        return list_of(column)
+    }
+    .Null
+}
+
+/// `v` with `value` in the place that `path` leads to.
+fn with_part(v: std.json.Value, path: [str], value: std.json.Value) -> std.json.Value {
+    if path.len == 0 { return value.clone() }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    let is_there = false
+    if v is .Object { keys: old, .. } {
+        for i in 0..old.len() {
+            let part = part_of(v, old[i].clone())
+            let is_it = !is_there && std.text.ascii_lower_str(old[i]) == std.text.ascii_lower_str(path[0])
+            keys.push(old[i].clone())
+            values.push(if is_it { with_part(part, path[1..path.len], value) } else { part })
+            if is_it { is_there = true }
+        }
+    }
+    if !is_there { keys.push(path[0].clone()); values.push(with_part(.Null, path[1..path.len], value)) }
+    object_of(keys, values)
+}
+
+fn is_message(v: std.json.Value) -> bool { v is .Object { .. } && v.get_view("role").is_some() && v.get_view("text").is_some() }
+
+fn message_value(role: str, text: str) -> std.json.Value { object_of(["role", "text"], [text_value(role), text_value(text)]) }
+
+/// The text of a message or of several, one after the other.
+fn message_text(v: std.json.Value) -> str {
+    if v is .List { .. } {
+        let all: Vec<str> = []
+        for m in items_in(v) { all.push(message_text(m)) }
+        return std.text.join(all, "\n")
+    }
+    if v is .Object { .. } { return words(if is_message(v) { part_of(v, "text") } else { part_of(v, "content") }) }
+    words(v)
+}
+
+/// A value as text.
+fn words(v: std.json.Value) -> str {
+    match v {
+        .Null => ""
+        .Bool { value } => if value { "true" } else { "false" }
+        .Str { value } => value.clone()
+        .Number { .. } => number_value(v.as_f64() ?? 0.0).encode()
+        _ => if is_message(v) || (v.len() > 0 && v.at_view(0) is .Some(m) && is_message(m.to_owned())) { message_text(v) } else { v.encode() }
+    }
+}
+
+fn amount(v: std.json.Value) -> f64 fails { BadFormula } {
+    match v {
+        .Null => 0.0
+        .Bool { value } => if value { 1.0 } else { 0.0 }
+        .Number { .. } => v.as_f64() ?? 0.0
+        .Str { value } => {
+            let n: Option<f64> = try std.num.parse_f64(value.trim())
+            n ?? { fail BadFormula { why: "\"${shortened(value)}\" isn't a number" } }
+        }
+        _ => fail BadFormula { why: "a list or a record isn't a number" }
+    }
+}
+
+fn holds(v: std.json.Value) -> bool fails { BadFormula } {
+    match v {
+        .Null => false
+        .Bool { value } => value
+        .Number { .. } => (v.as_f64() ?? 0.0) != 0.0
+        .Str { value } => match std.text.ascii_lower_str(value.trim()) { "true" => true, "false" | "" => false, _ => fail BadFormula { why: "\"${shortened(value)}\" is neither true nor false" } }
+        _ => fail BadFormula { why: "a list or a record is neither true nor false" }
+    }
+}
+
+fn shortened(text: str) -> str { if text.len() <= 60 { text.clone() } else { "${text[0..text.floor_char_boundary(60)]}…" } }
+
+fn is_blank(v: std.json.Value) -> bool { match v { .Null => true, .Str { value } => value.trim().is_empty(), _ => false } }
+
+fn is_same(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_number() && b.is_number() { return a.as_f64() == b.as_f64() }
+    if a.is_null() || b.is_null() { return a.is_null() && b.is_null() }
+    if a.is_str() && b.is_str() { return a.as_str() == b.as_str() }
+    a.encode() == b.encode()
+}
+
+// ---- Working out
+
+/// What formulas can refer to: `state` has a part for each of the scopes, and `rows` are the records that
+/// functions such as `ForAll` are going through, the innermost last.
+struct Known { state: std.json.Value, rows: Vec<std.json.Value> = [] }
+
+/// The scope that a name stands for, in whatever case. Empty if there is none.
+fn scope_named(name: str) -> str {
+    match std.text.ascii_lower_str(name) {
+        "local" | "topic" => "Local"
+        "global" => "Global"
+        "system" => "System"
+        "workflow" => "Workflow"
+        "inputs" => "inputs"
+        "env" => "Env"
+        "turn" => "Turn"
+        "conversation" => "Conversation"
+        "agent" => "Agent"
+        _ => ""
+    }
+}
+
+fn Known.named(k: Known, name: str) -> std.json.Value fails { BadFormula } {
+    for i in 0..k.rows.len() {
+        let row = k.rows[k.rows.len() - 1 - i].clone()
+        if name == "ThisRecord" { return row }
+        if row is .Object { .. } { if row.get_view(name).is_some() { return part_of(row, name) } } else if name == "Value" { return row }
+    }
+    match scope_named(name) {
+        "" => fail BadFormula { why: "there is nothing called $name" }
+        "inputs" => part_of(part_of(k.state, "Workflow"), "Inputs")
+        scope => part_of(k.state, scope)
+    }
+}
+
+fn Known.with_row(k: Known, row: std.json.Value) -> Known {
+    let rows = k.rows.clone()
+    rows.push(row.clone())
+    Known { state: k.state.clone(), rows }
+}
+
+fn Formula.work_out(f: Formula, k: Known) -> std.json.Value fails { BadFormula } {
+    match f.op {
+        "value" => f.value.clone()
+        "name" => k.named(f.word)?
+        "field" => part_of(f.parts[0].work_out(k)?, f.word)
+        "text" => {
+            let out = ""
+            for p in f.parts { out.push(words(p.work_out(k)?)) }
+            text_value(out)
+        }
+        "list" => {
+            let all: Vec<std.json.Value> = []
+            for p in f.parts { all.push(p.work_out(k)?) }
+            list_of(all)
+        }
+        "record" => {
+            let keys: Vec<str> = []
+            let values: Vec<std.json.Value> = []
+            for p in f.parts { keys.push(p.word.clone()); values.push(p.parts[0].work_out(k)?) }
+            object_of(keys, values)
+        }
+        "and" => yes(holds(f.parts[0].work_out(k)?)? && holds(f.parts[1].work_out(k)?)?)
+        "or" => yes(holds(f.parts[0].work_out(k)?)? || holds(f.parts[1].work_out(k)?)?)
+        "not" => yes(!holds(f.parts[0].work_out(k)?)?)
+        "negative" => number_value(0.0 - amount(f.parts[0].work_out(k)?)?)
+        "percent" => number_value(amount(f.parts[0].work_out(k)?)? / 100.0)
+        "call" => call_function(f.word, f.parts, k)?
+        op => operate(op, f.parts[0].work_out(k)?, f.parts[1].work_out(k)?)?
+    }
+}

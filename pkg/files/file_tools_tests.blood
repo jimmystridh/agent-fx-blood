@@ -1,0 +1,70 @@
+namespace agent.files.file_tools_tests
+
+fn use_tool(name: str, args: str) -> str needs { agent.Toolbox } {
+    let out = try agent.Toolbox.call(name, args)
+    match out { .Ok(text) => text.clone(), .Err(e) => "! ${e.why}" }
+}
+
+test "an agent works with the files of one folder" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("workspace")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let root = std.path.join(home.path(), "work")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text(std.path.join(home.path(), "secret.txt"), "hidden")?
+        provide { agent.files.Workspace.At(root), agent.Toolbox.Empty, agent.files.Workspace.Tools } {
+            for s in agent.Toolbox.specs() { assert s.needs_approval == agent.files.WORKSPACE_CHANGES.contains(s.name) }
+            assert use_tool("list_files", r#"{"folder":""}"#) == "(empty)"
+            assert use_tool("write_file", r#"{"path":"notes/a.md","text":"one\nTwo\none\n"}"#) == "Written."
+            assert use_tool("write_file", r#"{"path":"b.txt","text":"two"}"#) == "Written."
+            assert use_tool("list_files", r#"{"folder":""}"#) == "b.txt\nnotes/" && use_tool("list_files", r#"{"folder":"notes/"}"#) == "a.md"
+            assert use_tool("read_file", r#"{"path":"notes/a.md","from_line":2,"lines":1}"#) == "2: Two\n[1 more lines]"
+            assert use_tool("search_files", r#"{"text":"TWO","folder":""}"#) == "b.txt:1: two\nnotes/a.md:2: Two"
+            assert use_tool("search_files", r#"{"text":"two","folder":"","ending":".md"}"#) == "notes/a.md:2: Two" && use_tool("search_files", r#"{"text":"three","folder":"notes"}"#) == "Nothing found."
+            assert use_tool("replace_in_file", r#"{"path":"notes/a.md","old":"one","new":"1"}"#).starts_with("! The file contains that text 2 times")
+            assert use_tool("replace_in_file", r#"{"path":"notes/a.md","old":"one","new":"1","all":true}"#) == "Replaced it in 2 places."
+            assert use_tool("read_file", r#"{"path":"notes/a.md"}"#) == "1: 1\n2: Two\n3: 1"
+            assert use_tool("delete_file", r#"{"path":"b.txt"}"#) == "Deleted." && use_tool("list_files", r#"{"folder":"."}"#) == "notes/"
+        }
+    }
+}
+
+test "an agent can't get out of its folder" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("workspace")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let root = std.path.join(home.path(), "work")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text(std.path.join(home.path(), "secret.txt"), "hidden")?
+        std.sys.Fs.symlink("../secret.txt", std.path.join(root, "link.txt"))?
+        std.sys.Fs.symlink("..", std.path.join(root, "up"))?
+        provide { agent.files.Workspace.At(root), agent.Toolbox.Empty, agent.files.Workspace.Tools } {
+            for path in ["../secret.txt", "a/../../secret.txt", "/etc/passwd", "link.txt", "up/secret.txt", "", "up", "nothing.txt", "..\\secret.txt"] {
+                let quoted = std.json.encode(path)
+                assert use_tool("read_file", "{\"path\":$quoted}").starts_with("! ")
+                assert use_tool("delete_file", "{\"path\":$quoted}").starts_with("! ")
+                assert use_tool("replace_in_file", "{\"path\":$quoted,\"old\":\"hidden\",\"new\":\"seen\"}").starts_with("! ")
+                if path != "nothing.txt" { assert use_tool("write_file", "{\"path\":$quoted,\"text\":\"seen\"}").starts_with("! ") }
+            }
+            assert use_tool("list_files", r#"{"folder":"up"}"#).starts_with("! ") && use_tool("search_files", r#"{"text":"hidden","folder":""}"#) == "Nothing found."
+        }
+        assert std.sys.Fs.read_text(std.path.join(home.path(), "secret.txt"))? == "hidden"
+    }
+}
+
+test "writing a file leaves its neighbours alone" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("workspace")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let root = std.path.join(home.path(), "work")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text(std.path.join(home.path(), "secret.txt"), "hidden")?
+        std.sys.Fs.symlink("../secret.txt", std.path.join(root, "a.txt.part"))?
+        std.sys.write_text(std.path.join(root, "b.txt.part"), "precious")?
+        provide { agent.files.Workspace.At(root), agent.Toolbox.Empty, agent.files.Workspace.Tools } {
+            assert use_tool("write_file", r#"{"path":"a.txt","text":"one"}"#) == "Written." && use_tool("write_file", r#"{"path":"b.txt","text":"two"}"#) == "Written."
+        }
+        assert std.sys.Fs.read_text(std.path.join(home.path(), "secret.txt"))? == "hidden" && std.sys.Fs.read_text(std.path.join(root, "b.txt.part"))? == "precious"
+        assert std.sys.Fs.read_text(std.path.join(root, "a.txt"))? == "one" && std.sys.Fs.read_text(std.path.join(root, "b.txt"))? == "two"
+    }
+}

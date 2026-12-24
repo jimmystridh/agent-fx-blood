@@ -1,0 +1,58 @@
+namespace agent.files_tests
+
+fn state() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(r#"{"Local":{"n":3,"name":"Åsa","yes":true,"team":[{"name":"Weather","about":"rain"},{"name":"Coder","about":"code"}],"said":[{"role":"assistant","text":"Congratulations!"}],"deep":{"is_done":{"answer":false}}},"Workflow":{"Inputs":{"age":12}},"System":{"LastMessage":{"role":"user","text":"hi"}}}"#)?
+}
+
+/// What the formula comes to, as JSON, or what is wrong with it.
+fn worth(formula: str) -> str fails { std.json.Bad } {
+    let known = agent.files.Known { state: state()? }
+    let out: Result<std.json.Value, agent.files.BadFormula> = try { agent.files.read_formula(formula)?.work_out(known)? }
+    match out { .Ok(v) => v.encode(), .Err(e) => "! ${e.why}" }
+}
+
+test "formulas are worked out as in Power Fx" {
+    for (formula, expected) in [
+        ("1 + 2 * 3", "7"), ("(1 + 2) * 3", "9"), ("2 ^ 3 ^ 2", "512"), ("-Local.n + 1", "-2"), ("7 / 2", "3.5"), ("50%", "0.5")
+        ("Local.missing + 1", "1"), ("\"4\" + 1", "5"), ("\"a\" & 1 & Local.missing", "\"a1\""), ("Mod(-1, 3)", "2"), ("Round(2.345, 2)", "2.35")
+        ("Local.n < 4 && Local.yes", "true"), ("Not(Local.deep.is_done.answer) And Not(false)", "true"), ("!IsBlank(Find(\"GRAT\", Upper(MessageText(Local.said))))", "true")
+        ("Local.n = 3 || 1 / 0 = 1", "true"), ("Local.name = \"Åsa\"", "true"), ("Local.name <> \"asa\"", "true"), ("inputs.age < 13", "true"), ("workflow.inputs.AGE", "12")
+        ("If(IsBlank(inputs.town), \"Oslo\", inputs.town)", "\"Oslo\""), ("If(false, 1)", "null"), ("If(false, 1, true, 2, 3)", "2"), ("Switch(Local.n, 1, \"a\", 3, \"c\")", "\"c\"")
+        ("Concat(ForAll(Local.team, $\"- \" & name & $\": \" & about), Value, \"\n\")", "\"- Weather: rain\\n- Coder: code\""), ("Concat(\"Hi \", Local.name, \"!\")", "\"Hi Åsa!\"")
+        ("$\"{Local.name} is {{{Local.n + 1}}} \"\"now\"\"\"", "\"Åsa is {4} \\\"now\\\"\""), ("First(Search(Local.team, \"code\", name)).about", "\"code\""), ("CountRows(Filter(Local.team, StartsWith(name, \"w\")))", "1")
+        ("LookUp(Local.team, name = \"Coder\", about)", "\"code\""), ("[1, 2, 3]", "[1,2,3]"), ("{a: 1, \"b c\": \"x\"}", "{\"a\":1,\"b c\":\"x\"}"), ("Last([{id: 3}, {id: 7}]).id", "7"), ("Sum(ForAll([1, 2], Value * 2))", "6")
+        ("Left(Local.name, 1) & Right(Local.name, 1) & Mid(Local.name, 2, 1)", "\"Åas\""), ("Len(Local.name)", "3"), ("Find(\"a\", Local.name)", "3"), ("\"b\" in [\"a\", \"b\"]", "true"), ("\"ÅS\" in Local.name", "true")
+        ("UserMessage(System.LastMessage.Text)", "{\"role\":\"user\",\"text\":\"hi\"}"), ("Local.team.name", "[\"Weather\",\"Coder\"]"), ("ParseJSON(\"{\"\"a\"\": 1}\").a", "1"), ("Coalesce(Local.missing, \"\", 5) // five", "5")
+        ("UserMessage(\"It never closes\"", "{\"role\":\"user\",\"text\":\"It never closes\"}"),
+    ] {
+        let out = worth(formula)?
+        if out != expected { dbg((formula.clone(), out.clone())) }
+        assert out == expected
+    }
+}
+
+test "what is wrong with a formula is said" {
+    for (formula, expected) in [
+        ("1 +", "! something is missing at the end"), ("1 2", "! something is left over at \"2\""), ("Now()", "! there is no function Now here"), ("Len()", "! Len can't take 0 arguments"), ("\"a", "! a text isn't closed")
+        ("nothing", "! there is nothing called nothing"), ("\"x\" + 1", "! \"x\" isn't a number"), ("1 / 0", "! it divides by zero"), ("Local.team && true", "! a list or a record is neither true nor false"), ("(1, 2)", "! expected ) at \", 2)\""),
+    ] {
+        let out = worth(formula)?
+        if out != expected { dbg((formula.clone(), out.clone())) }
+        assert out == expected
+    }
+    let deep = worth(std.text.repeat("(", 5000))?
+    assert deep == "! it's nested too deeply"
+    assert worth(std.text.repeat("-", 5000))? == "! it's nested too deeply"
+}
+
+test "only what refers to something is filled in, in a text" {
+    let known = agent.files.Known { state: state()? }
+    let fill = agent.files.read_template("Ticket #{Local.n} ({Local.deep.is_done.answer}) for {Local.name}: {location} {\"a\": 1} {Upper(Local.name)} {")
+    assert agent.files.words(fill.work_out(known)?) == "Ticket #3 (false) for Åsa: {location} {\"a\": 1} ÅSA {"
+}
+
+test "long and odd formulas do no harm" {
+    assert worth("$\"Hälsa {Local.name}\"")? == "\"Hälsa Åsa\"" && worth("\"B\" in [\"a\", \"b\"]")? == "true"
+    for formula in ["1${std.text.repeat("+1", 100000)}", "1${std.text.repeat("^1", 100000)}"] { assert worth(formula)?.starts_with("! ") }
+    for formula in ["Left(Local.name, 10 ^ 400)", "Left(Local.name, (-1) ^ 0.5)", "Value(\"nan\")", "Round(5, 400)"] { assert !worth(formula)?.is_empty() }
+}

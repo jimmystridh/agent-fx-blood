@@ -1,0 +1,246 @@
+namespace agent.files
+
+fn operate(op: str, a: std.json.Value, b: std.json.Value) -> std.json.Value fails { BadFormula } {
+    match op {
+        "+" => number_value(amount(a)? + amount(b)?)
+        "-" => number_value(amount(a)? - amount(b)?)
+        "*" => number_value(amount(a)? * amount(b)?)
+        "/" => {
+            let by = amount(b)?
+            if by == 0.0 { fail BadFormula { why: "it divides by zero" } }
+            number_value(amount(a)? / by)
+        }
+        "^" => number_value(std.f64.pow(amount(a)?, amount(b)?))
+        "&" => text_value("${words(a)}${words(b)}")
+        "=" => yes(is_same(a, b))
+        "<>" => yes(!is_same(a, b))
+        "in" => yes(if b is .List { .. } { items_in(b).any({ x => is_same(x, a) || (x.is_str() && a.is_str() && std.text.lower(words(x)) == std.text.lower(words(a))) }) } else { std.text.lower(words(b)).contains(std.text.lower(words(a))) })
+        "exactin" => yes(if b is .List { .. } { items_in(b).any({ x => is_same(x, a) }) } else { words(b).contains(words(a)) })
+        _ => {
+            let order = if a.is_str() && b.is_str() { std.Ord.cmp(words(a), words(b)) } else { order_of(amount(a)?, amount(b)?) }
+            yes(match op { "<" => order is .Less, "<=" => !(order is .Greater), ">" => order is .Greater, _ => !(order is .Less) })
+        }
+    }
+}
+
+fn order_of(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// The numbers among the arguments, where a table counts for all that is in it.
+fn amounts(values: Vec<std.json.Value>) -> Vec<f64> fails { BadFormula } {
+    let all: Vec<f64> = []
+    for v in values {
+        if v is .List { .. } { for x in items_in(v) { if !is_blank(x) { all.push(amount(x)?) } } } else if !v.is_null() { all.push(amount(v)?) }
+    }
+    all
+}
+
+/// Where the character number `n`, counted from zero, begins in a text, or its end if there are fewer.
+fn place_of_character(text: str, n: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        if !text.is_char_boundary(i) { continue }
+        if count == n { return i }
+        count += 1
+    }
+    text.len()
+}
+
+fn length_of(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() { if text.is_char_boundary(i) { count += 1 } }
+    count
+}
+
+fn count_from(v: std.json.Value) -> u64 fails { BadFormula } { std.num.max(amount(v)?, 0.0).to_u64() }
+
+/// Functions that don't work out all of their arguments, or do it once for every row.
+fn call_function(name: str, parts: Vec<Formula>, k: Known) -> std.json.Value fails { BadFormula } {
+    match name {
+        "If" => {
+            let i: u64 = 0
+            while i + 1 < parts.len() {
+                if holds(parts[i].work_out(k)?)? { return parts[i + 1].work_out(k)? }
+                i += 2
+            }
+            if i < parts.len() { parts[i].work_out(k)? } else { .Null }
+        }
+        "Switch" => {
+            let what = parts[0].work_out(k)?
+            let i: u64 = 1
+            while i + 1 < parts.len() {
+                if is_same(what, parts[i].work_out(k)?) { return parts[i + 1].work_out(k)? }
+                i += 2
+            }
+            if i < parts.len() { parts[i].work_out(k)? } else { .Null }
+        }
+        "And" => {
+            for p in parts { if !holds(p.work_out(k)?)? { return yes(false) } }
+            yes(true)
+        }
+        "Or" => {
+            for p in parts { if holds(p.work_out(k)?)? { return yes(true) } }
+            yes(false)
+        }
+        "Coalesce" => {
+            for p in parts { let v = p.work_out(k)?; if !is_blank(v) { return v } }
+            .Null
+        }
+        "ForAll" => {
+            let all: Vec<std.json.Value> = []
+            for row in rows_in(parts[0].work_out(k)?) { all.push(parts[1].work_out(k.with_row(row))?) }
+            list_of(all)
+        }
+        "Filter" | "CountIf" | "LookUp" => {
+            let kept: Vec<std.json.Value> = []
+            for row in rows_in(parts[0].work_out(k)?) {
+                let inside = k.with_row(row)
+                let fits = true
+                for i in 1..(if name == "Filter" { parts.len() } else { 2 }) { fits = fits && holds(parts[i].work_out(inside)?)? }
+                if fits && name == "LookUp" { return if parts.len() > 2 { parts[2].work_out(inside)? } else { row.clone() } }
+                if fits { kept.push(row.clone()) }
+            }
+            match name { "Filter" => list_of(kept), "CountIf" => number_value(kept.len().to_f64()), _ => .Null }
+        }
+        "Distinct" => {
+            let all: Vec<std.json.Value> = []
+            for row in rows_in(parts[0].work_out(k)?) {
+                let v = parts[1].work_out(k.with_row(row))?
+                if !all.any({ x => is_same(x, v) }) { all.push(v) }
+            }
+            list_of(all)
+        }
+        "Search" => {
+            let kept: Vec<std.json.Value> = []
+            let what = std.text.lower(words(parts[1].work_out(k)?))
+            for row in rows_in(parts[0].work_out(k)?) {
+                let is_in = false
+                // The columns are given by name, with or without quotes.
+                for i in 2..parts.len() {
+                    let column = if parts[i].op == "name" { parts[i].word.clone() } else { words(parts[i].work_out(k)?) }
+                    is_in = is_in || std.text.lower(words(part_of(row, column))).contains(what)
+                }
+                if is_in { kept.push(row.clone()) }
+            }
+            list_of(kept)
+        }
+        "Concat" => {
+            // Power Fx joins the rows of a table. Some of Agent Framework's own files join texts with it.
+            let first = parts[0].work_out(k)?
+            if first is .List { .. } {
+                let all: Vec<str> = []
+                for row in items_in(first) { all.push(words(if parts.len() > 1 { parts[1].work_out(k.with_row(row))? } else { row.clone() })) }
+                return text_value(std.text.join(all, if parts.len() > 2 { words(parts[2].work_out(k)?) } else { "" }))
+            }
+            let out = words(first)
+            for i in 1..parts.len() { out.push(words(parts[i].work_out(k)?)) }
+            text_value(out)
+        }
+        _ => {
+            let values: Vec<std.json.Value> = []
+            for p in parts { values.push(p.work_out(k)?) }
+            plain_function(name, values)?
+        }
+    }
+}
+
+fn plain_function(name: str, v: Vec<std.json.Value>) -> std.json.Value fails { BadFormula } {
+    match name {
+        "Blank" => .Null
+        "IsBlank" => yes(is_blank(v[0]))
+        "IsEmpty" => yes(rows_in(v[0]).is_empty())
+        "Not" => yes(!holds(v[0])?)
+        "Boolean" => if v[0].is_null() { .Null } else { yes(holds(v[0])?) }
+        "Value" => if is_blank(v[0]) { .Null } else { number_value(amount(v[0])?) }
+        "Text" => text_value(words(v[0]))
+        "Concatenate" => {
+            let out = ""
+            for x in v { out.push(words(x)) }
+            text_value(out)
+        }
+        "Upper" => text_value(std.text.upper(words(v[0])))
+        "Lower" => text_value(std.text.lower(words(v[0])))
+        "Trim" => {
+            let kept: Vec<str> = []
+            for w in words(v[0]).trim().split(" ") { if !w.is_empty() { kept.push(w.clone()) } }
+            text_value(std.text.join(kept, " "))
+        }
+        "Len" => number_value(length_of(words(v[0])).to_f64())
+        "Left" => { let t = words(v[0]); text_value(t[0..place_of_character(t, count_from(v[1])?)].clone()) }
+        "Right" => {
+            let t = words(v[0])
+            let (all, wanted) = (length_of(t), count_from(v[1])?)
+            text_value(t[place_of_character(t, if wanted > all { 0 } else { all - wanted })..t.len()].clone())
+        }
+        "Mid" => {
+            let t = words(v[0])
+            let start = count_from(v[1])?
+            if start == 0 { fail BadFormula { why: "Mid counts from 1" } }
+            let from = place_of_character(t, start - 1)
+            let rest = t[from..t.len()].clone()
+            text_value(if v.len() > 2 { rest[0..place_of_character(rest, count_from(v[2])?)].clone() } else { rest })
+        }
+        "Find" => {
+            let text = words(v[1])
+            let at: Option<u64> = try text.find(words(v[0]))
+            if at is .Some(i) { number_value((length_of(text[0..i]) + 1).to_f64()) } else { .Null }
+        }
+        "StartsWith" => yes(std.text.lower(words(v[0])).starts_with(std.text.lower(words(v[1]))))
+        "EndsWith" => yes(std.text.lower(words(v[0])).ends_with(std.text.lower(words(v[1]))))
+        "Substitute" => { let old = words(v[1]); text_value(if old.is_empty() { words(v[0]) } else { words(v[0]).replace(old, words(v[2])) }) }
+        "Split" => {
+            let all: Vec<std.json.Value> = []
+            let by = words(v[1])
+            if by.is_empty() { fail BadFormula { why: "Split needs something to split at" } }
+            for piece in words(v[0]).split(by) { all.push(text_value(piece)) }
+            list_of(all)
+        }
+        "Char" => {
+            let code = count_from(v[0])?
+            if code == 0 || code > 255 { fail BadFormula { why: "Char takes a number from 1 to 255" } }
+            let out = ""
+            std.text.push_char(mut out, std.text.Char(code.to_u32()))
+            text_value(out)
+        }
+        "Abs" => number_value(std.f64.abs(amount(v[0])?))
+        "Int" => number_value(std.f64.floor(amount(v[0])?))
+        "Mod" => {
+            let (a, by) = (amount(v[0])?, amount(v[1])?)
+            if by == 0.0 { fail BadFormula { why: "it divides by zero" } }
+            number_value(a - by * std.f64.floor(a / by))
+        }
+        "Round" => {
+            let factor = std.f64.pow(10.0, amount(v[1])?)
+            number_value(std.f64.round(amount(v[0])? * factor) / factor)
+        }
+        "Sum" | "Average" | "Min" | "Max" => {
+            let all = amounts(v)?
+            if all.is_empty() { return .Null }
+            let out = if name == "Min" || name == "Max" { all[0] } else { 0.0 }
+            for n in all { out = match name { "Min" => if n < out { n } else { out }, "Max" => if n > out { n } else { out }, _ => out + n } }
+            number_value(if name == "Average" { out / all.len().to_f64() } else { out })
+        }
+        "Count" | "CountRows" => number_value(rows_in(v[0]).len().to_f64())
+        "First" | "Last" => { let all = rows_in(v[0]); if all.is_empty() { .Null } else { all[if name == "First" { 0 } else { all.len() - 1 }].clone() } }
+        "FirstN" | "LastN" => {
+            let all = rows_in(v[0])
+            let n = std.num.min(if v.len() > 1 { count_from(v[1])? } else { 1 }, all.len())
+            list_of(if name == "FirstN" { all.slice(0, n) } else { all.slice(all.len() - n, all.len()) })
+        }
+        "Index" => {
+            let (all, n) = (rows_in(v[0]), count_from(v[1])?)
+            if n == 0 || n > all.len() { fail BadFormula { why: "there is no row $n" } }
+            all[n - 1].clone()
+        }
+        "Table" => {
+            let all: Vec<std.json.Value> = []
+            for x in v { for row in rows_in(x) { all.push(row.clone()) } }
+            list_of(all)
+        }
+        "JSON" => text_value(v[0].encode())
+        "ParseJSON" => std.json.Value.parse(words(v[0])) catch { std.json.Bad { .. } => fail BadFormula { why: "\"${shortened(words(v[0]))}\" isn't JSON" } }
+        "MessageText" => text_value(message_text(v[0]))
+        "UserMessage" => message_value("user", message_text(v[0]))
+        "SystemMessage" => message_value("system", message_text(v[0]))
+        _ => message_value("assistant", message_text(v[0]))
+    }
+}

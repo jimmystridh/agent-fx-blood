@@ -1,0 +1,195 @@
+namespace agent.files
+
+/// Tools for the files in one folder. Paths are always relative to it, and links are never followed, so an
+/// agent can't get out of it.
+@derive(agent.Tools)
+pub shareable service Workspace {
+    /// Lists the files and folders in a folder. Folders end with a slash.
+    /// - folder: relative to the workspace, or empty for all of it
+    @agent.tool(safe_to_retry: true)
+    fn list_files(folder: str) -> str fails { agent.ToolError }
+
+    /// Reads a text file, with a number before each line.
+    /// - from_line: the first line to read, from 1
+    /// - lines: how many lines to read, at most 2000
+    @agent.tool(safe_to_retry: true)
+    fn read_file(path: str, from_line: Option<u64>, lines: Option<u64>) -> str fails { agent.ToolError }
+
+    /// Finds the lines that contain a text, in all files of a folder and those below it. Upper and lower case are the same.
+    /// - folder: relative to the workspace, or empty for all of it
+    /// - ending: only in files whose names end like this, such as .md
+    @agent.tool(safe_to_retry: true)
+    fn search_files(text: str, folder: str, ending: Option<str>) -> str fails { agent.ToolError }
+
+    /// Writes a text file, with the folders it needs. A file that exists is replaced.
+    @agent.tool(needs_approval: true)
+    fn write_file(path: str, text: str) -> str fails { agent.ToolError }
+
+    /// Changes part of a text file.
+    /// - old: the text to replace, exactly as it is in the file and without line numbers. It has to be there once, unless `all` is true.
+    /// - new: what takes its place
+    @agent.tool(needs_approval: true)
+    fn replace_in_file(path: str, old: str, new: str, all: Option<bool>) -> str fails { agent.ToolError }
+
+    /// Deletes a file.
+    @agent.tool(needs_approval: true)
+    fn delete_file(path: str) -> str fails { agent.ToolError }
+}
+
+/// The tools of a [[Workspace]] that change files. Leave them out with [[agent.Toolbox.Without]] for an agent that
+/// only reads, or let it use them freely with [[agent.Toolbox.WithoutAsking]].
+pub const WORKSPACE_CHANGES: Vec<str> = ["write_file", "replace_in_file", "delete_file"]
+
+const MOST_ENTRIES: u64 = 1000
+const MOST_LINES: u64 = 2000
+const MOST_HITS: u64 = 200
+const LONGEST_LINE: u64 = 2000
+const LARGEST_FILE: u64 = 5000000
+
+pub layer Workspace.At(root: str): Workspace needs { std.sys.Fs } {
+    fn list_files(folder: str) -> str fails { agent.ToolError } {
+        let place = place_in(root, folder, true)?
+        let lines: Vec<str> = []
+        for e in entries(place)? { lines.push(if e.kind is .Dir { "${e.name}/" } else { e.name.clone() }) }
+        if lines.is_empty() { return "(empty)" }
+        let most = std.num.min(lines.len(), MOST_ENTRIES)
+        "${std.text.join(lines.slice(0, most), "\n")}${if lines.len() > most { "\n[${lines.len() - most} more]" } else { "" }}"
+    }
+    fn read_file(path: str, from_line: Option<u64>, lines: Option<u64>) -> str fails { agent.ToolError } {
+        let all = text_of(place_in(root, path, false)?)?.split("\n")
+        if all[all.len() - 1].is_empty() { all.pop() ?? "" }
+        let from = std.num.max(from_line ?? 1, 1)
+        if all.is_empty() { return "(empty)" }
+        if from > all.len() { fail agent.ToolError { why: "The file has only ${all.len()} lines." } }
+        let to = std.num.min(from - 1 + std.num.clamp(lines ?? MOST_LINES, 1, MOST_LINES), all.len())
+        let shown: Vec<str> = []
+        for i in from - 1..to { shown.push("${i + 1}: ${short(all[i])}") }
+        "${std.text.join(shown, "\n")}${if to < all.len() { "\n[${all.len() - to} more lines]" } else { "" }}"
+    }
+    fn search_files(text: str, folder: str, ending: Option<str>) -> str fails { agent.ToolError } {
+        if text.trim().is_empty() { fail agent.ToolError { why: "Say which text to look for." } }
+        let hits: Vec<str> = []
+        look_in(place_in(root, folder, true)?, folder.trim(), std.text.lower(text), ending ?? "", 20, mut hits)
+        if hits.is_empty() { "Nothing found." } else if hits.len() >= MOST_HITS { "${std.text.join(hits, "\n")}\n[There may be more.]" } else { std.text.join(hits, "\n") }
+    }
+    fn write_file(path: str, text: str) -> str fails { agent.ToolError } {
+        let place = new_place(root, path)?
+        put(place, text)?
+        "Written."
+    }
+    fn replace_in_file(path: str, old: str, new: str, all: Option<bool>) -> str fails { agent.ToolError } {
+        let place = place_in(root, path, false)?
+        let text = text_of(place)?
+        if old.is_empty() { fail agent.ToolError { why: "Say which text to replace." } }
+        let times = text.split(old).len() - 1
+        if times == 0 { fail agent.ToolError { why: "The file doesn't contain that text." } }
+        if times > 1 && !(all ?? false) { fail agent.ToolError { why: "The file contains that text $times times. Give more of what is around it, or set `all`." } }
+        if text.len() - times * old.len() + times * new.len() > LARGEST_FILE { fail agent.ToolError { why: "That is too much for one file." } }
+        put(place, text.replace(old, new))?
+        "Replaced ${if times == 1 { "it" } else { "it in $times places" }}."
+    }
+    fn delete_file(path: str) -> str fails { agent.ToolError } {
+        let place = place_in(root, path, false)?
+        std.sys.Fs.remove(place) catch { std.sys.IoError { .. } => fail agent.ToolError { why: "The file can't be deleted." } }
+        "Deleted."
+    }
+}
+
+/// The names that lead from the workspace to a place in it.
+fn steps_to(path: str) -> Vec<str> fails { agent.ToolError } {
+    let all: Vec<str> = []
+    if path.starts_with("/") || path.contains("\0") || path.contains("\\") { fail agent.ToolError { why: "Paths are relative to the workspace." } }
+    for name in path.trim().split("/") {
+        if name.is_empty() || name == "." { continue }
+        if name == ".." { fail agent.ToolError { why: "Paths can't lead out of the workspace." } }
+        all.push(name.clone())
+    }
+    all
+}
+
+/// Follows a path one name at a time, so that no link on the way leads elsewhere.
+fn place_in(root: str, path: str, is_folder: bool) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+    let names = steps_to(path)?
+    if names.is_empty() && !is_folder { fail agent.ToolError { why: "Say which file." } }
+    let place = root.clone()
+    for i in 0..names.len() {
+        place = std.path.join(place, names[i])
+        let found = std.sys.Fs.lstat(place) catch { std.sys.IoError { .. } => fail agent.ToolError { why: "There is no $path in the workspace." } }
+        let should_be_folder = is_folder || i + 1 < names.len()
+        if found.kind is .Symlink { fail agent.ToolError { why: "$path leads through a link, which can't be followed." } }
+        if should_be_folder && !(found.kind is .Dir) { fail agent.ToolError { why: "${names[i]} isn't a folder." } }
+        if !should_be_folder && !(found.kind is .File) { fail agent.ToolError { why: "$path isn't a file." } }
+    }
+    place
+}
+
+/// The place for a file that may not exist yet, whose folders are made.
+fn new_place(root: str, path: str) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+    let names = steps_to(path)?
+    if names.is_empty() || path.ends_with("/") { fail agent.ToolError { why: "Say which file." } }
+    let place = root.clone()
+    for i in 0..names.len() {
+        place = std.path.join(place, names[i])
+        let is_last = i + 1 == names.len()
+        let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(place)
+        if found is .Some(f) {
+            if f.kind is .Symlink { fail agent.ToolError { why: "$path leads through a link, which can't be followed." } }
+            if is_last != (f.kind is .File) || is_last == (f.kind is .Dir) { fail agent.ToolError { why: if is_last { "$path isn't a file." } else { "${names[i]} isn't a folder." } } }
+        } else if !is_last {
+            std.sys.Fs.create_dir_mode(place, 493) catch { std.sys.IoError { .. } => fail agent.ToolError { why: "The folder ${names[i]} can't be made." } }
+        }
+    }
+    place
+}
+
+/// A name next to `place` that nothing has.
+fn free_name(place: str) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+    for n in 0..1000 {
+        let name = "$place.part$n"
+        let there: Option<std.sys.Stat> = try std.sys.Fs.lstat(name)
+        if there is .None { return name }
+    }
+    fail agent.ToolError { why: "The file can't be written." }
+}
+
+/// Replaces a file in one step, so that nobody finds half of it.
+fn put(place: str, text: str) needs { std.sys.Fs } fails { agent.ToolError } {
+    if text.len() > LARGEST_FILE { fail agent.ToolError { why: "That is too much for one file." } }
+    let part = free_name(place)?
+    let written: Result<(), std.sys.IoError> = try { std.sys.write_text(part, text)?; std.sys.Fs.rename(part, place)? }
+    if written.is_err() { let _: Option<()> = try std.sys.Fs.remove(part); fail agent.ToolError { why: "The file can't be written." } }
+}
+
+fn text_of(place: str) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+    let size: Option<std.sys.Stat> = try std.sys.Fs.lstat(place)
+    if size is .Some(s) && s.len > LARGEST_FILE { fail agent.ToolError { why: "The file is too large to read." } }
+    std.sys.Fs.read_text(place) catch {
+        std.Malformed { .. } => fail agent.ToolError { why: "The file isn't text." }
+        std.sys.IoError { .. } => fail agent.ToolError { why: "The file can't be read." }
+    }
+}
+
+fn entries(place: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { agent.ToolError } {
+    let all = std.sys.Fs.list(place) catch { std.sys.IoError { .. } => fail agent.ToolError { why: "The folder can't be read." } }
+    all.sort_by({ a, b => std.Ord.cmp(a.name, b.name) })
+    all
+}
+
+fn short(line: str) -> str { if line.len() <= LONGEST_LINE { line.clone() } else { "${line[0..line.floor_char_boundary(LONGEST_LINE)]}…" } }
+
+fn look_in(place: str, below: str, text: str, ending: str, deeper: u64, mut hits: Vec<str>) needs { std.sys.Fs } {
+    let here: Option<Vec<std.sys.DirEntry>> = try entries(place)
+    let start = if below.is_empty() || below.ends_with("/") { below.clone() } else { "$below/" }
+    for e in here ?? [] {
+        if hits.len() >= MOST_HITS { return }
+        let name = "$start${e.name}"
+        if e.kind is .Dir && deeper > 0 && e.name != ".git" { look_in(std.path.join(place, e.name), name, text, ending, deeper - 1, mut hits) }
+        if !(e.kind is .File) || !e.name.ends_with(ending) { continue }
+        let read: Option<str> = try text_of(std.path.join(place, e.name))
+        let lines = (read ?? "").split("\n")
+        for i in 0..lines.len() {
+            if hits.len() >= MOST_HITS { return }
+            if std.text.lower(lines[i]).contains(text) { hits.push("$name:${i + 1}: ${short(lines[i])}") }
+        }
+    }
+}

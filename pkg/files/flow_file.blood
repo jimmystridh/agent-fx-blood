@@ -1,0 +1,342 @@
+namespace agent.files
+
+/// A workflow as its file describes it, in the format of Agent Framework's declarative workflows. It runs
+/// with [[run_flow]].
+pub struct Flow { name: str, about: str = "", priv acts: Vec<Act>, priv inputs: Vec<FlowInput> = [], priv most_acts: u64 = 1000, priv env: std.json.Value = .Null }
+
+struct FlowInput { name: str, kind: str, otherwise: std.json.Value }
+
+/// One thing to do. The blocks of a file are laid out one after the other, with jumps between them.
+/// `kind` is that of the file in lower case, or one of `branch`, `jump`, `begin loop`, `next round` and `leave loop`.
+struct Act { id: str, kind: str, body: std.json.Value = .Null, to: u64 = 0 }
+
+const MOST_ACTS: u64 = 2000
+
+/// What each kind of action may say, and which of it has to be there. `*` marks what is a formula even
+/// without `=`, and `>` the name of a variable that gets something.
+const ACTIONS: Vec<(str, str)> = [
+    ("setvalue", ">path! value"), ("setvariable", ">variable! value"), ("settextvariable", ">variable! value text"), ("setmultiplevariables", "assignments!")
+    ("resetvariable", ">variable!"), ("clearallvariables", "variables"), ("sendactivity", "activity!"), ("sendmessage", "message!"), ("parsevalue", ">variable! value! valueType")
+    ("edittable", ">itemsVariable >table >resultVariable changeType operation value item index"), ("edittablev2", ">itemsVariable >table >resultVariable changeType operation value item index key condition")
+    ("createconversation", ">conversationId metadata"), ("addconversationmessage", ">message conversationId role content! metadata"), ("copyconversationmessages", "conversationId messages!")
+    ("retrieveconversationmessage", ">message! conversationId messageId!"), ("retrieveconversationmessages", ">messages! conversationId limit sortOrder")
+    ("if", "condition! then else actions elseActions"), ("conditiongroup", "conditions! elseActions"), ("foreach", "items source >value >index >itemName >indexName actions!")
+    ("gotoaction", "actionId!"), ("breakloop", ""), ("continueloop", ""), ("endworkflow", ""), ("enddialog", ""), ("endconversation", ""), ("cancelworkflow", ""), ("canceldialog", ""), ("cancelalldialogs", "")
+    ("invokeazureagent", "agent agentName conversationId input output >resultProperty"), ("invokefunctiontool", "functionName! arguments requireApproval conversationId output")
+    ("invokemcptool", "serverUrl! serverLabel toolName! arguments requireApproval conversationId headers output"), ("httprequestaction", "method url! headers queryParameters body conversationId >response >responseHeaders requestTimeoutInMilliseconds")
+    ("question", "question prompt text >variable >property output choices default defaultValue allowFreeText entity alwaysPrompt autoSend skipQuestionMode repeatCount invalidPrompt unrecognizedPrompt defaultValueResponse")
+    ("requestexternalinput", "prompt message >variable >property output default defaultValue requestType requiredFields metadata"),
+]
+
+/// YAML takes the colon in `value: ={id: 7}` for a setting, yet Agent Framework's files have formulas like that
+/// without quotes. Text blocks are left alone.
+fn with_quoted_formulas(text: str) -> str {
+    let out: Vec<str> = []
+    let block: Option<u64> = .None
+    for line in text.split("\n") {
+        let depth = line.len() - line.trim_start().len()
+        if block is .Some(outside) { if line.trim().is_empty() || depth > outside { out.push(line.clone()); continue }; block = .None }
+        let end = line.trim()
+        if end.ends_with("|") || end.ends_with("|-") || end.ends_with("|+") || end.ends_with(">") || end.ends_with(">-") || end.ends_with(">+") { block = .Some(depth) }
+        let at: Option<u64> = try line.find(": =")
+        if at is .Some(i) {
+            let formula = line[i + 2..line.len()].trim().clone()
+            if formula.contains(": ") && !formula.contains(" #") && !line[0..i].contains("{") { out.push("${line[0..i + 2]}'${formula.replace("'", "''")}'"); continue }
+        }
+        out.push(line.clone())
+    }
+    std.text.join(out, "\n")
+}
+
+struct FlowReader { path: str, ids: std.Set<str>, acts: Vec<Act> = [], loops: Vec<u64> = [] }
+
+fn FlowReader.bad(r: FlowReader, why: str) -> BadFile { BadFile { path: r.path.clone(), why: why.clone() } }
+
+/// Reads a workflow. A file with settings, actions or formulas that this library doesn't know is refused.
+pub fn parse_flow(text: str, path: str) -> Flow needs { std.sys.Env } fails { BadFile } {
+    let yaml = read_yaml(with_quoted_formulas(text), path)?
+    let top = yaml.as_value(yaml.top()?)
+    let r = FlowReader { path: path.clone(), ids: std.Set.new() }
+    r.only(top, "", ["kind", "name", "description", "maxTurns", "inputs", "outputs", "trigger", "actions", "metadata"])?
+    if !(word_at(top, "kind") is "" | "Workflow") && std.text.ascii_lower_str(word_at(top, "kind")) != "workflow" { fail r.bad("kind has to be Workflow") }
+    let trigger = part_of(top, "trigger")
+    if !trigger.is_null() { r.only(trigger, " of the trigger", ["kind", "id", "actions", "displayName", "type"])? }
+    let actions = if trigger.is_null() { part_of(top, "actions") } else { part_of(trigger, "actions") }
+    if items_in(actions).is_empty() { fail r.bad("it has no actions") }
+    r.lay_out(actions)?
+    r.acts.push(Act { id: "", kind: "endworkflow" })
+    for i in 0..r.acts.len() {
+        if r.acts[i].kind != "gotoaction" { continue }
+        let target = word_at(r.acts[i].body, "actionId")
+        let .Some(at) = r.acts.find_index({ a => a.id == target }) else { fail r.bad("there is no action $target to go to") }
+        r.acts[i].to = at
+        r.acts[i].kind = "jump"
+    }
+    let name = if word_at(top, "name").is_empty() { word_at(trigger, "id") } else { word_at(top, "name") }
+    let flow = Flow { name, about: word_at(top, "description"), acts: r.acts.clone(), inputs: r.inputs_in(part_of(top, "inputs"))? }
+    let most = part_of(top, "maxTurns")
+    if !most.is_null() {
+        flow.most_acts = most.as_u64() ?? 0
+        if flow.most_acts == 0 { fail r.bad("maxTurns has to be a number above zero") }
+    }
+    let names: Vec<str> = []
+    for a in flow.acts { env_in(a.body, mut names) }
+    for n in names {
+        let .Some(value) = std.sys.Env.var(n) else { fail r.bad("$n isn't set in the environment") }
+        flow.env = with_part(flow.env, [n.clone()], text_value(value))
+    }
+    flow
+}
+
+/// Every workflow in a folder's `.yaml` files, by file name.
+pub fn flows_in(folder: str) -> Vec<Flow> needs { std.sys.Env, std.sys.Fs } fails { BadFile } {
+    let all: Vec<Flow> = []
+    for name in names_in(folder)? {
+        if !name.ends_with(".yaml") && !name.ends_with(".yml") { continue }
+        let path = std.path.join(folder, name)
+        let flow = parse_flow(read_text(path)?, path)?
+        if all.any({ f => f.name == flow.name }) { fail BadFile { path, why: "there is another workflow called ${flow.name}" } }
+        all.push(flow)
+    }
+    all
+}
+
+/// The names of all agents that the workflow calls by a fixed name, so that a program can check that it has them.
+pub fn Flow.agents(f: Flow) -> Vec<str> {
+    let all: Vec<str> = []
+    for a in f.acts {
+        if a.kind != "invokeazureagent" { continue }
+        let name = agent_setting(a.body)
+        if !name.is_empty() && !name.starts_with("=") && !all.contains(name) { all.push(name) }
+    }
+    all
+}
+
+/// The names of all tools that the workflow uses by a fixed name.
+pub fn Flow.tools(f: Flow) -> Vec<str> {
+    let all: Vec<str> = []
+    for a in f.acts {
+        let name = if a.kind == "invokefunctiontool" { word_at(a.body, "functionName") } else { "" }
+        if !name.is_empty() && !name.starts_with("=") && !name.contains("{") && !all.contains(name) { all.push(name) }
+    }
+    all
+}
+
+/// The name of the agent as the file has it, which may be a formula.
+fn agent_setting(body: std.json.Value) -> str {
+    let given = part_of(body, "agent")
+    if given is .Object { .. } { words(part_of(given, "name")) } else if given.is_null() { words(part_of(body, "agentName")) } else { words(given) }
+}
+
+fn word_at(v: std.json.Value, key: str) -> str { let found = part_of(v, key); if found is .Str { value } { value.clone() } else { "" } }
+
+/// A setting as JSON. Words without quotes are numbers or true and false where they look like it.
+fn Reader.as_value(r: Reader, id: yaml.NodeId) -> std.json.Value {
+    let at = r.doc.resolve(id) ?? id
+    match r.doc.kind(at) {
+        .Map => {
+            let keys = r.keys(at)
+            let values: Vec<std.json.Value> = []
+            for i in 0..keys.len() { values.push(if r.doc.at(at, i * 2 + 1) is .Some(v) { r.as_value(v) } else { .Null }) }
+            // `activity: {Local.Name}` is meant as text, though YAML has it as a list of settings.
+            if keys.len() == 1 && values[0].is_null() && r.doc.is_flow(at) { return text_value("{${keys[0]}}") }
+            object_of(keys, values)
+        }
+        .Seq => {
+            let all: Vec<std.json.Value> = []
+            for i in 0..r.doc.child_count(at) { if r.doc.at(at, i) is .Some(child) { all.push(r.as_value(child)) } }
+            list_of(all)
+        }
+        .Scalar => {
+            if r.doc.scalar_style(at) is .Plain {
+                if r.doc.is_null(at) { return .Null }
+                if r.doc.as_bool(at) is .Some(b) { return yes(b) }
+                if r.doc.as_f64(at) is .Some(n) { return number_value(n) }
+            }
+            text_value(r.doc.as_str(at) ?? "")
+        }
+        _ => .Null
+    }
+}
+
+fn keys_of(v: std.json.Value) -> Vec<str> {
+    let all: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { all.push(keys[i].clone()) } }
+    all
+}
+
+fn FlowReader.only(r: FlowReader, v: std.json.Value, place: str, known: Vec<str>) fails { BadFile } {
+    if !v.is_object() { fail r.bad("something$place has to be a list of settings") }
+    for key in keys_of(v) { if !known.any({ k => std.text.ascii_lower_str(k) == std.text.ascii_lower_str(key) }) { fail r.bad("$key$place isn't supported") } }
+}
+
+fn FlowReader.inputs_in(r: FlowReader, v: std.json.Value) -> Vec<FlowInput> fails { BadFile } {
+    let all: Vec<FlowInput> = []
+    for name in keys_of(v) {
+        let one = part_of(v, name)
+        if one.is_object() { r.only(one, " of an input", ["type", "description", "default", "required", "displayName"])? }
+        all.push(FlowInput { name: name.clone(), kind: if one.is_object() { word_at(one, "type") } else { words(one) }, otherwise: part_of(one, "default") })
+    }
+    all
+}
+
+/// The variables of the environment that formulas in `v` use.
+fn env_in(v: std.json.Value, mut names: Vec<str>) {
+    match v {
+        .Object { .. } => for k in keys_of(v) { env_in(part_of(v, k), mut names) }
+        .List { .. } => for x in items_in(v) { env_in(x, mut names) }
+        .Str { value } => {
+            let f: Result<Formula, BadFormula> = if value.starts_with("=") { try read_formula(value[1..value.len()].clone()) } else { .Ok(read_template(value)) }
+            if f is .Ok(read) { env_of(read, mut names) }
+        }
+        _ => {}
+    }
+}
+
+fn env_of(f: Formula, mut names: Vec<str>) {
+    if f.op == "field" && f.parts[0].op == "name" && scope_named(f.parts[0].word) == "Env" && !names.contains(f.word) { names.push(f.word.clone()) }
+    for p in f.parts { env_of(p, mut names) }
+}
+
+/// Makes sure that every formula in a setting can be read.
+fn FlowReader.check(r: FlowReader, v: std.json.Value, id: str) fails { BadFile } {
+    match v {
+        .Object { .. } => for k in keys_of(v) { r.check(part_of(v, k), id)? }
+        .List { .. } => for x in items_in(v) { r.check(x, id)? }
+        .Str { value } => if value.starts_with("=") {
+            let _ = read_formula(value[1..value.len()].clone()) catch { BadFormula { why } => fail r.bad("the formula \"${shortened(value)}\" of $id can't be read: $why") }
+        }
+        _ => {}
+    }
+}
+
+/// Puts the actions one after the other, with those inside others between the jumps that skip or repeat them.
+fn FlowReader.lay_out(mut r: FlowReader, actions: std.json.Value) fails { BadFile } {
+    if !(actions is .Null | .List { .. }) { fail r.bad("actions have to be a list") }
+    for a in items_in(actions) {
+        let named = word_at(a, "kind")
+        let kind = std.text.ascii_lower_str(named)
+        let .Some(at) = ACTIONS.find_index({ k => k.0 == kind }) else { fail r.bad("actions of the kind \"$named\" aren't supported") }
+        let id = if word_at(a, "id").is_empty() { "${named}_${r.acts.len() + 1}" } else { word_at(a, "id") }
+        if !r.ids.insert(id.clone()) { fail r.bad("there are two actions called $id") }
+        if r.acts.len() > MOST_ACTS { fail r.bad("it has too many actions") }
+        r.check_settings(a, id, ACTIONS[at].1)?
+        match kind {
+            "if" => {
+                r.check(part_of(a, "condition"), id)?
+                let then = if part_of(a, "then").is_null() { part_of(a, "actions") } else { part_of(a, "then") }
+                let other = if part_of(a, "else").is_null() { part_of(a, "elseActions") } else { part_of(a, "else") }
+                r.branch(id, part_of(a, "condition"), then)?
+                let end = r.acts.len() - 1
+                r.lay_out(other)?
+                r.acts[end].to = r.acts.len()
+            }
+            "conditiongroup" => {
+                let ends: Vec<u64> = []
+                r.acts.push(Act { id: id.clone(), kind: "nothing" })
+                for c in items_in(part_of(a, "conditions")) {
+                    r.only(c, " of a condition in $id", ["condition", "id", "actions", "displayName"])?
+                    let own = if word_at(c, "id").is_empty() { "$id/${ends.len() + 1}" } else { word_at(c, "id") }
+                    if !r.ids.insert(own.clone()) { fail r.bad("there are two actions called $own") }
+                    if part_of(c, "condition").is_null() { fail r.bad("a condition of $id says nothing") }
+                    r.check(part_of(c, "condition"), own)?
+                    r.branch(own, part_of(c, "condition"), part_of(c, "actions"))?
+                    ends.push(r.acts.len() - 1)
+                }
+                r.lay_out(part_of(a, "elseActions"))?
+                for e in ends { r.acts[e].to = r.acts.len() }
+            }
+            "foreach" => {
+                let settings = without(a, "actions")
+                r.check(settings, id)?
+                if part_of(a, "items").is_null() && part_of(a, "source").is_null() { fail r.bad("$id doesn't say what to go through") }
+                r.acts.push(Act { id, kind: "begin loop", body: settings.clone() })
+                let round = r.acts.len()
+                r.acts.push(Act { id: "", kind: "next round", body: settings })
+                r.loops.push(round)
+                r.lay_out(part_of(a, "actions"))?
+                r.loops.pop() catch { NotFound { .. } => 0 }
+                r.acts.push(Act { id: "", kind: "jump", to: round })
+                r.acts[round].to = r.acts.len()
+            }
+            "breakloop" | "continueloop" => {
+                if r.loops.is_empty() { fail r.bad("$id isn't in a loop") }
+                r.acts.push(Act { id, kind: if kind == "breakloop" { "leave loop" } else { "jump" }, to: r.loops[r.loops.len() - 1] })
+            }
+            _ => {
+                r.check(a, id)?
+                r.check_inside(a, id, kind)?
+                r.acts.push(Act { id, kind, body: a.clone() })
+            }
+        }
+    }
+}
+
+/// A block that is skipped unless the condition holds. The jump at its end still has to be told where to.
+fn FlowReader.branch(mut r: FlowReader, id: str, condition: std.json.Value, actions: std.json.Value) fails { BadFile } {
+    let from = r.acts.len()
+    r.acts.push(Act { id: id.clone(), kind: "branch", body: condition.clone() })
+    r.lay_out(actions)?
+    r.acts.push(Act { id: "", kind: "jump" })
+    r.acts[from].to = r.acts.len()
+}
+
+/// The same for the settings inside others.
+fn FlowReader.check_inside(r: FlowReader, a: std.json.Value, id: str, kind: str) fails { BadFile } {
+    let of_output = if kind == "invokeazureagent" { "messages response responseObject property result autoSend" } else if kind.starts_with("invoke") { "messages result autoSend" } else { "property" }
+    for (key, known) in [("agent", "name version"), ("input", "arguments messages externalLoop"), ("output", of_output)] {
+        let given = part_of(a, key)
+        if given.is_object() { r.only(given, " in $key of $id", known.split(" "))? }
+    }
+    let again = part_of(part_of(a, "input"), "externalLoop")
+    if !again.is_null() { r.only(again, " in externalLoop of $id", ["when", "maxIterations"])? }
+    for key in ["messages", "response", "responseObject", "property", "result"] {
+        let target = part_of(part_of(a, "output"), key)
+        if !target.is_null() && path_of(words(target)).is_empty() { fail r.bad("$key in output of $id isn't the name of a variable") }
+    }
+    if kind == "setmultiplevariables" {
+        for one in items_in(part_of(a, "assignments")) {
+            r.only(one, " of an assignment in $id", ["variable", "path", "value"])?
+            if path_of(target_of(one)).is_empty() { fail r.bad("an assignment in $id has no variable") }
+        }
+    }
+}
+
+fn target_of(v: std.json.Value) -> str { if word_at(v, "variable").is_empty() { word_at(v, "path") } else { word_at(v, "variable") } }
+
+fn without(v: std.json.Value, key: str) -> std.json.Value {
+    let kept = keys_of(v).filter({ k => k != key })
+    let values: Vec<std.json.Value> = []
+    for k in kept { values.push(part_of(v, k)) }
+    object_of(kept, values)
+}
+
+fn FlowReader.check_settings(r: FlowReader, a: std.json.Value, id: str, rules: str) fails { BadFile } {
+    let known: Vec<str> = ["kind", "id", "displayName", "description"]
+    for rule in rules.split(" ") {
+        if rule.is_empty() { continue }
+        let name = rule.replace(">", "").replace("!", "")
+        known.push(name.clone())
+        let given = part_of(a, name)
+        if rule.ends_with("!") && given.is_null() { fail r.bad("$id has no $name") }
+        if rule.starts_with(">") && !given.is_null() && (!given.is_str() || path_of(words(given)).is_empty()) { fail r.bad("$name of $id isn't the name of a variable") }
+    }
+    r.only(a, " of $id", known)?
+}
+
+/// The scope and the names that lead to a variable, such as `Local.Order.Total`. Empty if it isn't one.
+fn path_of(variable: str) -> Vec<str> {
+    let name = if variable.starts_with("=") { variable[1..variable.len()].trim().clone() } else { variable.trim().clone() }
+    let all: Vec<str> = []
+    for piece in name.split(".") {
+        if piece.is_empty() || piece.contains(" ") { return [] }
+        all.push(piece.clone())
+    }
+    if all.len() == 1 { return ["Local", all[0].clone()] }
+    let scope = scope_named(all[0])
+    if scope == "Env" || scope == "inputs" { return [] }
+    if !scope.is_empty() { all[0] = scope; return all }
+    let inside: Vec<str> = ["Local"]
+    for name in all { inside.push(name.clone()) }
+    inside
+}
