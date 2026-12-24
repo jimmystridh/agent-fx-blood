@@ -107,6 +107,11 @@ fn ask_program(mut r: Running, a: Ask, id: u64, modern: bool, limit_ms: u64, nam
 
 struct Posted { answer: Option<Answer>, session: str = "", session_ended: bool = false }
 
+/// What to say when a request may have been carried out, although there's no answer.
+fn Ask.doubt(a: Ask) -> str { if a.method == "tools/call" { " It isn't known whether the call took effect." } else { "" } }
+
+fn was_sent(kind: http.RequestError) -> bool { !(kind is .Connect { .. } || kind is .Dns { .. } || kind is .InvalidUrl { .. } || kind is .InvalidHeader { .. } || kind is .Insecure) }
+
 /// Sends one request. An empty `answer` means that the server accepted it without answering.
 fn post(url: str, p: Passage, a: Ask, limit_ms: u64, name: str, own_headers: Vec<(str, str)>) -> Posted
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.ToolError }
@@ -134,7 +139,7 @@ fn post(url: str, p: Passage, a: Ask, limit_ms: u64, name: str, own_headers: Vec
                         return Posted { answer: .Some(answer.clone()), session }
                     }
                 }
-                fail agent.ToolError { why: "The $name server stopped before it had answered. It isn't known whether the call took effect." }
+                fail agent.ToolError { why: "The $name server stopped before it had answered.${a.doubt()}" }
             }
             let text = s.read_all_text()?
             if (try std.json.Value.parse(text)) is .Ok(message) {
@@ -143,11 +148,12 @@ fn post(url: str, p: Passage, a: Ask, limit_ms: u64, name: str, own_headers: Vec
             }
             if s.status() == 404 && !p.session.is_empty() { return Posted { answer: .None, session_ended: true } }
             if s.status() == 401 || s.status() == 403 { fail agent.ToolError { why: "The $name server refused our sign-in." } }
-            if !s.is_ok() { fail agent.ToolError { why: "The $name server answered with status ${s.status()}." } }
+            if !s.is_ok() { fail agent.ToolError { why: "The $name server answered with status ${s.status()}.${if s.status() >= 500 { a.doubt() } else { "" }}" } }
             Posted { answer: .None, session }
         } catch {
             agent.ToolError { why } => fail agent.ToolError { why }
-            _ => fail agent.ToolError { why: "The $name server can't be reached, or took more than ${limit_ms / 1000} seconds." }
+            http.ClientError.Request { kind, .. } if !was_sent(kind) => fail agent.ToolError { why: "The $name server can't be reached." }
+            _ => fail agent.ToolError { why: "The $name server can't be reached, or took more than ${limit_ms / 1000} seconds.${a.doubt()}" }
         }
     }
 }
@@ -171,7 +177,7 @@ fn send(mut l: Link, server: Server, a: Ask, limit_ms: u64) -> Answer
         let got = post(url, p, a, limit_ms, server.name, server.headers)?
         // Some servers name a session even when they refuse a request. Only this one starts one.
         if a.method == "initialize" { l.session = got.session.clone() } else if got.session_ended { l.ready = false; l.session = "" }
-        return got.answer ?? .Refused { code: 0, message: "The ${server.name} server gave no answer." }
+        return got.answer ?? .Refused { code: 0, message: "The ${server.name} server gave no answer.${a.doubt()}" }
     }
     let taken = l.running.take()
     match move taken {

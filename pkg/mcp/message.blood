@@ -28,6 +28,9 @@ struct Tool {
     schema: str
     read_only: bool
     mirrored: Vec<Mirrored> = []
+    returns: str = ""
+    /// Its results are in the only field of an object, `result`. Python's SDK does that to what isn't an object.
+    wraps: bool = false
 }
 
 /// An argument that the server wants repeated in an HTTP header.
@@ -91,7 +94,15 @@ fn read_tool(v: std.json.Value, server: str) -> Option<Tool> {
     // A server that marks an argument in a place where it can't be found has a faulty tool.
     if text.split("\"$MIRROR_MARK\":").len() - 1 != mirrored.len() { return .None }
     let read_only = if v.get_view("annotations") is .Some(a) && a.get_view("readOnlyHint") is .Some(r) { r.as_bool() ?? false } else { false }
-    .Some(Tool { offered: offered_name(server, name), name, description: text_at(v, "description"), schema: text, read_only, mirrored })
+    let promised = if v.get_view("outputSchema") is .Some(r) { r.to_owned() } else { std.json.Value.Null }
+    let within = wrapped_schema(promised)
+    let returns = if within is .Some(r) { r.encode() } else if promised.is_object() { promised.encode() } else { "" }
+    .Some(Tool { offered: offered_name(server, name), name, description: text_at(v, "description"), schema: text, read_only, mirrored, returns, wraps: within.is_some() })
+}
+
+fn wrapped_schema(promised: std.json.Value) -> Option<std.json.Value> {
+    if promised.get_view("properties") is .Some(fields) && fields.len() == 1 && fields.get_view("result") is .Some(r) { return .Some(r.to_owned()) }
+    .None
 }
 
 fn read_prompt(v: std.json.Value, server: str) -> Option<Tool> {
@@ -263,29 +274,36 @@ fn cut(text: str, max_bytes: u64) -> str {
 }
 
 /// What the model gets to read from a result.
-fn result_text(kind: Kind, result: std.json.Value, max_bytes: u64) -> str fails { agent.ToolError } {
+fn result_text(kind: Kind, result: std.json.Value, max_bytes: u64, wraps: bool = false) -> str fails { agent.ToolError } {
     if text_at(result, "resultType") == "input_required" { fail agent.ToolError { why: "This tool wants to ask the user something, which isn't supported here." } }
     let text = match kind {
         .Prompt => prompt_text(result)
         .ReadResource => resource_text(result)
-        _ => return tool_text(result, max_bytes)?
+        _ => return tool_text(result, max_bytes, wraps)?
     }
     if text.is_empty() { "(empty)" } else { cut(text, max_bytes) }
 }
 
-fn tool_text(result: std.json.Value, max_bytes: u64) -> str fails { agent.ToolError } {
+fn tool_text(result: std.json.Value, max_bytes: u64, wraps: bool) -> str fails { agent.ToolError } {
     let shown: Vec<str> = []
+    let is_all_text = true
     if result.get_view("content") is .Some(content) {
         for i in 0..content.len() {
             if content.at_view(i) is .Some(c) {
+                if text_at(c.to_owned(), "type") != "text" { is_all_text = false }
                 let text = shown_content(c.to_owned())
                 if !text.is_empty() { shown.push(text) }
             }
         }
     }
-    if shown.is_empty() && result.get_view("structuredContent") is .Some(s) { shown.push(s.to_owned().encode()) }
-    let text = if shown.is_empty() { "(no output)" } else { cut(std.text.join(shown, "\n"), max_bytes) }
+    let text = std.text.join(shown, "\n")
     let failed = if result.get_view("isError") is .Some(e) { e.as_bool() ?? false } else { false }
+    if result.get_view("structuredContent") is .Some(s) && !s.is_null() {
+        // The text of a list has its items one after another, which isn't JSON.
+        if wraps && !failed && is_all_text && s.get_view("result") is .Some(value) { text = match value { .Str { value: said } => said.clone(), .Null => "", _ => value.to_owned().encode() } }
+        else if text.is_empty() { text = s.to_owned().encode() }
+    }
+    text = if text.is_empty() { "(no output)" } else { cut(text, max_bytes) }
     if failed { fail agent.ToolError { why: text } }
     text
 }

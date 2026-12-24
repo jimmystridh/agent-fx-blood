@@ -43,7 +43,7 @@ pub layer agent.Toolbox.Mcp(server: Server): agent.Toolbox
     fn specs() -> Vec<agent.ToolSpec> {
         let specs = agent.Toolbox.specs()
         for t in std.sync.Shared.with_mutex(link, { mut l => tools_of(mut l, server) }) {
-            specs.push(agent.ToolSpec { name: t.offered.clone(), description: t.description.clone(), schema: t.schema.clone(), safe_to_retry: t.read_only, needs_approval: server.approval.covers(t.name, t.read_only) })
+            specs.push(agent.ToolSpec { name: t.offered.clone(), description: t.description.clone(), schema: t.schema.clone(), safe_to_retry: t.read_only, needs_approval: server.approval.covers(t.name, t.read_only), returns: t.returns.clone() })
         }
         specs
     }
@@ -64,7 +64,7 @@ pub layer agent.Toolbox.Mcp(server: Server): agent.Toolbox
             .Address { url } => try call_address(link, server, url, request)
         }
         match answer {
-            .Ok(.Result { value }) => result_text(kind, value, server.max_result_bytes)?
+            .Ok(.Result { value }) => result_text(kind, value, server.max_result_bytes, tools[at].wraps)?
             .Ok(.Refused { message, .. }) => fail agent.ToolError { why: message.clone() }
             .Err(e) => fail e.clone()
         }
@@ -82,7 +82,7 @@ fn call_address(link: std.sync.Shared<std.sync.Mutex<Link>>, server: Server, url
         if !got.session_ended { break }
         std.sync.Shared.with_mutex(link, { mut l => if l.session == passage.session { l.ready = false; l.session = "" } })
     }
-    fail agent.ToolError { why: "The ${server.name} server gave no answer." }
+    fail agent.ToolError { why: "The ${server.name} server gave no answer.${request.doubt()}" }
 }
 
 /// Connects to a server for a single call of one of its tools, by the server's own name for it.
@@ -95,7 +95,7 @@ pub fn call_once(server: Server, tool: str, args: str) -> str
     let tools = std.sync.Shared.with_mutex(link, { mut l => tools_of(mut l, server) })
     let .Some(at) = tools.find_index({ t => t.name == tool && t.kind == .Tool }) else { fail agent.ToolError { why: "${server.name} has no tool called $tool, or can't be reached." } }
     match call_address(link, server, url, request_for(tools[at], args)?)? {
-        .Result { value } => result_text(tools[at].kind, value, server.max_result_bytes)?
+        .Result { value } => result_text(tools[at].kind, value, server.max_result_bytes, tools[at].wraps)?
         .Refused { message, .. } => fail agent.ToolError { why: message.clone() }
     }
 }

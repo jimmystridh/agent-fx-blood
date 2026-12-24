@@ -13,6 +13,7 @@ TOOLS = [
     {"name": "huge", "description": "Says too much.", "inputSchema": {"type": "object"}},
     {"name": "mixed", "description": "All kinds of content.", "inputSchema": {"type": "object"}},
     {"name": "structured", "description": "Only structured content.", "inputSchema": {"type": "object"}},
+    {"name": "twice", "description": "The same as text, and more.", "inputSchema": {"type": "object"}, "outputSchema": {"type": "object", "properties": {"n": {"type": ["integer", "null"]}}}},
     {"name": "asks", "description": "Wants input.", "inputSchema": {"type": "object"}},
     {"name": "region", "description": "Mirrors arguments.", "inputSchema": {"type": "object", "properties": {"where": {"type": "string", "x-mcp-header": "Region"}, "deep": {"type": "object", "properties": {"n": {"type": "integer", "x-mcp-header": "N"}}}}}},
     {"name": "faulty", "description": "Marks an argument where it can't be.", "inputSchema": {"type": "object", "properties": {"list": {"type": "array", "items": {"type": "string", "x-mcp-header": "No"}}}}},
@@ -27,6 +28,7 @@ def answer(method, params):
     if name == "huge": return {"content": [{"type": "text", "text": "å" * 60000}]}
     if name == "mixed": return {"content": [{"type": "text", "text": "a"}, {"type": "image", "data": "AA==", "mimeType": "image/png"}, {"type": "resource_link", "uri": "x:y", "name": "Y"}, {"type": "resource", "resource": {"uri": "x:z", "text": "inside"}}, {"type": "resource", "resource": {"uri": "x:b", "blob": "AA=="}}]}
     if name == "structured": return {"content": [], "structuredContent": {"n": 1}}
+    if name == "twice": return {"content": [{"type": "text", "text": '{"n": 1}'}, {"type": "text", "text": "Session: 5"}], "structuredContent": {"n": 1}}
     if name == "asks": return {"resultType": "input_required", "inputRequests": {}}
     return {"content": [{"type": "text", "text": "fine"}], "resultType": "complete"}
 

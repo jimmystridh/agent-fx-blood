@@ -117,13 +117,13 @@ def noted(path): return [json.loads(l) for l in path.read_text().splitlines()]
 
 def odd_program():
     path = FOLDER / "odd.notes"
-    results, tools, end, err = run("odd", [["tried_log_noise", {}], ["tried_huge", {}], ["tried_mixed", {}], ["tried_structured", {}], ["tried_asks", {}]], command=odd("stdio", str(path)))
+    results, tools, end, err = run("odd", [["tried_log_noise", {}], ["tried_huge", {}], ["tried_mixed", {}], ["tried_structured", {}], ["tried_asks", {}], ["tried_twice", {}]], command=odd("stdio", str(path)))
     assert end == "Finished", (end, err)
-    assert set(tools) == {f"tried_{n}" for n in ("log_noise", "hang", "die", "huge", "mixed", "structured", "asks", "region")}, set(tools)
+    assert set(tools) == {f"tried_{n}" for n in ("log_noise", "hang", "die", "huge", "mixed", "structured", "twice", "asks", "region")}, set(tools)
     assert results[0] == ("fine", False), results[0]
     assert results[1][0].startswith("å" * 25000 + "\n[Cut here: the first 50000 of 120000 bytes"), results[1][0][-200:]
     assert results[2] == ("a\n[image, not shown]\n[Y](x:y)\ninside\n[file x:b, not shown]", False), results[2]
-    assert results[3] == ('{"n":1}', False) and results[4][1] and "ask the user" in results[4][0], results[3:]
+    assert results[3] == ('{"n":1}', False) and results[4][1] and "ask the user" in results[4][0] and results[5] == ('{"n": 1}\nSession: 5', False), results[3:]
     seen = noted(path)
     replies = [m[1] for m in seen if isinstance(m[1:] and m[1], dict)]
     assert {"jsonrpc": "2.0", "id": "p1", "result": {}} in replies and any(r.get("id") == 7 and r["error"]["code"] == -32601 for r in replies), replies
@@ -154,7 +154,7 @@ def tools_are_remembered_between_runs():
     run("kept", [], command=odd("stdio", str(path)), cache_folder=folder)
     asked = len(noted(path))
     _, tools, end, _ = run("kept", [], command=odd("stdio", str(path)), cache_folder=folder)
-    assert end == "Finished" and len(tools) == 8 and len(noted(path)) == asked, noted(path)[asked:]
+    assert end == "Finished" and len(tools) == 9 and len(noted(path)) == asked, noted(path)[asked:]
 
 def a_server_that_was_updated_is_still_understood():
     port, folder = free_port(), str(FOLDER / "updated")

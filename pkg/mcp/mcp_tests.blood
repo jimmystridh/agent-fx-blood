@@ -64,6 +64,31 @@ test "prompts and resources are shown as text" {
     assert shown(.ReadResource, r#"{"contents":[{"uri":"a:1","text":"one"},{"uri":"a:2","blob":"AA=="}]}"#)? == "one\n[file a:2, not shown]"
 }
 
+/// A result of a tool whose server says, or doesn't, that it wraps what isn't an object.
+fn of_tool(json: str, wraps: bool) -> str fails { std.json.Bad } {
+    let v = std.json.Value.parse(json)?
+    let got = try agent.mcp.result_text(.Tool, v, 1000, wraps)
+    match got { .Ok(text) => text.clone(), .Err(e) => "!${e.why}" }
+}
+
+test "structured results come in where the text says less, and never hide it" {
+    assert of_tool(r#"{"content":[],"structuredContent":{"n":1}}"#, false)? == "{\"n\":1}"
+    assert of_tool(r#"{"content":[{"type":"text","text":"[Guide](https://x.test)\nRun it."}],"structuredContent":{"n":1}}"#, false)? == "[Guide](https://x.test)\nRun it."
+    assert of_tool(r#"{"content":[{"type":"text","text":"{\"n\":1}"},{"type":"text","text":"Only the first 100."}],"structuredContent":{"n":1}}"#, false)? == "{\"n\":1}\nOnly the first 100."
+    assert of_tool(r#"{"isError":true,"content":[{"type":"text","text":"[E42] Locked by Ada"}],"structuredContent":{"result":null}}"#, true)? == "![E42] Locked by Ada"
+}
+
+test "what Python's SDK wraps is unwrapped" {
+    let .Some(t) = agent.mcp.read_tool(std.json.Value.parse(r#"{"name":"look","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"],"title":"lookOutput"}}"#)?, "x") else { assert false; return }
+    assert t.wraps && t.returns == r#"{"type":"array","items":{"type":"string"}}"#
+    assert of_tool(r#"{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}],"structuredContent":{"result":["a","b"]}}"#, true)? == "[\"a\",\"b\"]"
+    assert of_tool(r#"{"content":[{"type":"text","text":"It is Ada"}],"structuredContent":{"result":"It is Ada"}}"#, true)? == "It is Ada"
+    assert of_tool(r#"{"content":[],"structuredContent":{"result":[]}}"#, true)? == "[]" && of_tool(r#"{"content":[],"structuredContent":{"result":null}}"#, true)? == "(no output)"
+    assert of_tool(r#"{"content":[{"type":"image","data":"AA"},{"type":"text","text":"Up 5%"}],"structuredContent":{"result":7}}"#, true)? == "[image, not shown]\nUp 5%"
+    let .Some(own) = agent.mcp.read_tool(std.json.Value.parse(r#"{"name":"look","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"result":{"type":"string"},"n":{"type":"integer"}}}}"#)?, "x") else { assert false; return }
+    assert !own.wraps && own.returns.contains("\"n\"")
+}
+
 test "resources are listed with their addresses" {
     let note = std.json.Value.parse(r#"{"uri":"note://1","name":"one","description":"First\nnote"}"#)?
     assert agent.mcp.resource_line(note, "") == .Some("note://1 – one: First note") && agent.mcp.resource_line(note, "FIRST") is .Some(_) && agent.mcp.resource_line(note, "second") is .None
