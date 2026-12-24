@@ -584,7 +584,7 @@ def the_next_question_knows_what_was_done_before_a_stop(s):
             seen.append(e)
             if calls and len(called(seen)) == calls or e["type"] == "tool.started" and agent == "trouble": break
         assert s.call("DELETE", f"/v1/runs/{run}")[0] == 202 and outcome(list(stream))["status"] == "cancelled"
-        after = f"say after {run}"; s.ask(after, session, agent=agent)
+        after = f"say what was done {run}"; s.ask(after, session, agent=agent)
         return conversation(after)
     note = FOLDER / f"{uuid.uuid4()}"
     question, asked_for, told, _ = stopped(program("for i in range(9):", f"    note('{note}', str(i), i * 2000)"), "programmer", 3)
@@ -980,8 +980,8 @@ def thoughts_code_and_pictures_are_shown_and_saved(s, database):
     assert "the user was shown a picture" in seen and "plt.show()" in seen and seen.endswith("repeat"), seen
     huge = [p for e in s.ask("huge", session, agent="artist") if e["type"] == "message" for p in e["data"]["parts"]]
     assert any("Code" in p for p in huge) and not any("File" in p for p in huge), str(huge)[:600]
-    after = [e["data"]["parts"] for e in s.ask("say after", session) if e["type"] == "message"]
-    assert after and "drawn with this code" in json.dumps(conversation("say after")), conversation("say after")
+    after = [e["data"]["parts"] for e in s.ask("say after the chart", session) if e["type"] == "message"]
+    assert after and "drawn with this code" in json.dumps(conversation("say after the chart")), conversation("say after the chart")
     assert s.call("DELETE", f"/v1/sessions/{session}")[0] == 204 and psql(f"SELECT count(*) FROM files WHERE id = '{picture['id']}'", database) == "0"
 
 def recordings_reach_the_model(s):
@@ -1221,9 +1221,9 @@ def long_conversations_are_shortened_once(s):
     assert "history.shortened" in kinds(es) and text(es) == "final ", kinds(es)
     sent = conversation("say final")
     assert "summary of " in sent[0]["content"] and [m["role"] for m in sent] == ["user", "assistant", "user"], sent
-    es = s.ask("say after", session, agent="trouble")
-    sent = conversation("say after")
-    assert "summary of " in sent[0]["content"] and [m["content"] for m in sent[-3:]] == ["say final", "final ", "say after"], sent
+    es = s.ask("say after all that", session, agent="trouble")
+    sent = conversation("say after all that")
+    assert "summary of " in sent[0]["content"] and [m["content"] for m in sent[-3:]] == ["say final", "final ", "say after all that"], sent
     shown = s.call("GET", f"/v1/sessions/{session}/runs")[1]["runs"]
     assert len(shown) == 5 and "answer0" in json.dumps(shown[0])
 
