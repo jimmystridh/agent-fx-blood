@@ -13,7 +13,11 @@ fn Reply.is_ok(r: Reply) -> bool { r.status >= 200 && r.status < 300 }
 
 fn Reply.value(r: Reply) -> std.json.Value fails { Error } { std.json.Value.parse(r.text) catch { _ => fail .Refused { why: "the database's answer isn't JSON" } } }
 
-fn Reply.refused(r: Reply) -> Error { .Refused { why: "the database answered ${r.status}: ${r.text[0..r.text.floor_char_boundary(std.num.min(r.text.len(), 400))]}" } }
+/// The database or a proxy before it may have failed only for now.
+fn Reply.refused(r: Reply) -> Error {
+    let why = "the database answered ${r.status}: ${r.text[0..r.text.floor_char_boundary(std.num.min(r.text.len(), 400))]}"
+    if r.status >= 500 || r.status == 408 { .Unreachable { why } } else { .Refused { why } }
+}
 
 /// A question to a database, or a change to it.
 pub struct Call { method: http.Method = .Post, url: str, headers: Vec<(str, str)>, body: str = "", is_question: bool = false }
@@ -69,9 +73,9 @@ fn header_in(headers: str, name: str) -> str {
 fn whole_number(s: str) -> Option<u64> { let n: Option<u64> = try std.num.parse_u64(s); n }
 
 /// Waits before trying again, longer each time, or fails if that has gone on for too long.
-fn wait_again(since_ms: u64, tries: u64, asked_ms: u64) needs { std.sys.Clock } fails { Error } {
+fn wait_again(since_ms: u64, tries: u64, asked_ms: u64, patience_ms: u64) needs { std.sys.Clock } fails { Error } {
     let wait = std.num.max(asked_ms, std.num.min(50 << std.num.min(tries, 5), 1000))
-    if std.sys.Clock.now() / 1000000 + wait > since_ms + PATIENCE_MS { fail .Busy }
+    if std.sys.Clock.now() / 1000000 + wait > since_ms + patience_ms { fail .Busy }
     std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
 }
 

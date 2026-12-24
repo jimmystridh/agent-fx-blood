@@ -2,8 +2,9 @@ namespace agent.items
 
 /// A container of Cosmos DB for NoSQL. `url` is plain HTTP to a local proxy for the account's address. Without a
 /// `key`, requests are signed in with [[agent.models.Credentials]] for `https://cosmos.azure.com`, and the
-/// container has to be there already.
-pub struct Cosmos { url: str, database: str = "agents", container: str = "items", key: str = "" }
+/// container has to be there already. `throughput` is how many request units a second to order when it is made; 0
+/// leaves that to the account. `patience_ms` is how long to go on when the database has too much to do.
+pub struct Cosmos { url: str, database: str = "agents", container: str = "items", key: str = "", throughput: u64 = 0, patience_ms: u64 = 5000 }
 
 const COSMOS_VERSION: str = "2020-07-15"
 const QUERY_HEADER: str = "x-ms-documentdb-isquery"
@@ -52,8 +53,9 @@ pub fn Cosmos.call(c: Cosmos, method: http.Method, kind: str, link: str, path: s
         // Queries have a type of their own.
         if !body.is_empty() && !all.any({ h => h.0 == "Content-Type" }) { all.push(("Content-Type", "application/json")) }
         let reply = Wire.send(Call { method, url: "${c.url}/$path", headers: all, body: body.clone(), is_question })?
-        if reply.status != 429 && reply.status != 449 && reply.status != 503 { return reply }
-        wait_again(since, tries, reply.wait_ms)?
+        // After 503 a change may have been made, so only a question is asked again.
+        if reply.status != 429 && reply.status != 449 && !(reply.status == 503 && is_question) { return reply }
+        wait_again(since, tries, reply.wait_ms, c.patience_ms)?
         continue(tries + 1)
     }
 }
@@ -73,7 +75,8 @@ pub fn Cosmos.set_up(c: Cosmos, policy: str) needs { agent.models.Credentials, W
     }
     let database = c.call(.Post, "dbs", "", "dbs", "{\"id\":${json(c.database)}}", [])?
     if !database.is_ok() && database.status != 409 { fail database.refused() }
-    let container = c.call(.Post, "colls", "dbs/${c.database}", "dbs/${c.database}/colls", "{\"id\":${json(c.container)},\"partitionKey\":{\"paths\":[\"/part\"],\"kind\":\"Hash\",\"version\":2}$policy}", [])?
+    let ordered: Vec<(str, str)> = if c.throughput == 0 { [] } else { [("x-ms-offer-throughput", "${c.throughput}")] }
+    let container = c.call(.Post, "colls", "dbs/${c.database}", "dbs/${c.database}/colls", "{\"id\":${json(c.container)},\"partitionKey\":{\"paths\":[\"/part\"],\"kind\":\"Hash\",\"version\":2}$policy}", ordered)?
     if !container.is_ok() && container.status != 409 { fail container.refused() }
 }
 
@@ -151,8 +154,14 @@ fn Cosmos.list(c: Cosmos, of: Range) -> Vec<Item> needs { agent.models.Credentia
     let only = if !of.kinds.is_empty() { " AND ARRAY_CONTAINS(@kinds, c.kind)" } else if of.with_pieces { "" } else { " AND c.kind != '$PIECE'" }
     let values: Vec<(str, str)> = [("@from", json(of.from)), ("@to", json(of.to))]
     if !of.kinds.is_empty() { values.push(("@kinds", "[${std.text.join(kinds, ",")}]")) }
+    let asked = "SELECT ${if of.is_light { COSMOS_LIGHT } else { "*" }} FROM c WHERE c.id >= @from AND c.id < @to$only"
     let found: Vec<Item> = []
-    for d in c.query(of.part, "SELECT ${if of.is_light { COSMOS_LIGHT } else { "*" }} FROM c WHERE c.id >= @from AND c.id < @to$only ORDER BY c.id", values, of.limit)? { found.push(cosmos_item(d)) }
+    let sorted = try c.query(of.part, "$asked ORDER BY c.id", values, of.limit)
+    // Without its SDK, Cosmos DB may refuse to sort.
+    let all = match sorted { .Ok(some) => some.clone(), .Err(.Refused { .. }) => c.query(of.part, asked, values, std.u64.MAX)?, .Err(e) => { fail e.clone() } }
+    for d in all { found.push(cosmos_item(d)) }
+    found.sort_by({ a, b => std.text.cmp(a.id, b.id) })
+    found.truncate(std.num.min(of.limit, found.len()))
     found
 }
 
@@ -178,6 +187,7 @@ pub fn Cosmos.change(c: Cosmos, part: str, operations: Vec<str>) needs { agent.m
         let reply = c.call(.Post, "docs", c.here(), "${c.here()}/docs", "[${std.text.join(operations, ",")}]", [of_part(part), ("x-ms-cosmos-is-batch-request", "True"), ("x-ms-cosmos-batch-atomic", "True"), ("x-ms-cosmos-batch-continue-on-error", "False")])?
         if reply.status == 413 { fail .TooLarge { why: "Cosmos DB doesn't take that much at once" } }
         let is_busy = false
+        if reply.status >= 500 { fail reply.refused() }
         let results = list_of(reply.value()?)
         for at in 0..std.num.min(results.len(), operations.len()) {
             let status = field(results[at], "statusCode").as_u64() ?? 0
@@ -185,10 +195,11 @@ pub fn Cosmos.change(c: Cosmos, part: str, operations: Vec<str>) needs { agent.m
             // 424 is for those that would have worked.
             if status == 409 || status == 412 || (status == 404 && is_about_old) { fail .Clash }
             if status == 413 { fail .TooLarge { why: "Cosmos DB doesn't take that much at once" } }
-            if status == 429 || status == 449 || status == 503 { is_busy = true } else if status >= 400 && status != 424 { fail reply.refused() }
+            if status == 503 { fail .Unreachable { why: "the database isn't available" } }
+            if status == 429 || status == 449 { is_busy = true } else if status >= 400 && status != 424 { fail reply.refused() }
         }
         if !is_busy { if reply.is_ok() { return }; fail reply.refused() }
-        wait_again(since, tries, reply.wait_ms)?
+        wait_again(since, tries, reply.wait_ms, c.patience_ms)?
         continue(tries + 1)
     }
 }

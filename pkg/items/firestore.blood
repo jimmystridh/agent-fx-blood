@@ -14,9 +14,10 @@ pub fn Firestore.ask(f: Firestore, method: str, body: str) -> Reply needs { agen
         let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
         if token is .Some(t) { headers.push(("Authorization", "Bearer $t")) }
         let reply = Wire.send(Call { url: "${f.url}/v1/${f.root()}:$method", headers, body: body.clone(), is_question: method != "commit" })?
-        let is_busy = reply.status == 429 || reply.status == 503 || (reply.status == 409 && reply.text.contains("ABORTED"))
+        // After 503 a change may have been made, so only a question is asked again.
+        let is_busy = reply.status == 429 || (reply.status == 503 && method != "commit") || (reply.status == 409 && reply.text.contains("ABORTED"))
         if !is_busy { return reply }
-        wait_again(since, tries, reply.wait_ms)?
+        wait_again(since, tries, reply.wait_ms, PATIENCE_MS)?
         continue(tries + 1)
     }
 }
@@ -94,6 +95,8 @@ fn Firestore.query(f: Firestore, filters: Vec<str>, by: str, limit: u64, is_ligh
 /// Documents take up to a million bytes each, so this many of them can still be read at once.
 const FIRESTORE_PAGE: u64 = 100
 const FIRESTORE_LIGHT_PAGE: u64 = 1000
+/// The most values that `IN` takes.
+const MOST_VALUES: u64 = 30
 
 fn Firestore.list(f: Firestore, of: Range) -> Vec<Item> needs { agent.models.Credentials, Wire, std.sys.Clock } fails { Error } {
     let found: Vec<Item> = []
@@ -101,10 +104,11 @@ fn Firestore.list(f: Firestore, of: Range) -> Vec<Item> needs { agent.models.Cre
     loop () {
         let page = std.num.min(of.limit - found.len(), if of.is_light { FIRESTORE_LIGHT_PAGE } else { FIRESTORE_PAGE })
         let filters: Vec<str> = [compare("__name__", "GREATER_THAN_OR_EQUAL", "{\"referenceValue\":${json(f.name(of.part, from))}}"), compare("__name__", "LESS_THAN", "{\"referenceValue\":${json(f.name(of.part, of.to))}}")]
-        if !of.kinds.is_empty() {
-            let kinds: Vec<str> = []
-            for k in of.kinds { kinds.push(text_value(k)) }
-            if of.with_pieces { kinds.push(text_value(PIECE)) }
+        let kinds: Vec<str> = []
+        for k in of.kinds { kinds.push(text_value(k)) }
+        if of.with_pieces && !kinds.is_empty() { kinds.push(text_value(PIECE)) }
+        // For more, the others are left out below.
+        if !kinds.is_empty() && kinds.len() <= MOST_VALUES {
             filters.push(compare("kind", "IN", "{\"arrayValue\":{\"values\":[${std.text.join(kinds, ",")}]}}"))
         }
         let got = f.query(filters, "__name__", page, of.is_light)?
@@ -134,7 +138,9 @@ pub fn Firestore.change(f: Firestore, all: Vec<str>) needs { agent.models.Creden
     let reply = f.ask("commit", "{\"writes\":[${std.text.join(all, ",")}]}")?
     if reply.is_ok() { return }
     let why = text_at(field(reply.value()?, "error"), "status")
-    if why == "ALREADY_EXISTS" || why == "FAILED_PRECONDITION" || (why == "NOT_FOUND" && all.any({ w => w.contains("\"currentDocument\"") }) && !reply.text.contains("database")) { fail .Clash }
+    // Firestore says "NOT_FOUND" of a document that is gone, and also if there is no such database.
+    let is_gone = why == "NOT_FOUND" && all.any({ w => w.contains("\"currentDocument\"") }) && !text_at(field(reply.value()?, "error"), "message").starts_with("The database ")
+    if why == "ALREADY_EXISTS" || why == "FAILED_PRECONDITION" || is_gone { fail .Clash }
     if reply.status == 413 { fail .TooLarge { why: "Firestore doesn't take that much at once" } }
     fail reply.refused()
 }

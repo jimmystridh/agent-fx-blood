@@ -62,6 +62,11 @@ fn tried(part: str) -> Vec<str> needs { Items } fails { Error } {
     sweep(under(part, "n:"))?
     let left = Range { part: part.clone(), from: "0", to: "~", with_pieces: true }
     all.push(brief(Items.list(left)?))
+    // More kinds than Firestore looks for at once.
+    Items.commit(part, [.Put { item: made("k:1", "kind-33", "") }, .Put { item: made("k:2", "another", "") }])?
+    let kinds: Vec<str> = []
+    for i in 0..40 { kinds.push("kind-$i") }
+    all.push(brief(Items.list(Range { part: part.clone(), from: "k:", to: "k:~", kinds })?))
     sweep(left)?
     all
 }
@@ -101,6 +106,11 @@ fn emulator(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "
 /// Everybody who has the emulator has this key.
 const EMULATOR_KEY: str = "C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw=="
 
+/// As Cosmos DB may be for whoever doesn't use its SDK: it doesn't sort.
+layer Wire.Unsorted: Wire needs { Wire } {
+    fn send(call: Call) -> Reply fails { Error } { if call.body.contains("ORDER BY") { Reply { status: 400, text: "{\"code\":\"BadRequest\"}" } } else { Wire.send(call)? } }
+}
+
 test "Cosmos DB does with items what memory does" {
     provide { std.sys.Host, http.LiteralLookup, agent.models.Credentials.AddedByProxy, Wire.Http } {
         let url = emulator("COSMOS_URL")
@@ -113,6 +123,9 @@ test "Cosmos DB does with items what memory does" {
         let wanted = expected()?
         for i in 0..same.len() { assert "$i: ${same[i]}" == "$i: ${wanted[i]}" }
         assert same.len() == wanted.len()
+        let unsorted = provide { Wire.Unsorted } { provide { Items.InCosmos(c) } { let part = fresh_part()?; as_first(told(part), part) } }
+        for i in 0..std.num.min(unsorted.len(), wanted.len()) { assert "$i: ${unsorted[i]}" == "$i: ${wanted[i]}" }
+        assert unsorted.len() == wanted.len()
         // A container that isn't there is something else than an item that isn't there.
         let wrong = Cosmos { url: c.url.clone(), database: "tests", container: "nowhere", key: EMULATOR_KEY }
         let nothing = provide { Items.InCosmos(wrong) } { try Items.commit(part, [.Create { item: made("a", "b", "c") }]) }
@@ -148,4 +161,35 @@ test "texts are cut between letters" {
     assert std.text.join(pieces, "") == "aåäöb"
     assert pieces.len() == 3
     for p in pieces { assert p.len() <= 3 }
+}
+
+/// A database that always answers the same.
+layer Wire.Always(status: u16, text: str): Wire { fn send(call: Call) -> Reply fails { Error } { Reply { status, text: text.clone() } } }
+
+fn from_firestore(status: u16, name: str, message: str) -> str needs { std.sys.Clock } {
+    provide { agent.models.Credentials.AddedByProxy, Wire.Always(status, "{\"error\":{\"code\":$status,\"status\":${json(name)},\"message\":${json(message)}}}") } {
+        let done = try Firestore { url: "http://f", project: "p" }.commit("part", [.Remove { item: made("s:1", "", "") }])
+        match done { .Ok(_) => "done", .Err(.Refused { .. }) => "refused", .Err(.Unreachable { .. }) => "unreachable", .Err(e) => "$e" }
+    }
+}
+
+fn from_cosmos(status: u16, text: str) -> str needs { std.sys.Clock } {
+    provide { agent.models.Credentials.AddedByProxy, Wire.Always(status, text) } {
+        let done = try Cosmos { url: "http://c", key: EMULATOR_KEY }.commit("part", [.Put { item: made("s:1", "", "") }])
+        match done { .Ok(_) => "done", .Err(.Refused { .. }) => "refused", .Err(.Unreachable { .. }) => "unreachable", .Err(e) => "$e" }
+    }
+}
+
+test "what the real databases say is understood" {
+    provide { std.sys.Host } {
+        // The emulator says it in other words.
+        assert from_firestore(404, "NOT_FOUND", "No document to update: projects/p/databases/(default)/documents/agent_items/part~s:1") == "Error.Clash"
+        assert from_firestore(404, "NOT_FOUND", "The database (default) does not exist for project p Please visit https://console.cloud.google.com to add a database") == "refused"
+        assert from_firestore(403, "PERMISSION_DENIED", "Missing or insufficient permissions.") == "refused"
+        // The change may have been made, so it isn't made again.
+        assert from_firestore(503, "UNAVAILABLE", "The service is temporarily unavailable.") == "unreachable"
+        assert from_cosmos(503, "{}") == "unreachable" && from_cosmos(207, "[{\"statusCode\":503}]") == "unreachable"
+        assert from_cosmos(502, "<html>Bad gateway</html>") == "unreachable" && from_cosmos(403, "{}") == "refused"
+        assert from_cosmos(200, "[{\"statusCode\":200}]") == "done" && from_cosmos(207, "[{\"statusCode\":412}]") == "Error.Clash"
+    }
 }
