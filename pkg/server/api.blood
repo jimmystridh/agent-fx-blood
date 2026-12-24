@@ -35,6 +35,13 @@ const RESPONSES: u32 = 32
 const RESPONSE: u32 = 33
 const CANCEL_RESPONSE: u32 = 34
 const DECIDE: u32 = 35
+const INVOCATIONS: u32 = 38
+const HOSTED_AGENT_CARD: u32 = 39
+const READINESS: u32 = 40
+const HOSTED_RESPONSES: u32 = 41
+const HOSTED_RESPONSE: u32 = 42
+const CANCEL_HOSTED_RESPONSE: u32 = 43
+const HOSTED_A2A: u32 = 44
 
 const LARGEST_INPUT_BYTES: u64 = 262144
 /// Files are sent as base64, which is a third larger than they are.
@@ -51,13 +58,16 @@ const PAGE_POLICY: str = "default-src 'self'; img-src 'self' blob:; media-src 's
 const SUGGESTIONS_POLICY: str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'self'"
 
 /// Answers static files and health checks at once, and leaves everything else to [[Api]].
-layer Front: http.Exchange needs { Hub } {
+///
+/// `session` is what Foundry calls this container's session, if it runs there.
+layer Front(session: str): http.Exchange needs { Hub } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", PAGE)?
         b.add(.Get, "/app.js", SCRIPT)?
         b.add(.Get, "/app.css", STYLE)?
         b.add(.Get, "/icon.svg", ICON)?
         b.add(.Get, "/health", HEALTH)?
+        b.add(.Get, "/readiness", READINESS)?
         let waits = http.BodyPlan.Worker { max_bytes: .Some(LARGEST_INPUT_BYTES) }
         b.add_with_plan(.Get, "/v1/me", ME, waits)?
         b.add_with_plan(.Get, "/v1/sessions", CONVERSATIONS, waits)?
@@ -82,6 +92,13 @@ layer Front: http.Exchange needs { Hub } {
         b.add_with_plan(.Post, "/v1/responses", RESPONSES, uploads)?
         b.add_with_plan(.Get, "/v1/responses/{id}", RESPONSE, waits)?
         b.add_with_plan(.Post, "/v1/responses/{id}/cancel", CANCEL_RESPONSE, waits)?
+        // The same as Microsoft Foundry asks for it.
+        b.add_with_plan(.Post, "/responses", HOSTED_RESPONSES, uploads)?
+        b.add_with_plan(.Get, "/responses/{id}", HOSTED_RESPONSE, waits)?
+        b.add_with_plan(.Post, "/responses/{id}/cancel", CANCEL_HOSTED_RESPONSE, waits)?
+        b.add_with_plan(.Post, "/invocations", INVOCATIONS, uploads)?
+        b.add_with_plan(.Post, "/a2a", HOSTED_A2A, uploads)?
+        b.add_with_plan(.Get, "/a2a/.well-known/agent-card.json", HOSTED_AGENT_CARD, waits)?
         b.add_with_plan(.Get, "/v1/facts", FACTS, waits)?
         b.add_with_plan(.Delete, "/v1/facts/{id}", FORGET_FACT, waits)?
         b.add_with_plan(.Get, "/v1/documents", DOCUMENTS, waits)?
@@ -97,7 +114,7 @@ layer Front: http.Exchange needs { Hub } {
             SCRIPT => http.Response.text(200, PAGE_SCRIPT.clone()).with_content_type("text/javascript; charset=utf-8")
             STYLE => http.Response.text(200, PAGE_STYLE.clone()).with_content_type("text/css; charset=utf-8")
             ICON => http.Response.text(200, PAGE_ICON.clone()).with_content_type("image/svg+xml")
-            HEALTH => http.Response.text(200, "ok, ${Hub.viewers()} viewers\n")
+            HEALTH | READINESS => http.Response.text(200, "ok, ${Hub.viewers()} viewers\n")
             _ => http.Response.status(meta.match_status)
         })
     }
@@ -105,6 +122,7 @@ layer Front: http.Exchange needs { Hub } {
         let policy = if meta.route_id == SUGGESTIONS { SUGGESTIONS_POLICY } else { PAGE_POLICY }
         let caching = if meta.route_id == FILE && head.status == 200 { "private, max-age=86400" } else { "no-store" }
         head = add_header(add_header(add_header(move head, "Content-Security-Policy", policy), "X-Content-Type-Options", "nosniff"), "Cache-Control", caching)
+        if !session.is_empty() { head = add_header(move head, "X-Agent-Session-Id", session) }
     }
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { Hub.drain(flight.raw(), mut out) }
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { Hub.leave(meta.request_id) }
@@ -274,18 +292,21 @@ fn suggestions_page(messages: Vec<agent.Message>) -> str {
 fn problem(status: u16, code: str, message: str) -> http.Outcome { .Reply(http.Response.error_json(status, code, message)) }
 
 /// Answers requests that need the database, on the server's small pool of blocking workers.
-layer Api(jobs: std.sync.Channel<str>, pool: sql.pg.Pool, agents: Vec<AgentInfo>): http.WorkerHandler
-    needs { Hub, SignIn, Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+layer Api(jobs: std.sync.Channel<str>, errands: std.sync.Channel<Errand>, dialect: sql.Dialect, agents: Vec<AgentInfo>): http.WorkerHandler
+    needs { Hub, SignIn, Log, std.sys.Clock, std.sys.Random }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        let caller = SignIn.caller(req.header("x-goog-iap-jwt-assertion")) catch {
+        let host = SignIn.host()
+        // The platform asks for these before there is a user.
+        if meta.route_id == HOSTED_AGENT_CARD && host.foundry is .Some(f) { return agent_card(req, hosted_agent(agents, host, "") catch { Refused { status, code, why, .. } => return problem(status, code, why) }, f.a2a_url) }
+        let caller = SignIn.caller(req.header(host.header)) catch {
             Denied { why } => {
                 Log.write(LogEntry { severity: .Warning, message: "sign-in refused: $why" })
                 return problem(401, "not_signed_in", "Sign in to use this service.")
             }
         }
-        provide { sql.pg.Pooled(pool) } {
-            let answered = try answer(meta, req, caller, jobs, agents)
+        provide { ByErrand(errands, dialect) } {
+            let answered = try answer(meta, req, caller, jobs, agents, host)
             match answered {
                 .Ok(outcome) => return move outcome
                 .Err(e) => Log.write(LogEntry { severity: .Error, message: "request failed: database error: $e" })
@@ -300,7 +321,7 @@ fn seconds() -> i64 needs { std.sys.Clock } { (wall_ns() / 1000000000).to_i64() 
 /// Browsers only send this type across sites after asking first, and this server never agrees.
 fn is_json(req: http.Request) -> bool { (req.header("content-type") ?? "").starts_with("application/json") }
 
-fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>) -> http.Outcome
+fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>, host: Host) -> http.Outcome
     needs { sql.Db, Hub, std.sys.Random, std.sys.Clock } fails { sql.Error }
 {
     let id = req.param(0) ?? ""
@@ -374,7 +395,11 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
             if status_of(id, caller.id)?.is_none() { return problem(404, "no_run", "There is no such run.") }
             let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
             let given = std.json.decode<Decisions>(text) catch { std.json.Bad { .. } => return problem(400, "bad_request", "Send decisions, each with an approval and whether it's approved.") }
-            if answer_approvals(id, caller.id, given.decisions)? is .NotOpen { return problem(409, "not_open", "That isn't waiting for an answer any more.") }
+            match answer_approvals(id, caller.id, given.decisions)? {
+                .NotOpen => return problem(409, "not_open", "That isn't waiting for an answer any more.")
+                .Misfit { why } => return problem(422, "unfit_answer", why)
+                .Taken => {}
+            }
             let _ = jobs.try_send(id.clone())
             .Reply(http.Response.json(200, RunStatus { status: status_of(id, caller.id)? ?? "" }))
         }
@@ -417,20 +442,21 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
         }
         DELETE_DOCUMENT => if delete_document(id, caller.id)? { .Reply(http.Response.status(204)) } else { problem(404, "no_document", "There is no such document.") }
         AG_UI => ag_ui(meta, req, caller, jobs, agents) catch { Refused { status, code, why, .. } => problem(status, code, why), _ => ? }
-        A2A => a2a(meta, req, caller, jobs, agents) catch { Refused { status, code, why, .. } => problem(status, code, why), _ => ? }
+        A2A | HOSTED_A2A => a2a(meta, req, caller, jobs, agents, host) catch { Refused { status, code, why, .. } => problem(status, code, why), _ => ? }
         MCP => mcp(meta, req, caller, jobs, agents) catch { Refused { status, code, why, .. } => problem(status, code, why), _ => ? }
         MODELS => openai_models(agents)
         MODEL => json_reply(model_json(model_called(agents, id) catch { Refused { status, code, why, .. } => return openai_problem(Refused { status, code, why }) }))
         CHAT_COMPLETIONS => chat_completions(meta, req, caller, jobs, agents, seconds()) catch { Refused { status, code, why, .. } => openai_problem(Refused { status, code, why }), _ => ? }
-        RESPONSES => responses(meta, req, caller, jobs, agents, seconds()) catch { Refused { status, code, why, .. } => openai_problem(Refused { status, code, why }), _ => ? }
-        RESPONSE => response_now(id, caller) catch { Refused { status, code, why, .. } => openai_problem(Refused { status, code, why }), _ => ? }
-        CANCEL_RESPONSE => {
-            let (run, _) = run_and_part(id)
+        INVOCATIONS => invocations(meta, req, caller, jobs, agents, host) catch { Refused { status, code, why, .. } => invocation_problem(Refused { status, code, why }), _ => ? }
+        RESPONSES | HOSTED_RESPONSES => responses(meta, req, caller, jobs, agents, seconds(), host) catch { Refused { status, code, why, .. } => openai_problem(Refused { status, code, why }), _ => ? }
+        RESPONSE | HOSTED_RESPONSE => response_now(id, caller) catch { Refused { status, code, why, .. } => openai_problem(Refused { status, code, why }), _ => ? }
+        CANCEL_RESPONSE | CANCEL_HOSTED_RESPONSE => {
+            let (run, _) = run_of_response(id)?
             if request_cancel(run, caller.id)? { Hub.hurry(run) }
             response_now(id, caller) catch { Refused { status, code, why, .. } => openai_problem(Refused { status, code, why }), _ => ? }
         }
         AGENT_CARD => agent_card(req, agent_called(agents, id) catch { Refused { status, code, why, .. } => return problem(status, code, why) })
-        FIRST_AGENT_CARD => agent_card(req, agents[0])
+        FIRST_AGENT_CARD | HOSTED_AGENT_CARD => agent_card(req, agents[0])
         CANCEL => {
             if status_of(id, caller.id)?.is_none() { return problem(404, "no_run", "There is no such run.") }
             if request_cancel(id, caller.id)? { Hub.hurry(id) }

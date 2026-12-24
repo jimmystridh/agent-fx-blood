@@ -5,12 +5,13 @@ It also serves the public keys for the test sign-in tokens.
 "say WORDS" streams the words, 20 a second. "text JSON" streams a JSON string as it is, a few
 letters at a time. "big N" streams N KiB of text. "tools JSON" asks for the listed tool calls, then says "done"; as an object with
 "say" and "calls" it says something before the calls. "flow JSON" answers with the JSON if the answer has to follow a schema, and otherwise repeats
-its instructions. "status N" fails with that HTTP status. "cut" ends the stream early.
+its instructions. "rounds JSON" goes through a list, one item for each reply: a text to say, or a list of tool calls.
+`$REF1` in it is the first reference to hidden content in the request. "status N" fails with that HTTP status. "cut" ends the stream early.
 
 It is an embedding model too, in Google's format and in OpenAI's: texts mean the same if they are about
 the same of `SUBJECTS`. It can't read a text with "indigestible", and is out of order while `embedding_status` says so.
 """
-import base64, http.server, json, pathlib, random, sys, threading, time
+import base64, http.server, json, pathlib, random, re, sys, threading, time
 
 SUBJECTS = {"stay": ["hotell", "accommodation"], "food": ["mat", "eat"], "dogs": ["hund", "puppy"]}
 embedded = []
@@ -55,7 +56,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if "embed" in self.path.lower(): return self.embed(request)
         requests.append(request)
         messages = request["messages"]
-        last_user = max(i for i, m in enumerate(messages) if m["role"] == "user")
+        last_user = max(i for i, m in enumerate(messages) if m["role"] == "user" and not str(m["content"]).startswith("[Note from the application"))
         said = messages[last_user]["content"]
         system = next((m["content"] for m in messages if m["role"] == "system"), "")
         if isinstance(said, list):
@@ -64,6 +65,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if system == "read": said = "text " + json.dumps(base64.b64decode(files[0]["file"]["file_data"].partition("base64,")[2]).decode().partition("\n")[2])
         if system.startswith("Below is the beginning"): said = "text " + json.dumps(f"summary of {said.count('User: ')} questions")
         order, _, rest = said.partition(" ")
+        if order == "rounds":
+            for i, ref in enumerate(re.findall(r'\\"hidden\\":\\"(var_[0-9a-f]{16})', json.dumps([m for m in messages if m["role"] == "tool"]))): rest = rest.replace(f"$REF{i + 1}", ref)
+            now = json.loads(rest)[sum(1 for m in messages[last_user:] if m["role"] == "assistant")]
+            order, rest = ("text", json.dumps(now)) if isinstance(now, str) else ("calls", json.dumps(now))
         if order == "status":
             body = json.dumps({"error": {"message": "mock failure"}}).encode()
             self.send_response(int(rest)); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
@@ -71,7 +76,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
         usage = {"prompt_tokens": 10, "completion_tokens": 5}
         try:
-            if order == "tools" and last_user == len(messages) - 1:
+            if order == "calls" or order == "tools" and last_user == len(messages) - 1:
                 asked = json.loads(rest)
                 if isinstance(asked, dict): self.chunk({"content": asked["say"]}); time.sleep(asked.get("pause", 0)); asked = asked["calls"]
                 for i, (name, args) in enumerate(asked):

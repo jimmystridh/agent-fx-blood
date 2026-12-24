@@ -119,7 +119,8 @@ def what_was_said_is_shown_if_wanted(database):
     s = Server(database, TRACES_URL=receiver.url, TRACES_CONTENT="yes").ready()
     try:
         order = 'tools [["note_safely", {"path": "/tmp/shown-path", "line": "%s"}]]' % ("å" * 15000)
-        run, _ = asked(s, order); flow, _ = asked(s, "flow sea")
+        asked(s, 'tools [["remember", {"fact": "Tea at four"}]]')
+        run, _ = asked(s, order); flow, _ = asked(s, 'flow {"questions": ["say salt", "say deep"]}')
         until(lambda: all(any(not x.get("parentSpanId") for x in receiver.of(r)) for r in (run, flow)), 15)
         spans = receiver.of(run); said = lambda span, key: json.loads(attributes(span)[key])
         [root] = [x for x in spans if not x.get("parentSpanId")]; tool = next(x for x in spans if x["name"].startswith("execute_tool"))
@@ -128,6 +129,12 @@ def what_was_said_is_shown_if_wanted(database):
         assert answer == {"role": "assistant", "parts": [{"type": "text", "content": "done"}]}, answer
         chats = sorted((x for x in spans if x["name"].startswith("chat ")), key=lambda x: int(x["startTimeUnixNano"]))
         [[call]] = [m["parts"] for m in said(chats[0], "gen_ai.output.messages")]; assert (call["type"], call["name"]) == ("tool_call", "note_safely") and said(chats[1], "gen_ai.output.messages") == [answer]
+        told = [said(x, "gen_ai.system_instructions") for x in [root, *chats]]
+        assert all(t == told[0] and t[0]["type"] == "text" and "Tea at four" in t[0]["content"] for t in told), told
+        assert all({"type": "function", "name": "whoami"} in said(x, "gen_ai.tool.definitions") for x in [root, *chats])
+        steps = [x for x in receiver.of(flow) if x["name"].startswith("invoke_agent ") and x.get("parentSpanId")]
+        assert steps and all(said(x, "gen_ai.input.messages")[0]["role"] == "user" and said(x, "gen_ai.output.messages")[0]["role"] == "assistant" for x in steps), steps
+        assert all(said(x, "gen_ai.system_instructions")[0]["content"] for x in receiver.of(flow) if not x.get("parentSpanId")), "the workflow's own agent"
         assert "/tmp/shown-path" in attributes(tool)["gen_ai.tool.call.arguments"] and attributes(tool)["gen_ai.tool.call.result"], attributes(tool)
         assert sum("gen_ai.output.messages" in attributes(x) for x in receiver.of(flow) if x["name"].startswith("chat ")) == sum(x["name"].startswith("chat ") for x in receiver.of(flow)) > 1
         assert not receiver.problems, receiver.problems

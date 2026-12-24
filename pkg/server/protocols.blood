@@ -1,13 +1,13 @@
 namespace agent.server
 
 /// How a viewer wants to hear about a run: as this server's own events, or in the words of another
-/// protocol. `A2aWhole`, `ChatWhole`, `ResponsesWhole` and `Mcp` say nothing of the answer until it is
+/// protocol. `A2aWhole`, `ChatWhole`, `ResponsesWhole`, `InvokedWhole` and `Mcp` say nothing of the answer until it is
 /// finished, and `A2aCancelled` is like `A2aWhole` for the request that stopped it.
 @derive(std.Copy)
-enum Style { Own, AgUi, A2a, A2aWhole, A2aCancelled, Mcp, Chat, ChatWhole, Responses, ResponsesWhole }
+enum Style { Own, AgUi, A2a, A2aWhole, A2aCancelled, Mcp, Chat, ChatWhole, Responses, ResponsesWhole, Invoked, InvokedWhole }
 
 /// Whether the answer is one JSON value, and not a stream of events.
-fn Style.is_json(s: Style) -> bool { s is .A2aWhole | .A2aCancelled | .ChatWhole | .ResponsesWhole }
+fn Style.is_json(s: Style) -> bool { s is .A2aWhole | .A2aCancelled | .ChatWhole | .ResponsesWhole | .InvokedWhole }
 
 /// Turns one run's events into another protocol's. It hears every event from the run's first.
 struct Listener {
@@ -40,6 +40,8 @@ struct Listener {
     can_be_asked: bool = true
     /// Which of the run's responses this is, for OpenAI's API. See [[run_and_part]].
     part: str = ""
+    /// The ID of the response, if it isn't made from the run and the part.
+    called: str = ""
     used: UsageBody = UsageBody { model: "", input_tokens: 0, output_tokens: 0, cached_input_tokens: 0 }
     events: u64 = 0
 }
@@ -96,7 +98,7 @@ fn Listener.opening(mut l: Listener) -> str {
         .A2a => l.result("{\"task\":${l.task("TASK_STATE_WORKING", "")}}")
         .Chat => l.chat_chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null")
         .Responses => l.responses_opening()
-        .Own | .A2aWhole | .A2aCancelled | .Mcp | .ChatWhole | .ResponsesWhole => ""
+        .Own | .A2aWhole | .A2aCancelled | .Mcp | .ChatWhole | .ResponsesWhole | .Invoked | .InvokedWhole => ""
     }
 }
 
@@ -119,7 +121,8 @@ fn Listener.text(mut l: Listener, text: str) -> str {
         .A2a => out.push(l.result("{\"artifactUpdate\":{\"taskId\":${json(l.run)},\"contextId\":${json(l.thread)},\"artifact\":${l.artifact(l.message_id(), text)},\"append\":$appending}}"))
         .Chat => out.push(l.chat_chunk("{\"content\":${json(if first && n > 0 { "\n\n$text" } else { text })}}", "null"))
         .Responses => out.push(l.responses_text(text, first))
-        .Own | .A2aWhole | .A2aCancelled | .Mcp | .ChatWhole | .ResponsesWhole => {}
+        .Invoked => out.push(told_as("delta", "{\"text\":${json(if first && n > 0 { "\n\n$text" } else { text })}}"))
+        .Own | .A2aWhole | .A2aCancelled | .Mcp | .ChatWhole | .ResponsesWhole | .InvokedWhole => {}
     }
     l.again = false
     out
@@ -129,7 +132,7 @@ fn Listener.text(mut l: Listener, text: str) -> str {
 /// there it becomes a message of its own, and A2A replaces what it had.
 fn Listener.restarted(mut l: Listener) -> str {
     if !l.writing { return "" }
-    if l.style is .AgUi | .Chat | .Responses { return l.end_text() }
+    if l.style is .AgUi | .Chat | .Responses | .Invoked { return l.end_text() }
     l.again = true
     ""
 }
@@ -146,7 +149,10 @@ fn Listener.end_text(mut l: Listener) -> str {
 }
 
 fn Listener.said(mut l: Listener, m: agent.Message) -> str {
-    let out = if l.writing && !l.again { "" } else { l.text(m.text()) }
+    let text = m.shown_text()
+    let out = ""
+    if l.writing && text != m.text() { out.push(l.restarted()) }
+    if !l.writing || l.again { out.push(l.text(text)) }
     for p in m.parts {
         if p is .Sources { links, .. } && !links.is_empty() && l.writing && !l.is_data {
             let named: Vec<str> = []
@@ -225,6 +231,7 @@ fn Listener.ended(mut l: Listener, e: Finish) -> str {
         .ChatWhole => out.push(l.chat_whole(why))
         .Responses => out.push(l.responses_ended(e.status, why))
         .ResponsesWhole => out.push(l.response(e.status, why))
+        .Invoked | .InvokedWhole => out.push(l.invocation_ended(why))
         .Own => {}
     }
     out

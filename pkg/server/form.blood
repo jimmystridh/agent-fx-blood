@@ -1,0 +1,79 @@
+namespace agent.server
+
+// Questions that a person answers by filling in a form. The form is the JSON Schema of an object.
+
+/// Why `v` can't be the answer, if so. Knows the parts of JSON Schema that [[agent.Schema]] writes.
+fn misfit_at(schema: std.json.Value, v: std.json.Value, place: str) -> Option<str> {
+    let here = if place.is_empty() { "The answer" } else { place.clone() }
+    if schema.get_view("anyOf") is .Some(options) {
+        for i in 0..options.len() { if options.at_view(i) is .Some(o) && misfit_at(o.to_owned(), v, place).is_none() { return .None } }
+        return .Some("$here isn't one of the kinds that were asked for.")
+    }
+    if schema.get_view("enum") is .Some(choices) {
+        for i in 0..choices.len() { if choices.at_view(i) is .Some(c) && c.encode() == v.encode() { return .None } }
+        return .Some("$here has to be one of the choices.")
+    }
+    match text_at(schema, "type") {
+        "string" => if v is .Str { .. } { .None } else { .Some("$here has to be text.") }
+        "boolean" => if v is .Bool { .. } { .None } else { .Some("$here has to be yes or no.") }
+        "number" => if v.as_f64().is_some() { .None } else { .Some("$here has to be a number.") }
+        "integer" => if v.as_i64().is_some() { .None } else { .Some("$here has to be a whole number.") }
+        "null" => if v.is_null() { .None } else { .Some("$here has to be empty.") }
+        "array" => {
+            if !(v is .List { .. }) { return .Some("$here has to be a list.") }
+            let items = if schema.get_view("items") is .Some(s) { s.to_owned() } else { std.json.Value.Null }
+            for i in 0..v.len() { if v.at_view(i) is .Some(item) && misfit_at(items, item.to_owned(), "$here, number ${i + 1},") is .Some(why) { return .Some(why) } }
+            .None
+        }
+        "object" => {
+            if !v.is_object() { return .Some("$here has to be a form with fields.") }
+            for r in list_at(schema, "required") { if r is .Str { value: key } && v.get_view(key).is_none() { return .Some("The field $key is missing.") } }
+            let fields = if schema.get_view("properties") is .Some(p) { p.to_owned() } else { std.json.Value.Null }
+            if v is .Object { keys, .. } {
+                for i in 0..keys.len() {
+                    let .Some(field) = fields.get_view(keys[i]) else { return .Some("There is no field ${keys[i]}.") }
+                    if v.get_view(keys[i]) is .Some(value) && misfit_at(field.to_owned(), value.to_owned(), "The field ${keys[i]}") is .Some(why) { return .Some(why) }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn read_form(form: str) -> std.json.Value { std.json.Value.parse(form) catch { std.json.Bad { .. } => std.json.Value.Null } }
+
+/// Why an answer to `o` can't be taken, if so.
+fn OpenApproval.misfit(o: OpenApproval, a: Answer) -> Option<str> {
+    if o.form.is_empty() || !a.approved { return .None }
+    let .Some(v) = a.answer else { return .Some("Fill in an answer, or decline.") }
+    misfit_at(read_form(o.form), v, "")
+}
+
+/// Whether the form asks for no more than one text, so that a person can answer in plain words.
+fn asks_for_words(form: str) -> bool {
+    let read = read_form(form)
+    let .Some(fields) = read.get_view("properties") else { return false }
+    fields is .Object { keys, .. } && keys.len() == 1 && fields.get_view("answer") is .Some(a) && text_at(a.to_owned(), "type") == "string"
+}
+
+/// The answer that `words` are to a form, for programs that can only send text: the text itself if that is
+/// all it asks for, and otherwise JSON.
+fn answer_from(form: str, words: str) -> Option<std.json.Value> {
+    if words.trim().is_empty() { return .None }
+    let read = try std.json.Value.parse(if asks_for_words(form) { "{\"answer\":${json(words.trim())}}" } else { words })
+    read.ok()
+}
+
+/// Whether every field is a text, a number, a yes or no, or a choice, as MCP wants its forms.
+fn is_flat(form: str) -> bool {
+    let read = read_form(form)
+    let .Some(fields) = read.get_view("properties") else { return false }
+    let .Object { keys, .. } = fields.to_owned() else { return false }
+    for i in 0..keys.len() {
+        let .Some(f) = fields.get_view(keys[i]) else { return false }
+        let kind = text_at(f.to_owned(), "type")
+        if kind != "string" && kind != "number" && kind != "integer" && kind != "boolean" { return false }
+    }
+    true
+}

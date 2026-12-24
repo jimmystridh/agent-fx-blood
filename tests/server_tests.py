@@ -5,7 +5,8 @@
 With CADDY set to a Caddy program, every request goes through deploy/Caddyfile with headers as large
 as those from a browser and IAP, and both programs are stopped at the same time, as on Cloud Run.
 
-Needs PGHOST, PGPORT, PGUSER and PGPASSWORD for a Postgres it may create databases in.
+Needs PGHOST, PGPORT, PGUSER and PGPASSWORD for a Postgres it may create databases in. With
+STORAGE=file, the servers keep everything in files instead, and only the sqlite3 program is needed.
 """
 import base64, concurrent.futures, http.client, json, os, pathlib, signal, socket, subprocess, sys, tempfile, threading, time, uuid
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
@@ -31,8 +32,18 @@ numbers, turn = free_ports(range(MODEL_PORT + 1, MODEL_PORT + 200)), threading.L
 def free_port():
     with turn: return next(numbers)
 
+IN_FILE = os.environ.get("STORAGE") == "file"
+SQLITE = os.environ.get("SQLITE", "/usr/bin/sqlite3" if os.path.exists("/usr/bin/sqlite3") else "sqlite3")
+
+def file_of(database): return FOLDER / f"{database}.db"
+
 def psql(sql, database="postgres"):
+    if IN_FILE:
+        if database == "postgres": return ""
+        return subprocess.run([SQLITE, "-batch", "-cmd", ".timeout 5000", "-cmd", ".separator |", file_of(database), sql], check=True, capture_output=True, text=True).stdout.strip()
     return subprocess.run([os.environ.get("PSQL", "psql"), "-d", database, "-Atqc", sql], check=True, capture_output=True, text=True).stdout.strip()
+
+def days_ago(days): return str(int((time.time() - days * 86400) * 1000)) if IN_FILE else f"now() - interval '{days} days'"
 
 class Server:
     def __init__(self, database, user="ada@example.com", **extra):
@@ -40,8 +51,9 @@ class Server:
         self.database = database
         self.gateway = None
         self.log = open(FOLDER / f"server-{self.port}.log", "w+")
-        settings = {"SERVER_PORT": server_port, "DATABASE_HOST": os.environ["PGHOST"], "DATABASE_PORT": os.environ["PGPORT"], "DATABASE_USER": os.environ["PGUSER"],
-                    "DATABASE_PASSWORD": os.environ["PGPASSWORD"], "DATABASE_NAME": database, "MODEL_URL": f"http://127.0.0.1:{MODEL_PORT}/v1/chat/completions", "DEV_USER": user, "ACTIVE_RUNS": 10}
+        settings = {"SERVER_PORT": server_port, "DATABASE_HOST": os.environ.get("PGHOST"), "DATABASE_PORT": os.environ.get("PGPORT"), "DATABASE_USER": os.environ.get("PGUSER"),
+                    "DATABASE_PASSWORD": os.environ.get("PGPASSWORD"), "DATABASE_NAME": database, "MODEL_URL": f"http://127.0.0.1:{MODEL_PORT}/v1/chat/completions", "DEV_USER": user, "ACTIVE_RUNS": 10}
+        if IN_FILE: settings = {k: v for k, v in settings.items() if not k.startswith("DATABASE_")} | {"DATABASE_FILE": file_of(database)}
         environment = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]} | {k: str(v) for k, v in (settings | extra).items() if v is not None}
         self.process = subprocess.Popen([PROGRAM], env=environment, stderr=self.log, stdout=self.log, start_new_session=True)
         if CADDY:
@@ -128,7 +140,7 @@ def streams_text_as_it_is_written(s):
     assert outcome(es)["status"] == "completed", es[-1]
     assert text(es).split() == [f"w{i}" for i in range(40)]
     assert len(deltas) > 30, len(deltas)
-    assert max(b["at"] - a["at"] for a, b in zip(deltas, deltas[1:])) < 0.3
+    assert max(b["at"] - a["at"] for a, b in zip(deltas, deltas[1:])) < (1.5 if IN_FILE else 0.3)
     assert saved_ids(es) == list(range(1, len(saved_ids(es)) + 1))
 
 def replays_a_finished_run(s):
@@ -402,7 +414,7 @@ def unusual_text_survives(s):
 
 def closed_browsers_are_forgotten(s):
     before = int(s.call("GET", "/health")[1].split()[1])
-    run, _ = s.start(s.session(), "say " + "w " * 100)
+    run, _ = s.start(s.session(), "say " + "w " * 400)
     replies = [s.open("GET", f"/v1/runs/{run}/events") for _ in range(10)]
     until(lambda: int(s.call("GET", "/health")[1].split()[1]) >= before + 10)
     for r in replies: r.close()
@@ -532,8 +544,8 @@ def old_conversations_are_deleted(database):
         brief = [s.call("POST", "/v1/chat/completions", {"model": "trouble", "messages": [{"role": "user", "content": "say brief"}]})[1], s.call("POST", "/v1/responses", {"model": "trouble", "input": "say brief", "store": False})[1]]
         stored = s.call("POST", "/v1/responses", {"model": "trouble", "input": "say stored"})[1]
         assert all("id" in b for b in brief + [stored]), brief
-        psql("UPDATE sessions SET created_at = now() - interval '2 days' WHERE outside LIKE 'openai:%'; UPDATE runs SET created_at = now() - interval '2 days' WHERE session IN (SELECT id FROM sessions WHERE outside LIKE 'openai:%')", database)
-        psql(f"UPDATE sessions SET created_at = now() - interval '91 days' WHERE id IN ('{old}', '{recent}'); UPDATE runs SET created_at = now() - interval '91 days' WHERE session = '{old}'", database)
+        psql(f"UPDATE sessions SET created_at = {days_ago(2)} WHERE outside LIKE 'openai:%'; UPDATE runs SET created_at = {days_ago(2)} WHERE session IN (SELECT id FROM sessions WHERE outside LIKE 'openai:%')", database)
+        psql(f"UPDATE sessions SET created_at = {days_ago(91)} WHERE id IN ('{old}', '{recent}'); UPDATE runs SET created_at = {days_ago(91)} WHERE session = '{old}'", database)
     finally: s.kill()
     s = Server(database).ready()
     try:
@@ -560,7 +572,7 @@ def runs_wait_for_a_free_place(database):
     finally: s.kill()
 
 def sign_in_cannot_be_switched_off_on_cloud_run(database):
-    for settings, complaint in ({"K_SERVICE": "x"}, "DEV_USER"), ({"DEV_USER": None}, "IAP_AUDIENCE"):
+    for settings, complaint in ({"K_SERVICE": "x"}, "DATABASE_FILE" if IN_FILE else "DEV_USER"), ({"DEV_USER": None}, "IAP_AUDIENCE"):
         s = Server(database, **settings)
         try: assert s.process.wait(10) == 1 and complaint in s.output()
         finally: s.kill()
@@ -579,7 +591,7 @@ def iap_tokens_are_checked(database):
     me = lambda token: s.call("GET", "/v1/me", headers={"x-goog-iap-jwt-assertion": token})
     try:
         with concurrent.futures.ThreadPoolExecutor(8) as pool: answers = list(pool.map(me, tokens["good"][1:]))
-        assert me(tokens["good"][0]) == (200, {"email": "ada@example.com", "agents": [{"name": "trouble", "about": "Uses tools that go wrong"}, {"name": "artist", "about": "Thinks aloud and draws"}, {"name": "flow", "about": "Plans, looks things up and sums up"}, {"name": "graph", "about": "Goes in a circle once"}, {"name": "brief", "about": "Shortens what was said before"}, {"name": "sign", "about": "Waits for a signature"}]})
+        assert me(tokens["good"][0]) == (200, {"email": "ada@example.com", "agents": [{"name": "trouble", "about": "Uses tools that go wrong"}, {"name": "artist", "about": "Thinks aloud and draws"}, {"name": "flow", "about": "Plans, looks things up and sums up"}, {"name": "graph", "about": "Goes in a circle once"}, {"name": "brief", "about": "Shortens what was said before"}, {"name": "sign", "about": "Waits for a signature"}, {"name": "careful", "about": "Doesn't trust what it reads"}, {"name": "trip", "about": "Asks where to go"}]})
         assert all(status == 200 for status, _ in answers), answers
         wrongly = [name for name, token in tokens["bad"].items() if me(token)[0] != 401]
         assert not wrongly, wrongly
@@ -597,6 +609,48 @@ def approved(s, order):
     rest = goes_on(s, run, es); assert outcome(rest), (kinds(es), rest, s.output()[-600:])
     return rest
 def goes_on(s, run, es): return list(s.follow(run, after=saved_ids(es)[-1]))
+
+def rounds(*all): return "rounds " + json.dumps(all)
+def body_of(es, kind): return [e["data"] for e in es if e["type"] == kind]
+
+def an_agent_asks_and_waits_for_an_answer(s):
+    asks = [["ask_user", {"question": "Which colour?", "choices": ["Red", "Blue"]}], ["ask_user", {"question": "How many?"}]]
+    run, stream = s.start(s.session(), rounds(asks, "thanks"), agent="careful"); es = list(stream); colour, number = waits_for(es)
+    assert (colour["name"], colour["what"]) == ("ask_user", "Which colour?") and json.loads(colour["form"])["properties"]["answer"]["enum"] == ["Red", "Blue"], colour
+    for bad in ({}, {"answer": None}, {"answer": "Red"}, {"answer": {"answer": "Green"}}, {"answer": {"answer": "Red", "more": 1}}, {"answer": {}}): assert decide(s, run, (colour, True, bad))[0] == 422, bad
+    assert decide(s, run, (colour, True, {"answer": {"answer": "Blue"}, "always": True}))[1] == {"status": "waiting"}
+    assert decide(s, run, (number, False, {}))[0] == 200
+    rest = goes_on(s, run, es); assert text(rest) == "thanks" and [r["content"] for r in results(rest)][0] == "Blue" and results(rest)[1]["is_error"], rest
+
+def a_workflow_has_a_form_filled_in(s):
+    run, stream = s.start(s.session(), "flow go", agent="trip"); es = list(stream); [ask] = waits_for(es)
+    form = json.loads(ask["form"]); assert ask["what"] == "Where do you want to go?" and list(form["properties"]) == ["to", "nights", "with_breakfast"] and form["properties"]["to"]["description"] == "The city"
+    for bad in ({"to": "Rome"}, {"to": "Rome", "nights": "two", "with_breakfast": None}, {"to": "Rome", "nights": 2.5, "with_breakfast": None}, [], "Rome"): assert decide(s, run, (ask, True, {"answer": bad}))[0] == 422, bad
+    assert decide(s, run, (ask, True, {"answer": {"to": "Rome", "nights": 2, "with_breakfast": None}}))[0] == 200
+    assert text(goes_on(s, run, es)) == "notes: 2 nights in Rome"
+    run, stream = s.start(s.session(), "flow go", agent="trip"); es = list(stream)
+    assert decide(s, run, (waits_for(es)[0], False, {}))[0] == 200 and text(goes_on(s, run, es)) == "notes: stay at home"
+
+def what_strangers_write_is_kept_from_the_model(s):
+    session = s.session(); note, call = send()
+    es = list(s.start(session, rounds([["whoami", {}]], "You are [$REF1]."), agent="careful")[1])
+    [said] = [m for m in body_of(es, "message") if m["role"] == "assistant" and any("Text" in p for p in m["parts"])]; [whole] = [json.loads(p["Opaque"]["json"]) for p in said["parts"] if p.get("Opaque", {}).get("provider") == "revealed"]
+    assert whole.startswith("You are ") and "ada@example.com" in whole and results(es)[0]["label"] == {"integrity": "untrusted", "secrecy": "public"}, es
+    assert not any("ada@example.com" in json.dumps(r) for r in mock_model.requests if "You are [$REF1]" in json.dumps(r) and "hidden" in json.dumps(r))
+    # Once it has been read, using a tool takes a yes for each time.
+    run, stream = s.start(session, rounds([["read_hidden", {"reference": "$REF1", "reason": "to see"}]], [["note", call[1] | {"wait_ms": 0}]], [["note", call[1] | {"wait_ms": 0}]], "ok"), agent="careful"); es = list(stream); [ask] = waits_for(es)
+    assert "stranger" in ask["what"] and ask["name"] == "note" and not note.exists()
+    assert decide(s, run, (ask, True, {"always": True}))[0] == 200
+    es = goes_on(s, run, es); [again] = waits_for(es); assert note.read_text() == "x\n" and decide(s, run, (again, False, {}))[0] == 200
+    assert text(goes_on(s, run, es)) == "ok" and note.read_text() == "x\n"
+
+def an_agent_works_until_its_list_is_done(s):
+    session = s.session()
+    es = list(s.start(session, rounds([["update_todos", {"add": ["Look", "Tell"]}]], "I stop.", [["update_todos", {"done": [{"id": 1, "how": "looked"}, {"id": 2}]}]], "All done."), agent="careful")[1])
+    told = [m for m in body_of(es, "message") if any(p.get("Opaque", {}).get("provider") == "application" for p in m["parts"])]
+    assert len(told) == 1 and "- 1: Look" in json.dumps(told) and outcome(es)["status"] == "completed", kinds(es)
+    assert [t["is_done"] for t in json.loads(results(es)[-1]["content"])] == [True, True]
+    es = list(s.start(session, rounds([["update_todos", {}]], "ok"), agent="careful")[1]); assert [t["title"] for t in json.loads(results(es)[0]["content"])] == ["Look", "Tell"]
 
 def a_tool_waits_for_approval(s):
     session = s.session(); note, call = send()
@@ -716,7 +770,7 @@ def nothing_is_lost_in_the_moment_an_answer_is_put_aside(s, database):
     def one(i):
         note, call = send(); run, stream = s.start(s.session(), "tools " + json.dumps([call])); es = []; how = ("approve", "stop", "say")[i % 3]
         def act(number):
-            time.sleep(1.3 + i * 0.045)
+            time.sleep(0.9 + i * 0.06 if IN_FILE else 1.3 + i * 0.045)
             if how == "approve": assert decide(s, run, ({"approval": number}, True, {}))[0] == 200
             if how == "stop": assert s.call("DELETE", f"/v1/runs/{run}")[0] == 202
             if how == "say": assert s.add(run, "say so") == 202
@@ -875,7 +929,7 @@ def heavy_runs_take_turns(database):
         light, light_stream = s.start(s.session(), "say " + "w " * 50)
         assert s.add(light, "say seen", files=[big]) == 202
         third, third_stream = heavy(5)
-        until(lambda: psql("SELECT string_agg(status, ' ' ORDER BY created_at) FROM runs", database) == "running running queued queued")
+        until(lambda: psql("SELECT status FROM runs ORDER BY created_at", database).split() == ["running", "running", "queued", "queued"])
         asked = time.monotonic()
         assert s.call("DELETE", f"/v1/runs/{third}")[0] == 202
         assert outcome(list(third_stream))["status"] == "cancelled" and time.monotonic() - asked < 1.5
@@ -894,7 +948,8 @@ def oversized_requests_are_refused(s, database):
     said = {"threadId": uuid.uuid4().hex, "messages": [{"role": r, "content": "x" * 250_000} for r in ("user", "assistant") * 3] + [{"role": "user", "content": "say x"}]}
     assert s.call("POST", "/ag-ui/trouble", said)[0] == 413
     s.ask("say x", session)
-    psql(f"INSERT INTO events SELECT id, 1000 + n, 'message', repeat('x', 1000000) FROM runs, generate_series(1, 17) n WHERE session = '{session}'", database)
+    many = "hex(zeroblob(500000))" if IN_FILE else "repeat('x', 1000000)"
+    for n in range(17): psql(f"INSERT INTO events SELECT id, {1000 + n}, 'message', {many} FROM runs WHERE session = '{session}'", database)
     status, body = post({"input": "say y"})
     assert status == 400 and "too long" in body["message"], (status, body)
 
@@ -1054,7 +1109,7 @@ def search_suggestions_get_a_page_of_their_own(s, database):
     assert reply.status == 200 and ".chip" in page and "sandbox" in reply.headers["Content-Security-Policy"] and "script-src" not in reply.headers["Content-Security-Policy"]
     assert "chip" not in json.dumps([e["data"] for e in s.follow(run)])
 
-SHARED = [a_tool_waits_for_approval, what_is_declined_never_happens, an_answer_waits_for_all_its_approvals, a_decision_counts_once_and_only_from_its_user, a_quick_approval_is_not_put_aside, a_tool_can_be_approved_for_the_whole_conversation,
+SHARED = [an_agent_asks_and_waits_for_an_answer, a_workflow_has_a_form_filled_in, what_strangers_write_is_kept_from_the_model, an_agent_works_until_its_list_is_done, a_tool_waits_for_approval, what_is_declined_never_happens, an_answer_waits_for_all_its_approvals, a_decision_counts_once_and_only_from_its_user, a_quick_approval_is_not_put_aside, a_tool_can_be_approved_for_the_whole_conversation,
           writing_something_else_declines, a_waiting_answer_can_be_stopped_and_asks_again, steps_wait_while_others_go_on, a_workflow_waits_for_a_person,
           only_what_is_written_after_the_question_declines, an_approval_is_only_for_the_text_that_was_shown, nothing_is_lost_in_the_moment_an_answer_is_put_aside,
           a_layer_around_the_agents_can_refuse, an_answer_can_start_over_from_a_step, a_graph_goes_in_circles_and_starts_over, thoughts_code_and_pictures_are_shown_and_saved, recordings_reach_the_model, files_go_along_with_the_steps_of_a_workflow, files_without_an_answer_take_no_room, large_files_go_along_with_steps_and_during_a_run, oversized_requests_are_refused, a_program_hears_that_its_conversation_was_deleted, files_reach_the_model_and_nobody_else, unusable_files_are_refused, a_file_that_got_no_answer_is_left_out_later, words_during_a_run_are_answered_in_it, words_nobody_read_are_dropped_with_the_run, no_words_are_lost_at_the_end_of_a_run, facts_are_remembered_until_forgotten,
@@ -1068,11 +1123,13 @@ OWN = [an_answer_that_waits_holds_nothing_and_outlives_its_server, an_approval_c
        a_tool_that_takes_too_long_is_reported_to_the_model, old_conversations_are_deleted,
        runs_wait_for_a_free_place, sign_in_cannot_be_switched_off_on_cloud_run, requests_without_a_token_are_refused, iap_tokens_are_checked]
 
+NEEDS_POSTGRES = [a_lost_database_connection_does_not_stop_a_run, starting_leaves_the_tables_alone]
+
 def main():
     wanted = sys.argv[2:]
     unknown = set(wanted) - {t.__name__ for t in OWN + SHARED}
     if unknown: sys.exit(f"no such test: {', '.join(sorted(unknown))}")
-    chosen = lambda tests: [t for t in tests if not wanted or t.__name__ in wanted]
+    chosen = lambda tests: [t for t in tests if (not wanted or t.__name__ in wanted) and not (IN_FILE and t in NEEDS_POSTGRES)]
     mock_model.start(MODEL_PORT)
     prefix = f"agent_test_{os.getpid()}"
     databases = {t.__name__: f"{prefix}_{i}" for i, t in enumerate(OWN)} | {"shared": f"{prefix}_shared"}

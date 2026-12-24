@@ -3,20 +3,41 @@ namespace agent.server
 // How programs that speak another protocol hear that a run waits for approval, and how they answer.
 // Each protocol has its own way to stop for a person, and goes on with the same run after that.
 
-fn OpenApproval.question(a: OpenApproval) -> str { if a.name.is_empty() { a.what.clone() } else { "May the agent use ${a.name} with ${a.args}?" } }
+fn OpenApproval.question(a: OpenApproval) -> str {
+    if a.name.is_empty() || !a.form.is_empty() { return a.what.clone() }
+    "May the agent use ${a.name} with ${a.args}?${if a.what.is_empty() { "" } else { " ${a.what}" }}"
+}
 
 fn OpenApproval.responses_item(a: OpenApproval, run: str) -> str {
-    let (name, args) = if a.name.is_empty() { ("approve", "{\"what\":${json(a.what)}}") } else { (a.name.clone(), a.args.clone()) }
+    let (name, args) = if !a.form.is_empty() { ("answer", "{\"question\":${json(a.what)},\"form\":${a.form}}") } else if a.name.is_empty() { ("approve", "{\"what\":${json(a.what)}}") } else { (a.name.clone(), a.args.clone()) }
     "{\"type\":\"mcp_approval_request\",\"id\":${json("mcpr_${run}_${a.approval}")},\"server_label\":\"agent\",\"name\":${json(name)},\"arguments\":${json(args)}}"
 }
 
 fn OpenApproval.interrupt(a: OpenApproval, run: str) -> str {
+    if !a.form.is_empty() { return "{\"id\":${json("$run-${a.approval}")},\"reason\":\"input\",\"message\":${json(a.question())},\"responseSchema\":${a.form}}" }
     let kind = if a.name.is_empty() || !a.step.is_empty() { "\"reason\":\"confirmation\"" } else { "\"reason\":\"tool_call\",\"toolCallId\":${json(a.id)}" }
     "{\"id\":${json("$run-${a.approval}")},$kind,\"message\":${json(a.question())},\"responseSchema\":{\"type\":\"object\",\"properties\":{\"approved\":{\"type\":\"boolean\"},\"note\":{\"type\":\"string\"}},\"required\":[\"approved\"]}}"
 }
 
 fn OpenApproval.elicitation(a: OpenApproval) -> str {
+    if !a.form.is_empty() {
+        let asked = read_form(a.form)
+        let fields = if is_flat(a.form) && asked.get_view("properties") is .Some(p) { p.encode() } else { "{\"$AS_JSON\":{\"type\":\"string\",\"title\":\"Answer as JSON\",\"description\":${json("An object that fits ${a.form}")}}}" }
+        let required = if is_flat(a.form) && asked.get_view("required") is .Some(r) { r.encode() } else { "[\"$AS_JSON\"]" }
+        return "${json(input_key(a))}:{\"method\":\"elicitation/create\",\"params\":{\"mode\":\"form\",\"message\":${json(a.question())},\"requestedSchema\":{\"type\":\"object\",\"properties\":$fields,\"required\":$required}}}"
+    }
     "${json(input_key(a))}:{\"method\":\"elicitation/create\",\"params\":{\"mode\":\"form\",\"message\":${json(a.question())},\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"note\":{\"type\":\"string\",\"title\":\"Note for the agent\"}}}}}"
+}
+
+/// The field for an answer that is too complex for a form in MCP.
+const AS_JSON: str = "answer_as_json"
+
+/// What the person filled in, from an answer to [[OpenApproval.elicitation]].
+fn elicited(a: OpenApproval, content: std.json.Value) -> Option<std.json.Value> {
+    if a.form.is_empty() { return .None }
+    if is_flat(a.form) { return .Some(content.clone()) }
+    let read = try std.json.Value.parse(text_at(content, AS_JSON))
+    read.ok()
 }
 
 fn input_key(a: OpenApproval) -> str { "approval-${a.approval}" }
@@ -58,6 +79,7 @@ fn Listener.waits(mut l: Listener, all: Vec<OpenApproval>) -> str {
         .ResponsesWhole => out.push(l.response("completed", ""))
         // Programs that use Chat Completions can't be asked, so their runs never wait.
         .Own | .Chat | .ChatWhole => {}
+        .Invoked | .InvokedWhole => out.push(l.invocation_waits(all))
     }
     out
 }
@@ -75,9 +97,9 @@ const NEEDS_INPUT: str = "TASK_STATE_INPUT_REQUIRED"
 /// What an A2A client is told to ask its user, for people and for programs.
 fn Listener.a2a_question(l: Listener) -> str {
     let lines: Vec<str> = []
-    for a in l.asks { lines.push(a.question()) }
+    for a in l.asks { lines.push(if a.form.is_empty() { a.question() } else { "${a.question()} (question ${a.approval})" }) }
     let number = if l.has_waited { " ${l.asks[l.asks.len() - 1].approval}" } else { "" }
-    lines.push("Answer in this task with \"approve$number\" or \"decline$number\".")
+    if l.asks.len() == 1 && asks_for_words(l.asks[0].form) { lines.push("Answer in this task, or with \"decline$number\".") } else if l.asks.any({ a => !a.form.is_empty() }) { lines.push("Answer in this task with a part of data like {\"decisions\":[{\"approval\":${l.asks[0].approval},\"approved\":true,\"answer\":{…}}]}, where the answers fit the forms.") } else { lines.push("Answer in this task with \"approve$number\" or \"decline$number\".") }
     ",\"message\":{\"messageId\":${json("${l.run}-asks-${l.asks[0].approval}")},\"taskId\":${json(l.run)},\"contextId\":${json(l.thread)},\"role\":\"ROLE_AGENT\",\"parts\":[{\"text\":${json(std.text.join(lines, "\n"))}},{\"data\":${std.json.encode(WaitingBody { approvals: l.asks.clone() })},\"mediaType\":\"application/json\"}]}"
 }
 
@@ -86,7 +108,11 @@ fn Listener.a2a_question(l: Listener) -> str {
 /// Wakes the run with the user's answers, which have to settle everything that it waits for.
 fn settle_all(run: str, caller: Caller, answers: Vec<Answer>, jobs: std.sync.Channel<str>) needs { sql.Db } fails { sql.Error, Refused } {
     for o in left_open(run)? { if !answers.any({ a => a.approval == o.approval }) { fail Refused { why: "Answer everything that the agent waits for." } } }
-    if answer_approvals(run, caller.id, answers)? is .NotOpen { fail NOT_OPEN }
+    match answer_approvals(run, caller.id, answers)? {
+        .NotOpen => fail NOT_OPEN
+        .Misfit { why } => fail Refused { why }
+        .Taken => {}
+    }
     let _ = jobs.try_send(run.clone())
 }
 
@@ -142,7 +168,9 @@ fn ag_ui_go_on(viewer: u64, input: std.json.Value, waiting: str, place: Option<P
             let id = if text_at(r, "interruptId").is_empty() { text_at(r, "interrupt_id") } else { text_at(r, "interruptId") }
             let .Some(approval) = approval_in(id, "$waiting-") else { fail NOT_OPEN }
             let payload = if r.get_view("payload") is .Some(p) { p.to_owned() } else { std.json.Value.Null }
-            answers.push(Answer { approval, approved: text_at(r, "status") == "resolved" && is_yes(payload, ["approved", "accepted"]), note: text_at(payload, "note") })
+            let is_question = left_open(waiting)?.any({ o => o.approval == approval && !o.form.is_empty() })
+            let resolved = text_at(r, "status") == "resolved"
+            answers.push(if is_question { Answer { approval, approved: resolved, answer: .Some(payload) } } else { Answer { approval, approved: resolved && is_yes(payload, ["approved", "accepted"]), note: text_at(payload, "note") } })
         }
         settle_all(waiting, caller, answers, jobs)?
     }
@@ -159,10 +187,15 @@ fn a2a_answers(message: std.json.Value, open: Vec<OpenApproval>, has_waited: boo
     let answers: Vec<Answer> = []
     for part in list_at(message, "parts") {
         if part.get_view("data") is .Some(data) {
-            for d in list_at(data, "decisions") { answers.push(Answer { approval: whole_at(d, "approval"), approved: yes_at(d, "approved"), note: text_at(d, "note") }) }
+            for d in list_at(data, "decisions") { answers.push(Answer { approval: whole_at(d, "approval"), approved: yes_at(d, "approved"), note: text_at(d, "note"), answer: if d.get_view("answer") is .Some(v) { .Some(v.to_owned()) } else { .None } }) }
             return answers
         }
         let words = std.text.ascii_lower_str(text_at(part, "text").trim().replace(".", "").replace("!", "")).split(" ")
+        // One question that wants nothing but text is answered by whatever is said.
+        let declines = words.len() == 1 && (words[0] == "decline" || words[0] == "declined")
+        if open.len() == 1 && asks_for_words(open[0].form) && !declines && !text_at(part, "text").trim().is_empty() {
+            return [Answer { approval: open[0].approval, approved: true, answer: answer_from(open[0].form, text_at(part, "text")) }]
+        }
         let yes = words[0] == "approve" || words[0] == "approved" || words[0] == "yes"
         if words.len() > 2 || (!yes && words[0] != "decline" && words[0] != "declined" && words[0] != "no") { return [] }
         // Somebody has just answered it all.
@@ -214,8 +247,8 @@ fn mcp_go_on(viewer: u64, params: std.json.Value, caller: Caller, jobs: std.sync
     let answers: Vec<Answer> = []
     for o in left_open(run)? {
         let .Some(r) = responses.get_view(input_key(o)) else { continue }
-        let note = if r.get_view("content") is .Some(c) { text_at(c, "note") } else { "" }
-        answers.push(Answer { approval: o.approval, approved: text_at(r, "action") == "accept", note })
+        let content = if r.get_view("content") is .Some(c) { c.to_owned() } else { std.json.Value.Null }
+        answers.push(Answer { approval: o.approval, approved: text_at(r, "action") == "accept", note: if o.form.is_empty() { text_at(content, "note") } else { "" }, answer: elicited(o, content) })
     }
     let named = listener.clone()
     named.thread = session_of(run, caller.id)? ?? ""
@@ -267,7 +300,18 @@ fn responses_go_on(viewer: u64, run: str, answers: Vec<Answer>, said: Option<Pla
     let theirs = listener.clone()
     theirs.run = run.clone()
     theirs.part = ".$seq"
-    if !answers.is_empty() { settle_all(run, caller, answers, jobs)? }
+    keep_response_name(theirs.called, run, theirs.part)?
+    if !answers.is_empty() {
+        // The only place for an answer in this protocol is the reason.
+        let filled: Vec<Answer> = []
+        let open = left_open(run)?
+        for a in answers {
+            let answer = a.clone()
+            if open.find_index({ o => o.approval == a.approval && !o.form.is_empty() }) is .Some(at) { answer.answer = answer_from(open[at].form, a.note); answer.note = "" }
+            filled.push(answer)
+        }
+        settle_all(run, caller, filled, jobs)?
+    }
     if said is .Some(p) { say_all(run, caller, p.messages, jobs)? }
     if later { return json_reply(theirs.response("queued", "")) }
     let stream = watch(viewer, run, seq, theirs, "")?

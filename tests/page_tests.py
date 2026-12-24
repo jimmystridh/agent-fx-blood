@@ -151,6 +151,27 @@ def the_user_approves_or_declines_what_an_agent_wants_to_do(page):
     assert "Not today" in page.locator(".tool pre").last.text_content()
     same_after_reload(page)
 
+def rounds(*all): return "rounds " + json.dumps(all)
+
+def questions_are_answered_in_a_form(page):
+    ask(page, "flow go", "trip"); expect(page.locator(".approval")).to_have_count(1); one = card(page)
+    assert one.locator("h3").inner_text() == "Where do you want to go?" and one.locator(".name").all_inner_texts() == ["To", "Nights", "With breakfast (optional)"] and "The city" in one.inner_text(), one.inner_text()
+    one.get_by_role("button", name="Answer").click(); expect(page.locator(".problem")).to_have_text("Fill in to first.")
+    one.get_by_label("To", exact=True).fill("Rome"); one.get_by_label("Nights").fill("2"); one.get_by_label("Yes").check(); one.get_by_role("button", name="Answer").click(); finished(page)
+    expect(page.locator(".run > .text")).to_have_text(["notes: 2 nights in Rome"]); expect(page.locator(".approval")).to_have_count(0)
+    page.reload(); finished(page); expect(page.locator(".run > .text")).to_have_text(["notes: 2 nights in Rome"])
+    ask(page, rounds([["ask_user", {"question": "Which colours?", "choices": ["Red", "Blue", "Green"], "several": True}]], "thanks"), "careful"); expect(page.locator(".approval")).to_have_count(1)
+    card(page).get_by_label("Red").check(); card(page).get_by_label("Green").check(); card(page).get_by_role("button", name="Answer").click(); finished(page)
+    assert page.locator(".tool pre").last.text_content() == "Red\nGreen"
+
+def lists_and_hidden_content_are_shown(page):
+    ask(page, rounds([["update_todos", {"add": ["Look", "Tell"]}], ["whoami", {}]], "You are [$REF1].", [["update_todos", {"done": [{"id": 1, "how": "looked"}, {"id": 2}]}]], "All of it: [$REF1]"), "careful"); finished(page)
+    for _ in range(2):
+        expect(page.locator(".todos li")).to_have_count(2); assert page.locator(".todos li.done").count() == 2 and page.locator(".todos .state").inner_text() == "2 of 2"
+        assert "ada@example.com" in page.locator(".run > .text").last.inner_text() and "var_" not in page.locator(".run").inner_text().split("All of it")[1]
+        assert "- 1: Look" in page.locator(".note .said").first.text_content()
+        page.reload(); finished(page)
+
 def an_approval_shows_exactly_what_will_be_used(page):
     note = FOLDER / f"{uuid.uuid4()}"; long = "word " * 400; path = json.dumps(str(note))
     raw = [f'{{"path": {path}, "line": 9007199254740993}}', f'{{"path": {path}, "line": "a", "line": "b"}}', json.dumps({"path": str(note), "line": "to \u202eab"}), json.dumps({"line": long, "path": str(note)})]
@@ -369,20 +390,35 @@ def what_was_not_read_can_be_sent_again(page):
     page.click("#stop"); expect(page.locator(".problem")).to_have_text("Stopped.")
     assert page.input_value("#input") == "say two" and page.locator(".waiting > *").count() == 0
 
+def answer_is(page, parts):
+    message = json.dumps({"role": "assistant", "parts": parts}, separators=(",", ":")).replace("'", "''")
+    run = psql("SELECT id FROM runs ORDER BY created_at DESC LIMIT 1", page.database)
+    psql(f"UPDATE events SET body = '{message}' WHERE run = '{run}' AND seq = (SELECT max(seq) - 1 FROM events WHERE run = '{run}')", page.database)
+    page.reload(); page.wait_for_selector(".run .text")
+
 def sources_are_linked_where_they_belong(page):
     text = "Öl kostar **5 kr**. `x`\n\n- Ja\n"
     ask(page, "text " + json.dumps(text)); finished(page)
     at = lambda words: len(text[:text.index(words) + len(words)].encode())
     links = [{"title": "A <b>", "url": "https://a.example/1"}, {"title": "bad", "url": "javascript:alert(1)"}]
     source = {"Sources": {"links": links, "marks": [{"end": at("kr**."), "link": 0}, {"end": at("Ja"), "link": 1}, {"end": 9999, "link": 0}], "suggestions": "<style>a{color:red}</style><a href='https://google.example'>chip</a>"}}
-    message = json.dumps({"role": "assistant", "parts": [{"Text": {"text": text}}, source]}, separators=(",", ":")).replace("'", "''")
-    run = psql("SELECT id FROM runs ORDER BY created_at DESC LIMIT 1", page.database)
-    psql(f"UPDATE events SET body = '{message}' WHERE run = '{run}' AND seq = (SELECT max(seq) - 1 FROM events WHERE run = '{run}')", page.database)
-    page.reload(); page.wait_for_selector(".sources")
+    answer_is(page, [{"Text": {"text": text}}, source])
     assert page.locator(".run > .text p").first.inner_text() == "Öl kostar 5 kr.1 x" and page.locator(".run > .text li").inner_text() == "Ja"
     assert page.locator(".mark a").get_attribute("href") == "https://a.example/1" and page.locator(".sources a").count() == 1
     assert page.locator(".sources").inner_text() == "Sources: 1 A <b> · 2 bad"
     expect(page.frame_locator(".suggestions").locator("a")).to_have_text("chip")
+
+def places_in_documents_can_be_read(page):
+    ask(page, 'text "Open now."'); finished(page)
+    links = [{"title": "Hours.pdf", "url": "", "file": "f1", "page": 3, "quote": "Open <b>nine</b> to five"}, {"title": "Notes.md", "url": "", "file": "f2", "page": 0, "quote": "Closed on Sundays"}, {"title": "Old.txt", "url": "", "file": "f3", "page": 0, "quote": ""}]
+    answer_is(page, [{"Used": {"name": "file_search", "args": '["hours"]', "output": "Hours.pdf: Open <i>nine</i>", "failed": False}}, {"Text": {"text": "Open now."}}, {"Sources": {"links": links, "marks": [{"end": 8, "link": 0}, {"end": 8, "link": 1}, {"end": 8, "link": 2}], "suggestions": ""}}])
+    assert page.locator(".sources").inner_text() == "Sources: 1 Hours.pdf, page 3 · 2 Notes.md · 3 Old.txt"
+    page.locator(".mark button").first.click(); expect(page.locator(".quoted")).to_have_text("Open <b>nine</b> to five")
+    page.locator(".sources button").nth(1).click(); expect(page.locator(".quoted")).to_have_text("Closed on Sundays")
+    assert page.locator("[aria-expanded=true]").count() == 2
+    page.locator(".sources button").nth(1).click(); expect(page.locator(".quoted")).to_have_count(0)
+    used = page.locator(".tool"); expect(used.locator(".name")).to_have_text("file search"); used.locator("summary").click()
+    expect(used.locator("pre").last).to_have_text("Hours.pdf: Open <i>nine</i>")
 
 def a_shortened_conversation_says_so(page):
     for i in range(3): ask(page, f"say {i} " + "word " * 25, "brief"); finished(page)
@@ -411,8 +447,8 @@ def everything_fits_on_a_phone(page):
     page.click("#menu"); expect(page.locator("#side")).to_be_visible()
     page.keyboard.press("Escape"); expect(page.locator("#side")).to_be_hidden()
 
-TESTS = [the_user_approves_or_declines_what_an_agent_wants_to_do, an_approval_shows_exactly_what_will_be_used, a_double_click_decides_only_once, a_tool_is_approved_for_the_whole_conversation, the_user_writes_something_else_or_stops_what_waits, a_workflow_waits_for_the_user, an_answer_can_start_over_from_a_step, thoughts_code_and_pictures_are_shown, a_recording_can_be_played, files_are_sent_and_shown, a_large_picture_is_made_smaller, files_can_be_dropped_and_pasted, unusable_files_come_back_with_the_reason, something_can_be_added_while_it_answers, a_slow_message_is_not_mistaken_for_a_quick_one, what_was_not_read_can_be_sent_again,
-         sources_are_linked_where_they_belong, a_shortened_conversation_says_so, documents_and_facts_can_be_managed, model_text_never_becomes_markup, common_markdown_is_understood, a_tool_call_can_be_opened_and_looks_the_same_after_a_reload, steps_of_a_workflow_are_shown_with_their_results, a_stopped_answer_can_be_continued,
+TESTS = [questions_are_answered_in_a_form, lists_and_hidden_content_are_shown, the_user_approves_or_declines_what_an_agent_wants_to_do, an_approval_shows_exactly_what_will_be_used, a_double_click_decides_only_once, a_tool_is_approved_for_the_whole_conversation, the_user_writes_something_else_or_stops_what_waits, a_workflow_waits_for_the_user, an_answer_can_start_over_from_a_step, thoughts_code_and_pictures_are_shown, a_recording_can_be_played, files_are_sent_and_shown, a_large_picture_is_made_smaller, files_can_be_dropped_and_pasted, unusable_files_come_back_with_the_reason, something_can_be_added_while_it_answers, a_slow_message_is_not_mistaken_for_a_quick_one, what_was_not_read_can_be_sent_again,
+         sources_are_linked_where_they_belong, places_in_documents_can_be_read, a_shortened_conversation_says_so, documents_and_facts_can_be_managed, model_text_never_becomes_markup, common_markdown_is_understood, a_tool_call_can_be_opened_and_looks_the_same_after_a_reload, steps_of_a_workflow_are_shown_with_their_results, a_stopped_answer_can_be_continued,
          a_failure_is_explained, a_lost_connection_loses_and_repeats_nothing, problems_are_said_in_plain_words, another_conversation_can_be_opened_while_one_answers, a_long_answer_is_followed_to_its_end, a_long_conversation_can_be_read_from_the_start, deleting_a_conversation_takes_two_clicks,
          shift_enter_makes_a_new_line, everything_fits_on_a_phone]
 

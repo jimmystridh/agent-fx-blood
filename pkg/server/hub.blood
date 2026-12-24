@@ -176,7 +176,7 @@ fn public_message(m: agent.Message) -> agent.Message {
     let shown: Vec<agent.Part> = []
     for p in m.parts {
         match p {
-            .Opaque { .. } => {}
+            .Opaque { provider, .. } => if agent.is_for_readers(provider) { shown.push(p.clone()) }
             .Sources { links, marks, suggestions } => shown.push(.Sources { links: links.clone(), marks: marks.clone(), suggestions: if suggestions.is_empty() { "" } else { "yes" } })
             _ => shown.push(p.clone())
         }

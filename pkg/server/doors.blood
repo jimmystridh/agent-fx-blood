@@ -11,14 +11,14 @@ fn refusal(r: Refused) -> http.Outcome { problem(r.status, r.code, r.why) }
 
 /// Starts a run and answers with what happens in it, in the listener's words.
 fn begin(viewer: u64, session: str, caller: Caller, name: str, message: agent.Message, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
-    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { std.sys.Clock, sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     begin_as(new_id()?, viewer, session, caller, name, [message.clone()], jobs, listener)?
 }
 
 /// Like [[begin]], with a new run's ID that is known already, and perhaps with several messages.
 fn begin_as(run: str, viewer: u64, session: str, caller: Caller, name: str, messages: Vec<agent.Message>, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
-    needs { sql.Db, Hub } fails { sql.Error, Refused }
+    needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error, Refused }
 {
     if caller.brought.problem() is .Some(why) { fail Refused { why } }
     let created = create_run(run, session, caller, name, messages)?
@@ -88,7 +88,7 @@ fn agent_called(agents: [AgentInfo], slugged: str) -> AgentInfo fails { Refused 
 // ---- AG-UI
 
 fn ag_ui(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>) -> http.Outcome
-    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { std.sys.Clock, sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     let who = agent_called(agents, req.param(0) ?? "")?
     let input = json_body(req)?
@@ -175,10 +175,10 @@ fn ag_ui_content(m: std.json.Value) -> Words {
 // ---- A2A
 
 /// Describes one agent, at the address the client used.
-fn agent_card(req: http.Request, a: AgentInfo) -> http.Outcome {
+fn agent_card(req: http.Request, a: AgentInfo, at: str = "") -> http.Outcome {
     let host = req.header("host") ?? "localhost"
     let here = host.starts_with("localhost") || host.starts_with("127.0.0.1") || host.starts_with("[::1]")
-    let url = "${if here { "http" } else { "https" }}://$host/a2a/${slug(a.name, "-")}"
+    let url = if !at.is_empty() { at.clone() } else { "${if here { "http" } else { "https" }}://$host/a2a/${slug(a.name, "-")}" }
     let modes = "[\"text/plain\",\"application/pdf\",\"image/png\",\"image/jpeg\",\"image/gif\",\"image/webp\",\"application/json\"]"
     let about = json(a.about)
     let skill = "{\"id\":${json(slug(a.name, "-"))},\"name\":${json(a.name)},\"description\":$about,\"tags\":[\"chat\"]}"
@@ -209,10 +209,10 @@ const NO_METHOD: i64 = -32601
 const BAD_PARAMS: i64 = -32602
 const INTERNAL: i64 = -32603
 
-fn a2a(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>) -> http.Outcome
-    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+fn a2a(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>, host: Host) -> http.Outcome
+    needs { std.sys.Clock, sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
-    let who = agent_called(agents, req.param(0) ?? "")?
+    let who = if req.param(0) is .Some(name) { agent_called(agents, name)? } else { hosted_agent(agents, host, "")? }
     let request = json_body(req)?
     let id = rpc_id(request)? ?? "null"
     let version = req.header("a2a-version") ?? ""
@@ -221,7 +221,7 @@ fn a2a(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync
 }
 
 fn a2a_call(viewer: u64, id: str, method: str, params: std.json.Value, who: AgentInfo, caller: Caller, jobs: std.sync.Channel<str>) -> http.Outcome
-    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { std.sys.Clock, sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     let run = text_at(params, "id")
     match method {
@@ -255,7 +255,7 @@ fn task_status(run: str, caller: Caller) -> str needs { sql.Db } fails { sql.Err
 
 /// A message starts a task, or adds to one that is going on.
 fn a2a_send(viewer: u64, id: str, params: std.json.Value, who: AgentInfo, caller: Caller, jobs: std.sync.Channel<str>, style: Style) -> http.Outcome
-    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { sql.Db, Hub, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused }
 {
     let message = if params.get_view("message") is .Some(m) { m.to_owned() } else { fail Refused { why: "Send a message." } }
     let said = a2a_content(message)?
@@ -345,7 +345,7 @@ const FOR_EVERYONE_AWHILE: str = "\"resultType\":\"complete\",\"ttlMs\":300000,\
 
 /// Offers every agent as a tool. No session is kept between requests, so any instance can answer.
 fn mcp(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>) -> http.Outcome
-    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { std.sys.Clock, sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     let request = json_body(req)?
     let .Some(id) = rpc_id(request)? else { return .Reply(http.Response.status(202)) }
@@ -380,7 +380,7 @@ fn mcp_tool(a: AgentInfo) -> str {
 }
 
 fn mcp_ask(viewer: u64, id: str, params: std.json.Value, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>, can_be_asked: bool) -> http.Outcome
-    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { sql.Db, Hub, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused }
 {
     let name = text_at(params, "name")
     let who: Option<AgentInfo> = .None

@@ -7,10 +7,12 @@ pub struct Config {
     /// On this computer only: a proxy goes in front, since browsers and IAP send larger headers than
     /// Blood's HTTP server accepts.
     port: u16 = 8090
-    database: pg.Config
-    database_connections: u64 = 5
+    database: Database
     limits: Limits = Limits {}
 }
+
+/// Where conversations are kept. With a file, there can be only one instance of the server.
+pub enum Database { Postgres { config: pg.Config, connections: u64 = 5 }, File { path: str } }
 
 pub struct Misconfigured { why: str }
 
@@ -26,8 +28,13 @@ fn number_setting(name: str, otherwise: u64) -> u64 needs { std.sys.Env } fails 
 /// Cloud Run sets `K_SERVICE` in every service.
 fn on_cloud_run() -> bool needs { std.sys.Env } { std.sys.Env.var("K_SERVICE").is_some() }
 
-pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Misconfigured } {
-    let database = pg.Config {
+fn database_from_env() -> Database needs { std.sys.Env } fails { Misconfigured } {
+    let path = setting("DATABASE_FILE", if is_hosted_by_foundry() { "${setting("HOME", "/home/session")}/agents.db" } else { "" })
+    if !path.is_empty() {
+        if on_cloud_run() { fail Misconfigured { why: "DATABASE_FILE would be lost with the instance, so it isn't allowed on Cloud Run" } }
+        return .File { path }
+    }
+    let config = pg.Config {
         host: setting("DATABASE_HOST", "127.0.0.1")
         port: number_setting("DATABASE_PORT", 5432)?.to_u16()
         user: setting("DATABASE_USER", "agent")
@@ -36,10 +43,13 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Misconfigured }
         sslmode: .Disable
         application_name: "agent.server"
     }
+    .Postgres { config, connections: number_setting("DATABASE_CONNECTIONS", 5)? }
+}
+
+pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Misconfigured } {
     Config {
         port: number_setting("SERVER_PORT", 8090)?.to_u16()
-        database
-        database_connections: number_setting("DATABASE_CONNECTIONS", 5)?
+        database: database_from_env()?
         limits: Limits { active_runs: number_setting("ACTIVE_RUNS", 50)?, run_ms: number_setting("RUN_SECONDS", 900)? * 1000, tool_ms: number_setting("TOOL_SECONDS", 90)? * 1000, keep_days: number_setting("KEEP_DAYS", 90)? }
     }
 }
@@ -95,6 +105,10 @@ fn start_signed_in(move config: Config) needs { Agents, Log, Traces, std.sys.Hos
 }
 
 fn start_learned(move config: Config) needs { Agents, Log, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+    if is_hosted_by_foundry() {
+        provide { SignIn.Foundry(foundry_from_env(Agents.list())?) } { serve(move config)? }
+        return
+    }
     if std.sys.Env.var("DEV_USER") is .Some(email) {
         if on_cloud_run() { fail Misconfigured { why: "DEV_USER turns sign-in off, so it isn't allowed on Cloud Run" } }
         provide { SignIn.Dev(email) } { serve(move config)? }
@@ -109,52 +123,71 @@ const STARTUP_ATTEMPTS: u64 = 30
 
 /// Creates missing tables. The database proxy starts at the same time as this server, so the first
 /// attempts may come too early.
-fn prepare(pool: sql.pg.Pool) needs { Log, std.sys.Host } fails { Misconfigured } {
+fn prepare() needs { sql.Db, Log, std.sys.Clock } fails { Misconfigured } {
     for attempt in 1..=STARTUP_ATTEMPTS {
-        provide { sql.pg.Pooled(pool) } {
-            let made = try set_up_tables()
-            if made is .Ok(_) { return }
-            if made is .Err(e) { Log.write(LogEntry { severity: .Warning, message: "database not ready (attempt $attempt): $e" }) }
-        }
+        let made = try set_up_tables()
+        if made is .Ok(_) { return }
+        if made is .Err(e) { Log.write(LogEntry { severity: .Warning, message: "database not ready (attempt $attempt): $e" }) }
         std.sys.Clock.sleep(std.time.millis(1000))
     }
     fail Misconfigured { why: "the database can't be used" }
 }
 
-pub fn serve(move config: Config) needs { Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks } fails { Misconfigured } {
+pub fn serve(move config: Config) needs { Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+    match config.database {
+        .File { path } => {
+            try {
+                provide { sql.sqlite.Open(path, readers: FILE_READERS) } { serve_with(config.port, config.limits)? }
+            } catch { Misconfigured { why } => fail Misconfigured { why }, e => fail Misconfigured { why: "the file $path can't be used as a database: $e" } }
+        }
+        .Postgres { config: database, connections } => {
+            let pool_config = sql.pg.PoolConfig { pg: database, max_size: connections, acquire_timeout_ms: 10000, test_on_checkout: true }
+            let pool = sql.pg.Pool.open(pool_config) catch { e => fail Misconfigured { why: "database settings: $e" } }
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { serve_with(config.port, config.limits)? }
+        }
+    }
+}
+
+const FILE_READERS: u64 = 4
+
+fn serve_with(port: u16, limits: Limits) needs { sql.Db, Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     let program = std.sys.Process.self_path() catch { _ => fail Misconfigured { why: "the program can't find itself" } }
-    let pool_config = sql.pg.PoolConfig { pg: config.database, max_size: config.database_connections, acquire_timeout_ms: 10000, test_on_checkout: true }
-    let pool = sql.pg.Pool.open(pool_config) catch { e => fail Misconfigured { why: "database settings: $e" } }
-    defer pool.close()
-    prepare(pool)?
+    let telegram = telegram_from_env(Agents.list())?
+    prepare()?
     let term = std.sys.Signals.open([.Term, .Int]) catch { _ => fail Misconfigured { why: "stop signals can't be received" } }
     defer { let _ = try term.close() }
     let api = http.WorkerPool.new(http.WorkerConfig { workers: API_WORKERS, max_response_bytes: 67108864, offload: http.OffloadOptions { max_in_flight: 256 } }) catch {
         http.WorkerLimitExceeded { limit, .. } => fail Misconfigured { why: "only $limit threads are available" }
     }
     defer api.release()
-    let address = http.ServerConfig { port: config.port, config: http.Config { max_body: LARGEST_UPLOAD_BYTES } }
-    let (server, handle) = http.BoundServer.bind(address) catch { e => fail Misconfigured { why: "port ${config.port} can't be used: ${e.kind.message()}" } }
-    let desk = Desk { program, limits: config.limits, handle: move handle, jobs: std.sync.Channel.new(1024), memory: std.sync.Semaphore.new(BYTES_IN_RUNS), traces_content: setting("TRACES_CONTENT", "no") == "yes" }
+    let address = http.ServerConfig { port, config: http.Config { max_body: LARGEST_UPLOAD_BYTES } }
+    let (server, handle) = http.BoundServer.bind(address) catch { e => fail Misconfigured { why: "port $port can't be used: ${e.kind.message()}" } }
+    let desk = Desk { program, limits, handle: move handle, jobs: std.sync.Channel.new(1024), memory: std.sync.Semaphore.new(BYTES_IN_RUNS), traces_content: setting("TRACES_CONTENT", "no") == "yes" }
     defer desk.release()
-    Log.write(LogEntry { message: "listening on port ${config.port}" })
+    let errands: std.sync.Channel<Errand> = std.sync.Channel.new(API_WORKERS)
+    defer errands.close_drain({ move e => e.end() })
+    Log.write(LogEntry { message: "listening on port $port" })
     provide { Hub.Memory } {
-        provide { Api(desk.jobs, pool, Agents.list()), http.SseHub.None } {
+        provide { Api(desk.jobs, errands, sql.Db.dialect(), Agents.list()), http.SseHub.None } {
             scope {
                 let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-                crew.push_linear(fork { keep_house(desk, pool) })
+                crew.push_linear(fork { keep_house(desk) })
                 crew.push_linear(fork { send_traces(desk.jobs) })
-                crew.push_linear(fork { learn_meanings(desk.jobs, pool) })
+                crew.push_linear(fork { learn_meanings(desk.jobs) })
                 crew.push_linear(fork { api.run() })
-                for _ in 0..desk.limits.active_runs { crew.push_linear(fork { run_queued(desk, pool) }) }
+                crew.push_linear(fork { if telegram is .Some(t) { hear_telegram(t, desk.jobs) } })
+                crew.push_linear(fork { if telegram is .Some(t) { tell_telegram(t, desk.jobs) } })
+                for i in 0..desk.limits.active_runs + API_WORKERS { crew.push_linear(fork { if i < API_WORKERS { run_errands(errands) } else { run_queued(desk) } }) }
                 provide { http.WorkerLane.FromPool(api) } {
-                    provide { Front, http.Ticker.None, http.PipeLane.None } {
+                    provide { Front(if SignIn.host().foundry is .Some(f) { f.session } else { "" }), http.Ticker.None, http.PipeLane.None } {
                         let ran: Option<()> = try { server.run_on_signals(term)? }
                         Log.write(if ran.is_some() { LogEntry { message: "no longer listening" } } else { LogEntry { severity: .Error, message: "the server failed" } })
                     }
                 }
                 std.sync.Channel.close(desk.jobs)
                 api.close()
+                std.sync.Channel.close(errands)
                 std.Vec.drain_with(move crew, { move t => std.tasks.Task.join_ok(move t) })
                 Traces.send()
             }

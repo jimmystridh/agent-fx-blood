@@ -129,6 +129,9 @@ main { position: relative; display: grid; grid-template-rows: minmax(0, 1fr) aut
 .sources { margin: -.2rem 0 .9rem; font-size: .8rem; color: var(--quiet); overflow-wrap: anywhere; }
 .sources a { color: inherit; text-decoration-color: var(--line); text-underline-offset: .18em; }
 .sources a:hover { color: var(--vein); }
+.sources button, .mark button { padding: 0; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; text-align: left; text-decoration: underline dotted var(--line); text-underline-offset: .18em; }
+.sources button:hover, .sources [aria-expanded="true"] { color: var(--vein); }
+.quoted { margin: 0 0 .9rem; padding-left: 1rem; border-left: 2px solid var(--line); font-size: .85rem; color: var(--quiet); white-space: pre-wrap; overflow-wrap: anywhere; }
 .suggestions { display: block; width: 100%; margin: 0 0 .8rem; border: 0; }
 
 .work { margin: 0 0 1rem; font-size: .88rem; }
@@ -141,6 +144,13 @@ main { position: relative; display: grid; grid-template-rows: minmax(0, 1fr) aut
 .work summary::-webkit-details-marker { display: none; }
 .work summary:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); }
 .work .name { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: .8rem var(--machine); }
+.work .todos > summary .name { font: .88rem var(--speaking); max-width: none; color: var(--quiet); }
+.todos ul { margin: .1rem 0 .6rem; padding: 0; list-style: none; display: grid; gap: .28rem; }
+.todos li { position: relative; padding-left: 1.6rem; font-size: .95rem; overflow-wrap: anywhere; }
+.todos li::before { content: ""; position: absolute; left: .1rem; top: .28em; width: .72rem; height: .72rem; border: 1.5px solid var(--quiet); border-radius: .2rem; }
+.todos li.done { color: var(--quiet); }
+.todos li.done::before { border-color: var(--vein); background: var(--vein); }
+.todos small { display: block; font-size: .82rem; }
 .work .note > summary .name { font: .88rem var(--speaking); max-width: none; color: var(--quiet); }
 .work .step > summary .name { font: 600 .88rem var(--speaking); max-width: 9rem; }
 .work .what { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--quiet); }
@@ -162,11 +172,19 @@ main { position: relative; display: grid; grid-template-rows: minmax(0, 1fr) aut
 .approval dt:has(.size) + dd { padding: .4rem .6rem; border: 1px solid var(--line); border-radius: .4rem; }
 .approval h3:focus { outline: none; }
 .approval h3:focus-visible { outline: 2px solid var(--vein); outline-offset: .3rem; }
+.approval .field { display: grid; gap: .25rem; margin-top: .75rem; }
+.approval .field .name { font-size: .92rem; font-weight: 600; }
+.approval .field .about { color: var(--quiet); font-size: .85rem; }
+.approval .field textarea, .approval .field input[type="number"] { width: 100%; padding: .45rem .55rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--paper); color: inherit; font: inherit; font-size: .95rem; resize: vertical; }
+.approval .field textarea:focus-visible, .approval .field input:focus-visible { outline: 2px solid var(--vein); outline-offset: 1px; }
+.approval .options { display: grid; gap: .1rem; }
+.approval .options label { display: flex; align-items: baseline; gap: .55rem; padding: .3rem 0; cursor: pointer; overflow-wrap: anywhere; }
+.approval .options input { flex: none; margin: 0; padding: 0; accent-color: var(--vein); }
 .approval .choices { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .85rem; }
 .approval .choices .small { padding: .3rem .85rem; font-size: .85rem; color: var(--ink); }
 .approval .choices .yes { border-color: var(--ink); background: var(--ink); color: var(--paper); font-weight: 600; }
 .approval .choices :disabled { opacity: .55; cursor: default; }
-.approval input { flex: 1 1 11rem; min-width: 0; padding: .3rem .1rem; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: none; color: inherit; font: .88rem var(--speaking); }
+.approval .choices input { flex: 1 1 11rem; min-width: 0; padding: .3rem .1rem; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: none; color: inherit; font: .88rem var(--speaking); }
 .needed { display: inline-block; width: .5rem; height: .5rem; margin-right: .45rem; border-radius: 50%; background: var(--vein); vertical-align: .08em; }
 
 .text { font: 1.09rem/1.62 var(--reading); overflow-wrap: anywhere; }
@@ -192,8 +210,9 @@ main { position: relative; display: grid; grid-template-rows: minmax(0, 1fr) aut
 .text th, .text td { min-width: 6.5rem; overflow-wrap: break-word; padding: .35rem .9rem .35rem 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
 .text th { font-weight: 600; } .text .right { text-align: right; } .text .center { text-align: center; }
 .text .mark { margin-left: .1em; font: .68em var(--speaking); line-height: 0; }
-.text .mark a { padding: 0 .15em; color: var(--quiet); text-decoration: none; }
-.text .mark a:hover { color: var(--vein); }
+.text .mark a, .text .mark button { padding: 0 .15em; color: var(--quiet); text-decoration: none; }
+.text .mark button { line-height: 1.2; }
+.text .mark a:hover, .text .mark button:hover, .text .mark [aria-expanded="true"] { color: var(--vein); }
 .text hr { border: 0; border-top: 1px solid var(--line); margin: 1.4rem 0; }
 
 .foot { display: flex; flex-wrap: wrap; gap: .3rem 1rem; align-items: center; font-size: .8rem; color: var(--quiet); }
@@ -499,7 +518,10 @@ function shownQuestion(text, files) {
 // ---- One question and its answer, built from the run's events. Old and running answers use the same code.
 
 const partsOf = (message, kind) => message.parts.flatMap(p => p[kind] ? [p[kind]] : []);
-const textOf = message => message.parts.map(p => p.Text?.text ?? "").join("");
+const saidIn = message => message.parts.map(p => p.Text?.text ?? "").join("");
+const noteOf = (message, kind) => message.parts.find(p => p.Opaque?.provider === kind)?.Opaque.json;
+/** What the model said, with the content that it referred to without having read it. */
+const textOf = message => { const whole = noteOf(message, "revealed"); return whole ? JSON.parse(whole) : saidIn(message); };
 const short = n => n < 1000 ? `${n}` : `${(n / 1000).toFixed(n < 10000 ? 1 : 0)}k`;
 /** Numbers that JavaScript would change are turned into texts, so that nobody sees another one than is used. */
 const exact = json => json.replace(/("(?:[^"\\]|\\.)*")|-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?/g, (found, text) => text || String(Number(found)) === found ? found : `"${found}"`);
@@ -550,8 +572,70 @@ function codeRow({ code, output, failed }) {
   return node;
 }
 
-const behindOf = message => message.parts.flatMap(p => p.Thought ? [thoughtRow(p.Thought.text)] : p.Code ? [codeRow(p.Code)] : []);
+/** A tool that the provider of the model used by itself. */
+function usedRow({ name, args, output, failed }) {
+  const node = row("tool", unturned(name).replaceAll("_", " "), glance(args));
+  for (const text of [args, output]) if (text.trim()) node.append(make("pre", "", unturned(text.trim())));
+  node.settle(failed, failed ? "failed" : "");
+  return node;
+}
+
+const behindOf = message => message.parts.flatMap(p => p.Thought ? [thoughtRow(p.Thought.text)] : p.Code ? [codeRow(p.Code)] : p.Used ? [usedRow(p.Used)] : []);
 const drawnIn = message => make("div", "drawn", ...partsOf(message, "File").map(f => shownFile({ ...f, address: `/v1/files/${f.id}` })));
+
+/** Steps that the library itself adds to an agent's work. */
+const STEPS = { summary: "Summary", aside: "Reading hidden content", check: "Checking the work" };
+
+/** The controls for a form, given as JSON Schema, and a function that reads what they say. */
+function formFields(schema) {
+  const required = schema.required ?? [], only = Object.keys(schema.properties ?? {}).length === 1, readers = [], nodes = [];
+  for (const [key, whole] of Object.entries(schema.properties ?? {})) {
+    const inner = whole.anyOf?.find(s => s.type !== "null") ?? whole, needed = required.includes(key) && !whole.anyOf;
+    const label = unturned(only && key === "answer" ? "" : key.replaceAll("_", " ").replace(/^./, c => c.toUpperCase()));
+    const { control, read } = formControl(inner, label || "Your answer", `f${Math.random().toString(36).slice(2)}`);
+    nodes.push(make("div", "field", ...(label ? [make("span", "name", needed ? label : `${label} (optional)`)] : []), ...(whole.description ? [make("span", "about", unturned(whole.description))] : []), control));
+    readers.push(() => {
+      const value = read();
+      if (value === undefined) {
+        if (needed) throw new Error(label ? `Fill in ${label.toLowerCase()} first.` : "Write or choose an answer first.");
+        return whole.anyOf ? [[key, null]] : [];
+      }
+      return [[key, value]];
+    });
+  }
+  return { nodes, read: () => Object.fromEntries(readers.flatMap(read => read())) };
+}
+
+function formControl(schema, label, group) {
+  const named = (control, read) => { control.setAttribute("aria-label", label); return { control, read }; };
+  const choices = (type, values, titles) => {
+    const inputs = values.map((value, i) => Object.assign(make("input"), { type, name: group, value: i }));
+    const control = make("div", "options", ...inputs.map((input, i) => make("label", "", input, make("span", "", unturned(titles[i])))));
+    control.setAttribute("role", type === "radio" ? "radiogroup" : "group");
+    return named(control, () => {
+      const picked = values.filter((_, i) => inputs[i].checked);
+      return type === "radio" ? picked[0] : picked.length ? picked : undefined;
+    });
+  };
+  if (schema.enum) return choices("radio", schema.enum, schema.enum.map(String));
+  if (schema.type === "boolean") return choices("radio", [true, false], ["Yes", "No"]);
+  if (schema.type === "array" && schema.items?.enum) return choices("checkbox", schema.items.enum, schema.items.enum.map(String));
+  if (schema.type === "number" || schema.type === "integer") {
+    const input = Object.assign(make("input"), { type: "number", step: schema.type === "integer" ? 1 : "any" });
+    return named(input, () => {
+      if (input.validity.badInput || input.validity.stepMismatch) throw new Error(`${label} has to be a ${schema.type === "integer" ? "whole " : ""}number.`);
+      return input.value === "" ? undefined : Number(input.value);
+    });
+  }
+  const area = Object.assign(make("textarea"), { rows: schema.type === "string" ? 2 : 4, maxLength: 20000 });
+  if (schema.type === "string") return named(area, () => area.value.trim() || undefined);
+  if (schema.type === "array" && schema.items?.type === "string") {
+    area.placeholder = "One on each line";
+    return named(area, () => { const lines = area.value.split("\n").map(l => l.trim()).filter(Boolean); return lines.length ? lines : undefined; });
+  }
+  area.placeholder = "As JSON";
+  return named(area, () => { if (!area.value.trim()) return undefined; try { return JSON.parse(area.value); } catch { throw new Error(`${label} isn't valid JSON.`); } });
+}
 
 class Answer {
   constructor(agent) {
@@ -561,6 +645,8 @@ class Answer {
     // What the user has said but the agent hasn't seen yet.
     this.waiting = make("div", "waiting");
     this.node.append(this.waiting, this.foot);
+    this.todos = new Map();
+    this.listing = new Map();
     this.calls = new Map();
     this.steps = new Map();
     this.asks = new Map();
@@ -587,6 +673,12 @@ class Answer {
 
   /** Messages with large files can arrive after ones that were sent later. */
   heard(message) {
+    if (noteOf(message, "application")) {
+      const node = row("note", "Told to go on", ""), text = textOf(message);
+      node.append(make("p", "said", text.replace(/^\[Note from the application: ([^]*)\]$/, "$1")));
+      node.settle(false, "");
+      return this.work().append(node);
+    }
     const files = partsOf(message, "File"), text = textOf(message), names = list => list.map(f => f.name).join("\n");
     const waiting = [...this.waiting.children];
     (waiting.find(({ unsent }) => unsent.text === text && names(unsent.files) === names(files)) ?? waiting[0])?.remove();
@@ -601,11 +693,33 @@ class Answer {
   }
 
   cite(sources, block) {
+    const quote = make("blockquote", "quoted"), openers = new Map();
+    const place = ({ title, file, page }) => (title || file || "document") + (page ? `, page ${page}` : "");
+    const opener = (n, source, ...children) => {
+      const node = make("button", "", ...children);
+      node.type = "button";
+      node.title = place(source);
+      node.setAttribute("aria-expanded", "false");
+      openers.set(node, n);
+      node.onclick = () => {
+        const shown = quote.isConnected && quote.dataset.of === String(n);
+        for (const [other, m] of openers) other.setAttribute("aria-expanded", String(!shown && m === n));
+        if (shown) return quote.remove();
+        quote.dataset.of = n;
+        quote.replaceChildren(source.quote);
+        line.after(quote);
+        if (node.closest("sup")) quote.scrollIntoView({ block: "nearest" });
+      };
+      return node;
+    };
+    const named = (source, i) => link(source.url, source.title || source.url) ?? (source.quote ? opener(i, source, place(source)) : place(source));
+    const line = make("p", "sources", "Sources: ", ...sources.links.flatMap((source, i) => [i ? " · " : "", `${i + 1} `, named(source, i)]));
     for (const mark of block.querySelectorAll("sup.mark")) {
-      const source = sources.links[mark.textContent - 1], to = source && link(source.url, mark.textContent);
-      if (to) { to.title = source.title; mark.replaceChildren(to); } else mark.remove();
+      const i = mark.textContent - 1, source = sources.links[i];
+      const to = source && (link(source.url, mark.textContent) ?? (source.quote ? opener(i, source, mark.textContent) : null));
+      if (to) { to.title = place(source); mark.replaceChildren(to); } else if (!source?.file && !source?.page) mark.remove();
     }
-    if (sources.links.length) this.put(make("p", "sources", "Sources: ", ...sources.links.flatMap(({ title, url }, i) => [i ? " · " : "", `${i + 1} `, link(url, title || url) ?? title])));
+    if (sources.links.length) this.put(line);
     if (sources.suggestions) this.suggestions = (this.suggestions ?? 0) + 1;
   }
 
@@ -645,7 +759,7 @@ class Answer {
   step(name) {
     let step = this.steps.get(name);
     if (!step) {
-      const label = name.replace(/\/\d+$/, "").replaceAll(/[-_]/g, " ");
+      const label = STEPS[name.split("/").at(-1)] ?? name.replace(/\/\d+$/, "").replaceAll(/[-_]/g, " ");
       const node = row("step", label[0].toUpperCase() + label.slice(1), "");
       const inner = make("div", "work");
       node.append(inner, sureButton("Start over from here", name, () => startOver(this.id, name)));
@@ -656,8 +770,23 @@ class Answer {
     return step;
   }
 
+  /** An agent's list of what is left to do, in one place for the whole answer. */
+  todo(key, parent, content) {
+    let todos;
+    try { todos = JSON.parse(content); } catch { return; }
+    const done = todos.filter(t => t.is_done).length;
+    const step = key.slice(0, key.lastIndexOf(":"));
+    let list = this.todos.get(step);
+    if (!list) this.todos.set(step, list = row("todos", "To do", "")), list.open = true, parent.append(list);
+    list.querySelector("ul")?.remove();
+    list.append(make("ul", "", ...todos.map(t => make("li", t.is_done ? "done" : "", make("span", "", t.title), ...(t.how ? [make("small", "", t.how)] : [])))));
+    list.querySelector("li.done") && list.querySelectorAll("li").forEach(li => li.setAttribute("aria-label", `${li.classList.contains("done") ? "Done" : "Not done"}: ${li.textContent}`));
+    list.settle(false, `${done} of ${todos.length}`);
+  }
+
   tool(parent, key, { name, args }) {
     this.calls.get(key)?.remove();
+    if (name === "update_todos") { this.listing.set(key, parent); return; }
     const node = row("tool", name.replace(/^learn_microsoft_docs_/, "docs ").replaceAll("_", " "), glance(args));
     node.append(make("pre", "", pretty(args)));
     parent.append(node);
@@ -666,14 +795,52 @@ class Answer {
 
   toolDone(key, { content, is_error }) {
     const node = this.calls.get(key), verdict = this.verdicts.get(key);
+    if (this.listing.has(key) && !is_error) this.todo(key, this.listing.get(key), content);
     if (!node) return;
     node.settle(is_error, verdict && verdict !== "approved" ? VERDICTS[verdict] : is_error ? "failed" : verdict ? VERDICTS[verdict] : "");
     node.append(make("pre", "", pretty(content)));
   }
 
+  /** Asks the user something that takes more than a yes or no. */
+  question(number, step, asked) {
+    const { what, form } = asked, fields = formFields(JSON.parse(form));
+    const node = make("section", "approval", make("h3", "", unturned(what)), ...fields.nodes), choices = make("div", "choices");
+    node.firstChild.tabIndex = -1;
+    const answer = async (click, approved) => {
+      if (click.detail > 1) return;
+      let filled = null;
+      if (approved) {
+        try { filled = fields.read(); } catch (problem) { return complain(problem); }
+      }
+      const controls = node.querySelectorAll("button, input, textarea, select");
+      for (const c of controls) c.disabled = true;
+      try {
+        await call("POST", `/v1/runs/${this.id}/decisions`, { decisions: [{ approval: number, approved, answer: filled }] });
+      } catch (problem) {
+        if (problem.status !== 409) { for (const c of controls) c.disabled = false; return complain(problem); }
+      }
+      this.settleAsk(number);
+      if (click.detail === 0) (this.asks.values().next().value?.node.firstChild ?? $("input")).focus();
+      showButtons();
+      this.nudge();
+    };
+    const send = button("Answer", (_, click) => answer(click, true));
+    send.classList.add("yes");
+    choices.append(send, button("Skip", (_, click) => answer(click, false)));
+    node.append(choices);
+    node.setAttribute("aria-label", "Question from the agent");
+    this.put(node);
+    this.asks.set(number, { node, step, asked });
+    this.questions.set(number, what);
+  }
+
   /** Asks the user whether the agent may do something. `number` is what the server knows the question by. */
   approval(number, step, asked) {
-    const { name, args, what } = asked;
+    const { name, args, what, form } = asked;
+    if (form) {
+      if (!name) this.settleAsks(other => other === step);
+      return this.question(number, step, asked);
+    }
     // A step that asks about another text than before doesn't wait for the old one any more.
     if (!name) this.settleAsks(other => other === step);
     const node = make("section", "approval", make("h3", "", name ? "May I use " : "May I go on?", ...(name ? [make("code", "", name), "?"] : [])));
@@ -697,7 +864,7 @@ class Answer {
         taken = false;
       }
       this.settleAsk(number);
-      if (always && taken) for (const [other, ask] of this.asks) if (ask.asked.name === name) this.settleAsk(other);
+      if (always && taken) for (const [other, ask] of this.asks) if (ask.asked.name === name && !ask.asked.what) this.settleAsk(other);
       const byKeyboard = click.detail === 0;
       if (byKeyboard) (this.asks.values().next().value?.node.firstChild ?? $("input")).focus();
       showButtons();
@@ -705,7 +872,7 @@ class Answer {
     };
     const yes = button("Approve", (_, click) => answer(click, true));
     yes.classList.add("yes");
-    node.append(make("div", "choices", yes, ...(name ? [button("Approve in this whole conversation", (_, click) => answer(click, true, true))] : []), button("Decline", (_, click) => answer(click, false)), note));
+    node.append(make("div", "choices", yes, ...(name && !what ? [button("Approve in this whole conversation", (_, click) => answer(click, true, true))] : []), button("Decline", (_, click) => answer(click, false)), note));
     node.setAttribute("aria-label", `Approval of ${name || "the next step"}`);
     this.put(node);
     this.asks.set(number, { node, step, asked });
@@ -716,12 +883,13 @@ class Answer {
 
   settleAsks(isOver) { for (const [number, { step }] of this.asks) if (isOver(step, number)) this.settleAsk(number); }
 
-  approvalGiven(step, { about, id, name, verdict, note }) {
+  approvalGiven(step, { about, id, name, verdict, note, answer }) {
     this.settleAsk(about);
     this.verdicts.set(`${step}:${id}`, verdict);
     if (name) return;
-    const what = this.questions.get(about), node = row("note", verdict === "approved" ? "Approved" : "Not approved", note || what);
+    const what = this.questions.get(about), node = row("note", answer ? "Answered" : verdict === "approved" ? "Approved" : "Not approved", note || what);
     node.append(make("p", "said", what));
+    if (answer) node.append(make("pre", "", pretty(answer)));
     node.settle(false, "");
     this.step(step).inner.append(node);
     this.step(step).isDecision = true;
@@ -771,7 +939,7 @@ class Answer {
           if (text) {
             this.whole = text;
             const block = this.block ?? this.put(make("div", "text"));
-            block.replaceChildren(...markdown(withMarks(text, sources)));
+            block.replaceChildren(...markdown(withMarks(text, noteOf(data, "revealed") ? undefined : sources)));
             this.block = null;
             if (sources) this.cite(sources, block);
           }

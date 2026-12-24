@@ -68,7 +68,7 @@ struct Asked { provider: str, model: str, at: u64 }
 
 /// What goes on in one step, or in the conversation itself. `last_turn` is the span of the model call
 /// whose answer hasn't been seen yet.
-struct Branch { step: str, span: otel.SpanId, began: u64, asked: Option<Asked> = .None, model: str = "", first_text: Option<u64> = .None, tools: Vec<Begun> = [], usage: agent.Usage = agent.Usage {}, last_turn: Option<u64> = .None }
+struct Branch { step: str, span: otel.SpanId, began: u64, asked: Option<Asked> = .None, model: str = "", first_text: Option<u64> = .None, tools: Vec<Begun> = [], usage: agent.Usage = agent.Usage {}, last_turn: Option<u64> = .None, system: str = "", can_use: Vec<str> = [], heard: Vec<agent.Message> = [], said: Option<agent.Message> = .None }
 
 /// Turns a run's events into a trace: one span for the run, one for each step of its workflow, and
 /// one for each model and tool call within them. It holds names, times and token counts. What was
@@ -140,7 +140,8 @@ fn RunTrace.saw(mut t: RunTrace, step: str, event: agent.Event, now: u64) {
     let at = t.branch(step, now)
     match event {
         .TextDelta { .. } => if t.branches[at].first_text is .None { t.branches[at].first_text = .Some(now) }
-        .ModelAsked { provider, model } => {
+        .ModelAsked { provider, model, system, tools } => {
+            if t.questions is .Some(_) { t.branches[at].system = system.clone(); t.branches[at].can_use = tools.clone() }
             t.branches[at].asked = .Some(Asked { provider: provider.clone(), model: model.clone(), at: now })
             t.branches[at].model = model.clone()
             t.branches[at].first_text = .None
@@ -162,12 +163,24 @@ fn RunTrace.saw(mut t: RunTrace, step: str, event: agent.Event, now: u64) {
 
 fn RunTrace.heard(mut t: RunTrace, at: u64, m: agent.Message) {
     if t.questions is .None { return }
-    if m.role is .user && t.branches[at].step.is_empty() {
-        if t.questions.take() is .Some(asked) { asked.push(m.clone()); t.questions = .Some(asked) }
+    if m.role is .user {
+        if !t.branches[at].step.is_empty() { t.branches[at].heard.push(m.clone()) }
+        else if t.questions.take() is .Some(asked) { asked.push(m.clone()); t.questions = .Some(asked) }
     }
     if !(m.role is .assistant) { return }
     if t.branches[at].last_turn.take() is .Some(span) { t.spans[span].attributes.push(otel.Attribute.str("gen_ai.output.messages", shown_messages([m.clone()]))) }
-    if t.branches[at].step.is_empty() { t.answer = .Some(m.clone()) }
+    if t.branches[at].step.is_empty() { t.answer = .Some(m.clone()) } else { t.branches[at].said = .Some(m.clone()) }
+}
+
+/// What the model was told to do, and what it could use. Empty unless what was said is shown.
+fn Branch.instructions(b: Branch) -> Vec<otel.Attribute> {
+    let all: Vec<otel.Attribute> = []
+    if !b.system.is_empty() { all.push(otel.Attribute.str("gen_ai.system_instructions", "[${shown_part("text", b.system)}]")) }
+    if b.can_use.is_empty() { return all }
+    let tools: Vec<str> = []
+    for name in b.can_use { tools.push("{\"type\":\"function\",\"name\":${std.json.encode(name)}}") }
+    all.push(otel.Attribute.str("gen_ai.tool.definitions", "[${std.text.join(tools, ",")}]"))
+    all
 }
 
 const LONGEST_SHOWN: u64 = 20000
@@ -187,6 +200,7 @@ fn shown_messages(messages: Vec<agent.Message>) -> str {
                 .Text { text } => parts.push(shown_part("text", text))
                 .Thought { text } => parts.push(shown_part("reasoning", text))
                 .File { name, media_type, .. } => parts.push(shown_part("text", "[file $name, $media_type]"))
+                .Used { name, args, output, .. } => parts.push(shown_part("text", "[used $name]\n$args\n[it answered]\n$output"))
                 .Code { language, code, output, .. } => parts.push(shown_part("text", "[ran $language]\n$code\n[it printed]\n$output"))
                 .ToolCall { id, name, args } => parts.push("{\"type\":\"tool_call\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"arguments\":${std.json.encode(shown_text(args))}}")
                 .ToolResult { id, content, .. } => parts.push("{\"type\":\"tool_call_response\",\"id\":${std.json.encode(id)},\"response\":${std.json.encode(shown_text(content))}}")
@@ -217,6 +231,7 @@ fn RunTrace.end_turn(mut t: RunTrace, at: u64, move attributes: Vec<otel.Attribu
     attributes.push(otel.Attribute.str("gen_ai.operation.name", "chat"))
     attributes.push(otel.Attribute.str("gen_ai.provider.name", asked.provider))
     attributes.push(otel.Attribute.str("gen_ai.request.model", asked.model))
+    for a in b.instructions() { attributes.push(a.clone()) }
     attributes.push(t.agent_in(b.step))
     if b.first_text is .Some(first) { attributes.push(otel.Attribute.float("gen_ai.response.time_to_first_chunk", first.saturating_sub(asked.at).to_f64() / 1000000000.0)) }
     let id = t.ids.next_span_id()
@@ -252,6 +267,9 @@ fn RunTrace.end_step(mut t: RunTrace, at: u64, problem: str, now: u64) {
     let attributes = usage_attributes(b.usage)
     attributes.push(otel.Attribute.str("gen_ai.operation.name", "invoke_agent"))
     attributes.push(t.agent_in(b.step))
+    for a in b.instructions() { attributes.push(a.clone()) }
+    if !b.heard.is_empty() { attributes.push(otel.Attribute.str("gen_ai.input.messages", shown_messages(b.heard))) }
+    if b.said is .Some(said) { attributes.push(otel.Attribute.str("gen_ai.output.messages", shown_messages([said.clone()]))) }
     t.add(b.span, t.root, "invoke_agent ${b.step}", .Internal, b.began, now, move attributes, problem)
 }
 
@@ -264,6 +282,7 @@ fn RunTrace.end(mut t: RunTrace, problem: str, now: u64, is_waiting: bool = fals
     attributes.push(otel.Attribute.str("gen_ai.operation.name", "invoke_agent"))
     attributes.push(t.agent_in(""))
     attributes.push(otel.Attribute.int("agent.attempt", t.attempt))
+    for a in t.branches[0].instructions() { attributes.push(a.clone()) }
     if t.questions is .Some(asked) { attributes.push(otel.Attribute.str("gen_ai.input.messages", shown_messages(asked))) }
     if t.answer is .Some(said) { attributes.push(otel.Attribute.str("gen_ai.output.messages", shown_messages([said.clone()]))) }
     t.add(t.root, otel.SpanId.invalid(), "invoke_agent ${t.agent}", .Internal, t.began, now, move attributes, problem)

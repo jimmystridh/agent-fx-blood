@@ -14,12 +14,19 @@ pub struct Caller {
 
 pub struct Denied { why: str }
 
-/// Decides who is calling from the request's IAP token.
-pub shareable service SignIn { fn caller(token: Option<str>) -> Caller fails { Denied } }
+/// Where the server runs: the header that says who is calling, and what Foundry told if it runs there.
+pub struct Host { header: str = "x-goog-iap-jwt-assertion", foundry: Option<Foundry> = .None }
+
+/// Decides who is calling from the header that [[SignIn.host]] names.
+pub shareable service SignIn {
+    fn caller(token: Option<str>) -> Caller fails { Denied }
+    fn host() -> Host
+}
 
 /// Treats every request as `email`, for local development.
 pub layer SignIn.Dev(email: str): SignIn {
     fn caller(_token: Option<str>) -> Caller fails { Denied } { Caller { id: "dev:$email", email: email.clone() } }
+    fn host() -> Host { Host {} }
 }
 
 @derive(std.Json)
@@ -53,6 +60,7 @@ pub layer SignIn.Iap(audience: str, keys_url: str): SignIn needs { std.sys.Net, 
         let .Some(public) = point else { fail Denied { why: "signed with an unknown key" } }
         verify(t, public, audience, (std.sys.Clock.wall().ns / 1000000000).to_u64())?
     }
+    fn host() -> Host { Host {} }
 }
 
 /// The public point of key `kid`, fetching Google's keys if it's new. Others wait meanwhile, so

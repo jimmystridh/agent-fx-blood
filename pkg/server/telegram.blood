@@ -1,0 +1,531 @@
+namespace agent.server
+
+// Telegram as a way in. The server asks Telegram what people wrote, so nobody has to reach it from
+// outside, and only one of its instances does that at a time. What they wrote becomes a run like any
+// other, and what happens in the run is sent to the chat while it goes on.
+
+/// `url` leads to a proxy that adds the bot's token: `$url/api/METHOD` and `$url/file/PATH`.
+struct Telegram { url: str, people: Vec<Person>, agent: str, agents: Vec<AgentInfo> }
+
+/// Someone who may use the bot, by their number at Telegram.
+struct Person { id: i64, email: str }
+
+/// The people in `TELEGRAM_USERS`, such as `123=ada@example.com, 456=bo@example.com`.
+fn people_in(list: str) -> Vec<Person> fails { Misconfigured } {
+    let people: Vec<Person> = []
+    for entry in list.split(",") {
+        if entry.trim().is_empty() { continue }
+        let parts = entry.trim().split("=")
+        let id: Option<i64> = try std.num.parse_i64(parts[0].trim())
+        let .Some(n) = id else { fail Misconfigured { why: "TELEGRAM_USERS has to look like 123=ada@example.com, 456=bo@example.com" } }
+        if parts.len() != 2 || !parts[1].contains("@") { fail Misconfigured { why: "TELEGRAM_USERS has to look like 123=ada@example.com, 456=bo@example.com" } }
+        people.push(Person { id: n, email: parts[1].trim().clone() })
+    }
+    people
+}
+
+fn telegram_from_env(agents: Vec<AgentInfo>) -> Option<Telegram> needs { std.sys.Env } fails { Misconfigured } {
+    let url = setting("TELEGRAM_URL", "")
+    if url.is_empty() { return .None }
+    let people = people_in(setting("TELEGRAM_USERS", ""))?
+    if people.is_empty() { fail Misconfigured { why: "TELEGRAM_USERS has to name who may use the bot" } }
+    let agent = setting("TELEGRAM_AGENT", if agents.is_empty() { "" } else { agents[0].name })
+    if !agents.any({ a => a.name == agent }) { fail Misconfigured { why: "TELEGRAM_AGENT: there is no agent called $agent" } }
+    .Some(Telegram { url, people, agent, agents: agents.clone() })
+}
+
+// ---- Talking to Telegram
+
+/// `is_rejected` means that sending the same again can't help.
+struct TelegramTrouble { why: str, wait_ms: u64 = 0, is_rejected: bool = false }
+
+const POLL_SECONDS: u64 = 4
+/// A turn has to last longer than two of these, since fetching a file takes two calls.
+const TELEGRAM_LIMIT_MS: u64 = 12000
+const LARGEST_FROM_TELEGRAM: u64 = 10000000
+
+fn Telegram.send(t: Telegram, method: str, content_type: str, body: Vec<u8>) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { TelegramTrouble }
+{
+    let text = provide { http.TlsNone } {
+        try {
+            let request = http.ClientRequest.post("${t.url}/api/$method").with_bytes_body(body.clone()).with_header("Content-Type", content_type)?
+            request = request.with_timeout(http.ClientTimeout { headers_ms: TELEGRAM_LIMIT_MS, idle_ms: TELEGRAM_LIMIT_MS, total_ms: TELEGRAM_LIMIT_MS })
+            let s = http.HttpStream.open(request, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+            defer http.HttpStream.close(move s)
+            s.read_all_text()?
+        } catch { _ => fail TelegramTrouble { why: "Telegram can't be reached" } }
+    }
+    let answer = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail TelegramTrouble { why: "Telegram's answer can't be read" } }
+    if field_at(answer, "ok") is .Bool { value } && value { return field_at(answer, "result") }
+    let code = field_at(answer, "error_code").as_i64() ?? 0
+    let wait = field_at(field_at(answer, "parameters"), "retry_after").as_i64() ?? 0
+    fail TelegramTrouble { why: "$method: $code ${text_at(answer, "description")}", wait_ms: std.num.max(wait, 0).to_u64() * 1000, is_rejected: code == 400 || code == 403 || code == 413 }
+}
+
+fn Telegram.ask(t: Telegram, method: str, body: str) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { TelegramTrouble } {
+    t.send(method, "application/json", std.bytes.of_str(body))?
+}
+
+/// Sends a short message that doesn't matter enough to try again.
+fn Telegram.mention(t: Telegram, chat: str, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let _: Option<std.json.Value> = try t.ask("sendMessage", "{\"chat_id\":$chat,\"text\":${json(text)}}")
+}
+
+/// A file that someone sent.
+fn Telegram.fetch(t: Telegram, id: str) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { TelegramTrouble } {
+    let about = t.ask("getFile", "{\"file_id\":${json(id)}}")?
+    if (field_at(about, "file_size").as_i64() ?? 0) > LARGEST_FROM_TELEGRAM.to_i64() { fail TelegramTrouble { why: "That file is too large." } }
+    let path = text_at(about, "file_path")
+    if path.is_empty() || path.contains("..") { fail TelegramTrouble { why: "Telegram doesn't give out that file." } }
+    provide { http.TlsNone } {
+        try {
+            let request = http.ClientRequest.get("${t.url}/file/$path").with_max_response_bytes(LARGEST_FROM_TELEGRAM).with_timeout(http.ClientTimeout { headers_ms: TELEGRAM_LIMIT_MS, idle_ms: TELEGRAM_LIMIT_MS, total_ms: TELEGRAM_LIMIT_MS })
+            let s = http.HttpStream.open(request, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+            defer http.HttpStream.close(move s)
+            if !s.is_ok() { fail TelegramTrouble { why: "Telegram doesn't give out that file." } }
+            s.read_all_bytes()?
+        } catch { TelegramTrouble { why, .. } => fail TelegramTrouble { why }, _ => fail TelegramTrouble { why: "That file couldn't be fetched, or is too large." } }
+    }
+}
+
+// ---- Whose turn it is
+
+const TURN_MS: i64 = 30000
+
+/// Whether this instance does `job` now: `hears` or `tells`. It keeps the job until it says nothing for a while.
+fn has_turn(job: str, me: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = wall_ms()
+    let _ = sql.exec("INSERT INTO telegram(job) VALUES(?) ON CONFLICT (job) DO NOTHING", [sql.text(job)])?
+    sql.exec("UPDATE telegram SET holder = ?, until = ? WHERE job = ? AND (holder = ? OR until < ?)", [sql.text(me), sql.int(now + TURN_MS), sql.text(job), sql.text(me), sql.int(now)])? > 0
+}
+
+fn give_up_turn(job: str, me: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE telegram SET until = 0 WHERE job = ? AND holder = ?", [sql.text(job), sql.text(me)])?
+}
+
+// ---- What people write
+
+/// `talk` counts the conversations of a chat, so that a new one can begin.
+@derive(sql.Row)
+struct Chat { owner: str, agent: str, talk: i64 }
+
+fn chat_of(chat: str) -> Chat needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Chat>("SELECT owner, agent, talk FROM telegram_chats WHERE chat = ?", [sql.text(chat)])?.get_cloned(0) ?? Chat { owner: "", agent: "", talk: 0 }
+}
+
+/// Takes what people write until the job channel closes.
+fn hear_telegram(t: Telegram, jobs: std.sync.Channel<str>) needs { sql.Db, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } {
+    let me: str = new_id() ?? "hears"
+    while !jobs.is_closed() {
+        let done: Result<u64, sql.Error> = try t.hear_once(me, jobs)
+        let wait_ms: u64 = 0
+        match done {
+            .Ok(wait) => wait_ms = wait
+            .Err(e) => { Log.write(LogEntry { severity: .Error, message: "Telegram: database error: $e" }); wait_ms = 2000 }
+        }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(wait_ms, 10000).to_i64()))
+    }
+    let _: Option<()> = try give_up_turn("hears", me)
+}
+
+/// Returns how long to wait before the next time.
+fn Telegram.hear_once(t: Telegram, me: str, jobs: std.sync.Channel<str>) -> u64
+    needs { sql.Db, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error }
+{
+    if !has_turn("hears", me)? { return 2000 }
+    let next = sql.scalar<i64>("SELECT next FROM telegram WHERE job = 'hears'", [])?
+    let heard = try t.ask("getUpdates", "{\"offset\":$next,\"timeout\":$POLL_SECONDS,\"allowed_updates\":[\"message\",\"callback_query\"]}")
+    let updates = match heard {
+        .Ok(v) => v.clone()
+        .Err(e) => { Log.write(LogEntry { severity: .Warning, message: "Telegram: ${e.why}" }); return std.num.max(e.wait_ms, 3000) }
+    }
+    if !(updates is .List { .. }) { return 3000 }
+    for i in 0..updates.len() {
+        let .Some(v) = updates.at_view(i) else { continue }
+        let u = v.to_owned()
+        let id = field_at(u, "update_id").as_i64() ?? 0
+        if !has_turn("hears", me)? { return 2000 }
+        t.take(u, id, jobs)?
+        let _ = sql.exec("UPDATE telegram SET next = ? WHERE job = 'hears' AND holder = ?", [sql.int(id + 1), sql.text(me)])?
+    }
+    0
+}
+
+fn Telegram.take(t: Telegram, u: std.json.Value, id: i64, jobs: std.sync.Channel<str>)
+    needs { sql.Db, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error }
+{
+    let pressed = field_at(u, "callback_query")
+    let message = if pressed.is_null() { field_at(u, "message") } else { field_at(pressed, "message") }
+    let from = field_at(field_at(if pressed.is_null() { message } else { pressed }, "from"), "id").as_i64() ?? 0
+    let place = field_at(message, "chat")
+    let chat = field_at(place, "id").encode()
+    let is_private = text_at(place, "type") == "private"
+    if from == 0 || chat == "null" { return }
+    let .Some(at) = t.people.find_index({ p => p.id == from }) else {
+        // In a group, that would be an answer to everything that strangers say.
+        if is_private { t.mention(chat, "You can't use this bot yet. Ask for your Telegram number to be added: $from") }
+        return
+    }
+    let caller = Caller { id: "telegram:${if is_private { "$from" } else { chat }}", email: t.people[at].email.clone() }
+    let done = try t.answer_to(u, id, message, pressed, chat, caller, jobs)
+    match done {
+        .Ok(_) => {}
+        .Err(.First { error }) => fail error
+        .Err(.Second { why }) => t.mention(chat, why)
+    }
+}
+
+/// What can go wrong with a message: the database, or something that the person should know.
+enum NotTaken { First { error: sql.Error }, Second { why: str } }
+
+fn Telegram.answer_to(t: Telegram, u: std.json.Value, id: i64, message: std.json.Value, pressed: std.json.Value, chat: str, caller: Caller, jobs: std.sync.Channel<str>)
+    needs { sql.Db, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } fails { NotTaken }
+{
+    try {
+        if pressed.is_null() { t.take_message(id, message, chat, caller, jobs)? } else { t.take_press(pressed, message, chat, caller, jobs)? }
+    } catch {
+        Refused { why, .. } => fail .Second { why }
+        TelegramTrouble { why, .. } => fail .Second { why }
+        e => fail .First { error: e }
+    }
+}
+
+const TELEGRAM_HELP: str = "Write to me, or send a picture, PDF, recording or text file.\n\n/new begins a new conversation\n/stop stops the answer\n/agents shows who can answer, and /agent NAME picks one"
+
+fn Telegram.take_message(t: Telegram, id: i64, message: std.json.Value, chat: str, caller: Caller, jobs: std.sync.Channel<str>)
+    needs { sql.Db, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error, Refused, TelegramTrouble }
+{
+    let run = std.enc.hex_str(std.hash.blake3(std.bytes.of_str("telegram $chat $id")))[0..RUN_LENGTH].clone()
+    // Taken before this instance, or the one before it, was interrupted.
+    if run_exists(run)? { return }
+    let text = if text_at(message, "text").is_empty() { text_at(message, "caption") } else { text_at(message, "text") }
+    let known = chat_of(chat)?
+    let who = if t.agents.any({ a => a.name == known.agent }) { known.agent.clone() } else { t.agent.clone() }
+    if known.owner.is_empty() { let _ = sql.exec("INSERT INTO telegram_chats(chat, owner, agent) VALUES(?, ?, ?) ON CONFLICT (chat) DO NOTHING", [sql.text(chat), sql.text(caller.id), sql.text(who)])? }
+    let outside = "telegram:$chat:${known.talk}"
+    let session = session_called("", outside, caller.id)? ?? ""
+    let active = if session.is_empty() { "" } else { active_run(session)? ?? "" }
+    if text.starts_with("/") {
+        let words = text.trim().split(" ")
+        // In a group, commands may name the bot that they are for.
+        let command = words[0].split("@")[0].clone()
+        let rest = std.text.join(words.slice(1, words.len()), " ").trim().clone()
+        match command {
+            "/start" | "/help" => { t.mention(chat, TELEGRAM_HELP); return }
+            "/new" => {
+                if !active.is_empty() { let _ = try_cancel(active, caller.id)? || request_cancel(active, caller.id)? }
+                let _ = sql.exec("UPDATE telegram_chats SET talk = talk + 1 WHERE chat = ?", [sql.text(chat)])?
+                t.mention(chat, "This is a new conversation.")
+                return
+            }
+            "/stop" => {
+                if active.is_empty() { t.mention(chat, "There is nothing to stop."); return }
+                let _ = try_cancel(active, caller.id)? || request_cancel(active, caller.id)?
+                return
+            }
+            "/agents" => {
+                let names: Vec<str> = []
+                for a in t.agents { names.push("${if a.name == who { "•" } else { "◦" }} ${a.name}: ${a.about}") }
+                t.mention(chat, "${std.text.join(names, "\n")}\n\nPick one with /agent NAME.")
+                return
+            }
+            "/agent" => {
+                let .Some(at) = t.agents.find_index({ a => std.text.lower(a.name) == std.text.lower(rest) }) else { fail Refused { why: "There is no agent called \"$rest\". /agents shows who there is." } }
+                let _ = sql.exec("UPDATE telegram_chats SET agent = ? WHERE chat = ?", [sql.text(t.agents[at].name), sql.text(chat)])?
+                t.mention(chat, "${t.agents[at].name} answers from now on.")
+                return
+            }
+            _ => {}
+        }
+    }
+    let said = Words { text: text.clone(), files: t.files_in(message)? }
+    if said.text.is_empty() && said.files.is_empty() { fail Refused { why: "I can only read text, pictures, PDFs, recordings and text files." } }
+    if !active.is_empty() {
+        let open = left_open(active)?
+        if !open.is_empty() && !open[0].form.is_empty() && said.files.is_empty() && filled_in_lines(open[0].form, text) is .Some(v) {
+            match answer_approvals(active, caller.id, [Answer { approval: open[0].approval, approved: true, answer: .Some(v) }])? {
+                .Taken => { let _ = jobs.try_send(active.clone()) }
+                .NotOpen => fail NOT_OPEN
+                .Misfit { why } => fail Refused { why }
+            }
+            return
+        }
+        let m = acceptable(session, said)?
+        if say_in_run(active, caller.id, std.json.encode(m))? { let _ = jobs.try_send(active.clone()); return }
+        // The answer ended a moment ago, so this begins a new one.
+        forget_files(m)?
+    }
+    let place = place_for([Turn { role: .user, words: said }], session, caller, who, new_id()?, outside)?
+    // Saved first, so that the chat hears of the run even if this instance is interrupted in between.
+    let _ = sql.exec("INSERT INTO telegram_runs(run, chat, owner, asked_at) VALUES(?, ?, ?, ?) ON CONFLICT (run) DO NOTHING", [sql.text(run), sql.text(chat), sql.text(caller.id), sql.int(wall_ms())])?
+    let made = create_run(run, place.session, caller, who, place.messages)?
+    if made is .Queued { let _ = jobs.try_send(run.clone()); return }
+    for m in place.messages { forget_files(m)? }
+    // Another instance took the same message meanwhile.
+    if run_exists(run)? { return }
+    told_all(run)?
+    fail Refused { why: if made is .Full { "Too many conversations are waiting. Try again in a minute." } else { "That came at a bad moment. Send it again." } }
+}
+
+/// The files that come with a message, as far as an agent can read them.
+fn Telegram.files_in(t: Telegram, message: std.json.Value) -> Vec<NewFile> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { TelegramTrouble, Refused } {
+    let files: Vec<NewFile> = []
+    let photos = list_at(message, "photo")
+    // The same picture in several sizes, the largest last.
+    if !photos.is_empty() { files.push(t.file_in(photos[photos.len() - 1], "photo.jpg", "image/jpeg")?) }
+    for (kind, name, media_type) in [("document", "file", "application/octet-stream"), ("voice", "recording.ogg", "audio/ogg"), ("audio", "recording", "audio/mpeg")] {
+        let f = field_at(message, kind)
+        if !f.is_null() { files.push(t.file_in(f, name, media_type)?) }
+    }
+    for kind in ["video", "video_note", "sticker", "location", "contact", "poll"] { if !field_at(message, kind).is_null() { fail Refused { why: "I can only read text, pictures, PDFs, recordings and text files." } } }
+    files
+}
+
+fn Telegram.file_in(t: Telegram, f: std.json.Value, name: str, media_type: str) -> NewFile needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { TelegramTrouble } {
+    let bytes = t.fetch(text_at(f, "file_id"))?
+    let own_name = text_at(f, "file_name")
+    let own_type = text_at(f, "mime_type")
+    NewFile { name: if own_name.is_empty() { name.clone() } else { own_name }, media_type: if own_type.is_empty() { media_type.clone() } else { own_type }, data: std.enc.base64_str(bytes.view_of(), .Standard) }
+}
+
+/// Takes the answer that someone gave with a button.
+fn Telegram.take_press(t: Telegram, pressed: std.json.Value, message: std.json.Value, chat: str, caller: Caller, jobs: std.sync.Channel<str>)
+    needs { sql.Db, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error, TelegramTrouble }
+{
+    let parts = text_at(pressed, "data").split(":")
+    let told = "That isn't waiting for an answer any more."
+    if parts.len() == 3 {
+        let run = parts[1].clone()
+        for o in left_open(run)? {
+            if "${o.approval}" != parts[2] { continue }
+            let choices = choices_of(o)
+            let choice: Option<u64> = try std.num.parse_u64(parts[0])
+            let answer = Answer { approval: o.approval, approved: parts[0] != "no", always: parts[0] == "always" }
+            if choice is .Some(n) && n < choices.len() { answer.answer = value_of("{${json(choices[n].0)}:${json(choices[n].1)}}") }
+            if answer_approvals(run, caller.id, [answer])? is .Taken {
+                let _ = jobs.try_send(run.clone())
+                told = if choice is .Some(n) && n < choices.len() { choices[n].1.clone() } else if parts[0] == "no" { "Declined" } else if parts[0] == "always" { "Approved for this conversation" } else { "Approved" }
+            }
+        }
+    }
+    let _: Option<std.json.Value> = try t.ask("answerCallbackQuery", "{\"callback_query_id\":${json(text_at(pressed, "id"))},\"text\":${json(told)}}")
+    let _: Option<std.json.Value> = try t.ask("editMessageText", "{\"chat_id\":$chat,\"message_id\":${field_at(message, "message_id").encode()},\"text\":${json("${text_at(message, "text")}\n\n→ $told")}}")
+}
+
+/// The choices of a form that asks for nothing else, with the name of its field.
+fn choices_of(o: OpenApproval) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    if o.form.is_empty() { return all }
+    let form = read_form(o.form)
+    let .Some(p) = form.get_view("properties") else { return all }
+    let properties = p.to_owned()
+    let .Object { keys, .. } = properties.clone() else { return all }
+    if keys.len() != 1 { return all }
+    for c in list_at(field_at(properties, keys[0]), "enum") { if c is .Str { value } { all.push((keys[0].clone(), value.clone())) } }
+    all
+}
+
+// ---- What they are told
+
+/// What a chat has been sent of a run: the numbers of the messages with its text, the pictures, and the questions.
+@derive(std.Json)
+struct Posted { texts: Vec<i64> = [], pictures: Vec<str> = [], asked: Vec<i64> = [] }
+
+@derive(sql.Row)
+struct ToTell { chat: str, owner: str, run: str, told: str, asked_at: i64 }
+
+/// A run that a chat is told about. `sent` is the text of each message, as far as it's known.
+/// `is_behind` while the chat hasn't been sent all of it.
+struct Followed { run: str, cursor: i64 = 0, is_behind: bool = false, listener: Listener, sent: Vec<str> = [], pictures: Vec<str> = [], ended: bool = false, why: str = "", not_before: u64 = 0, typed_at: u64 = 0 }
+
+const TELL_EVERY_MS: i64 = 500
+/// Telegram allows about one message a second in a chat.
+const BETWEEN_EDITS_MS: u64 = 1200
+const TYPING_LASTS_MS: u64 = 4500
+
+/// A run is saved a moment after what is to be told of it.
+const RUN_APPEARS_IN_MS: i64 = 60000
+
+fn told_all(run: str) needs { sql.Db } fails { sql.Error } { let _ = sql.exec("DELETE FROM telegram_runs WHERE run = ?", [sql.text(run)])? }
+
+/// Sends chats what happens in their runs until the job channel closes. In each chat, one run after the other.
+fn tell_telegram(t: Telegram, jobs: std.sync.Channel<str>) needs { sql.Db, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } {
+    let me: str = new_id() ?? "tells"
+    let all: Vec<Followed> = []
+    while !jobs.is_closed() {
+        let done: Result<bool, sql.Error> = try t.tell_once(me, mut all)
+        if done is .Err(e) { Log.write(LogEntry { severity: .Error, message: "Telegram: database error: $e" }) }
+        std.sys.Clock.sleep(std.time.millis(if done == .Ok(true) { TELL_EVERY_MS } else { 2000 }))
+    }
+    let _: Option<()> = try give_up_turn("tells", me)
+}
+
+fn Telegram.tell_once(t: Telegram, me: str, mut all: Vec<Followed>) -> bool needs { sql.Db, Log, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error } {
+    if !has_turn("tells", me)? { all.clear(); return false }
+    let rows = sql.query_as<ToTell>("SELECT chat, owner, run, told, asked_at FROM telegram_runs ORDER BY asked_at, run", [])?
+    let busy: Vec<str> = []
+    all.retain({ f => rows.any({ r => r.run == f.run }) })
+    for r in rows {
+        if busy.contains(r.chat) { continue }
+        busy.push(r.chat.clone())
+        let at = all.find_index({ f => f.run == r.run })
+        let f = if at is .Some(i) { all.swap_remove(i) ?? new_follower(r.run) } else { new_follower(r.run) }
+        if now_ms() >= f.not_before {
+            // Telling the others may have taken long.
+            if !has_turn("tells", me)? { all.clear(); return false }
+            let told = try t.tell(r, me, mut f)
+            match told {
+                .Ok(true) => { told_all(r.run)?; continue }
+                .Ok(false) => {}
+                .Err(.First { error }) => fail error
+                .Err(.Second { why }) => { Log.write(LogEntry { severity: .Warning, message: "Telegram: $why", run: r.run.clone() }); f.not_before = std.num.max(f.not_before, now_ms() + 3000) }
+            }
+        }
+        all.push(f)
+    }
+    true
+}
+
+fn new_follower(run: str) -> Followed { Followed { run: run.clone(), listener: Listener { style: .ChatWhole, run: run.clone() } } }
+
+/// Sends what is new. True once there is nothing more to say.
+fn Telegram.tell(t: Telegram, r: ToTell, me: str, mut f: Followed) -> bool needs { sql.Db, Log, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { NotTaken } {
+    try { t.tell_news(r, me, mut f)? } catch {
+        TelegramTrouble { why, wait_ms, is_rejected } => {
+            // Trying again can't help, and would keep the chat from hearing of later runs. Someone who blocked
+            // the bot, or left the chat, doesn't want to hear the rest anyway.
+            if is_rejected {
+                if !why.contains(" 403 ") { Log.write(LogEntry { severity: .Warning, message: "Telegram: gave up on an answer: $why", run: f.run.clone() }) }
+                return true
+            }
+            f.not_before = now_ms() + wait_ms
+            fail .Second { why }
+        }
+        e => fail .First { error: e }
+    }
+}
+
+fn Telegram.tell_news(t: Telegram, r: ToTell, me: str, mut f: Followed) -> bool needs { sql.Db, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error, TelegramTrouble } {
+    let news = events_after(f.run, f.cursor)?
+    if news.is_empty() && !f.ended && !run_exists(f.run)? { return wall_ms() > r.asked_at + RUN_APPEARS_IN_MS }
+    for e in news { f.saw(e); f.is_behind = true }
+    let posted = std.json.decode<Posted>(r.told) ?? Posted {}
+    if !f.ended && f.listener.asks.is_empty() && now_ms() >= f.typed_at + TYPING_LASTS_MS {
+        f.typed_at = now_ms()
+        let _: Option<std.json.Value> = try t.ask("sendChatAction", "{\"chat_id\":${r.chat},\"action\":\"typing\"}")
+    }
+    if !f.is_behind && !f.ended { return false }
+    let text = std.text.join(f.listener.texts, "\n\n")
+    if f.ended && !f.why.is_empty() { text = "${if text.trim().is_empty() { "" } else { "$text\n\n" }}${f.why}" }
+    let pieces = telegram_pieces(text)
+    while f.sent.len() < posted.texts.len() { f.sent.push("") }
+    for i in 0..pieces.len() {
+        let (html, plain) = pieces[i].clone()
+        if i < f.sent.len() && f.sent[i] == plain { continue }
+        if !has_turn("tells", me)? { return false }
+        if i == posted.texts.len() { posted.texts.push(0); f.sent.push("") }
+        if posted.texts[i] == 0 || !t.changed(r.chat, posted.texts[i], html, plain)? {
+            posted.texts[i] = field_at(t.post("sendMessage", "\"chat_id\":${r.chat}", html, plain)?, "message_id").as_i64() ?? 0
+            save_posted(r, posted)?
+        }
+        f.sent[i] = plain.clone()
+        f.not_before = now_ms() + BETWEEN_EDITS_MS
+    }
+    // A model that started over may have said less this time.
+    for i in pieces.len()..posted.texts.len() { let _: Option<std.json.Value> = try t.ask("deleteMessage", "{\"chat_id\":${r.chat},\"message_id\":${posted.texts[i]}}") }
+    if posted.texts.len() > pieces.len() { posted.texts = posted.texts.slice(0, pieces.len()); f.sent = f.sent.slice(0, pieces.len()); save_posted(r, posted)? }
+    for id in f.pictures {
+        if posted.pictures.contains(id) { continue }
+        if !has_turn("tells", me)? { return false }
+        if file_of(id, r.owner)? is .Some(picture) && !is_taken(try t.post_picture(r.chat, picture))? { t.mention(r.chat, "(There is a picture here that Telegram doesn't show. You can see it on the chat page.)") }
+        posted.pictures.push(id.clone())
+        save_posted(r, posted)?
+    }
+    for o in f.listener.asks {
+        if posted.asked.contains(o.approval) { continue }
+        if !has_turn("tells", me)? { return false }
+        if !is_taken(try t.post_question(r, o))? { t.mention(r.chat, "(There is a question here that Telegram doesn't show. You can answer it on the chat page.)") }
+        posted.asked.push(o.approval)
+        save_posted(r, posted)?
+    }
+    if f.ended && pieces.is_empty() && f.pictures.is_empty() { t.mention(r.chat, "(There was no answer.)") }
+    f.is_behind = false
+    f.ended
+}
+
+/// Whether Telegram took something. It fails if trying again can help, or if the chat is closed to the bot.
+fn is_taken(sent: Result<(), TelegramTrouble>) -> bool fails { TelegramTrouble } {
+    match sent {
+        .Ok(_) => true
+        .Err(e) => if e.is_rejected && !e.why.contains(" 403 ") { false } else { fail TelegramTrouble { why: e.why.clone(), wait_ms: e.wait_ms, is_rejected: e.is_rejected } }
+    }
+}
+
+/// Changes a message, if it's still there.
+fn Telegram.changed(t: Telegram, chat: str, message: i64, html: str, plain: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { TelegramTrouble } {
+    is_taken(try { let _ = t.post("editMessageText", "\"chat_id\":$chat,\"message_id\":$message", html, plain)? })?
+}
+
+fn save_posted(r: ToTell, posted: Posted) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE telegram_runs SET told = ? WHERE run = ?", [sql.text(std.json.encode(posted)), sql.text(r.run)])?
+}
+
+fn Followed.saw(mut f: Followed, e: Saved) {
+    f.cursor = e.seq
+    let _ = f.listener.frame(e.kind, e.body, false)
+    if e.kind == "message" && decoded_body<agent.Message>(e.body) is .Some(m) && m.role is .assistant {
+        for p in m.parts { if p is .File { id, media_type, .. } && media_type.starts_with("image/") { f.pictures.push(id.clone()) } }
+    }
+    if e.kind == "run.finished" && decoded_body<Finish>(e.body) is .Some(end) {
+        f.ended = true
+        f.why = match end.status { "completed" => "", "cancelled" => "(Stopped.)", _ => if end.error.is_empty() { "Something went wrong." } else { end.error.clone() } }
+    }
+}
+
+/// Sends text, or changes it. If Telegram doesn't like the HTML, it gets the text as it is.
+fn Telegram.post(t: Telegram, method: str, to: str, html: str, plain: str) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { TelegramTrouble } {
+    let sent = try t.ask(method, "{$to,\"text\":${json(html)},\"parse_mode\":\"HTML\",\"link_preview_options\":{\"is_disabled\":true}}")
+    match sent {
+        .Ok(v) => v.clone()
+        .Err(e) => {
+            if e.why.contains("message is not modified") { return std.json.Value.Null }
+            if !e.is_rejected || !e.why.contains(" 400 ") { fail TelegramTrouble { why: e.why.clone(), wait_ms: e.wait_ms, is_rejected: e.is_rejected } }
+            let again = try t.ask(method, "{$to,\"text\":${json(plain)}}")
+            match again {
+                .Ok(v) => v.clone()
+                .Err(a) => if a.why.contains("message is not modified") { std.json.Value.Null } else { fail TelegramTrouble { why: a.why.clone(), wait_ms: a.wait_ms, is_rejected: a.is_rejected } }
+            }
+        }
+    }
+}
+
+fn Telegram.post_picture(t: Telegram, chat: str, picture: FileData) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { TelegramTrouble } {
+    let content: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(picture.data), .Standard) ?? []
+    let boundary = "picture-${std.enc.hex_str(std.hash.blake3(content))}"
+    let form = std.bytes.Bytes.new()
+    form.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n$chat\r\n--$boundary\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"picture\"\r\nContent-Type: ${picture.media_type}\r\n\r\n")
+    form.push_bytes(content.view_of())
+    form.push_str("\r\n--$boundary--\r\n")
+    let _ = t.send("sendPhoto", "multipart/form-data; boundary=$boundary", std.bytes.Bytes.into_vec(move form))?
+}
+
+fn button(text: str, data: str) -> str { "{\"text\":${json(if text.trim().is_empty() { "(empty)" } else { text })},\"callback_data\":${json(data)}}" }
+
+const LONGEST_QUESTION: u64 = 3000
+
+fn Telegram.post_question(t: Telegram, r: ToTell, o: OpenApproval) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { TelegramTrouble } {
+    let about = if o.form.is_empty() { o.question() } else { form_in_words(o) }
+    if about.len() > LONGEST_QUESTION { about = "${about[0..about.floor_char_boundary(LONGEST_QUESTION)]}…" }
+    let rows: Vec<str> = []
+    let on = "${r.run}:${o.approval}"
+    if o.form.is_empty() {
+        rows.push("[${button("Approve", "yes:$on")},${button("Decline", "no:$on")}]")
+        if o.is_about_the_tool() { rows.push("[${button("Approve for this conversation", "always:$on")}]") }
+    } else {
+        let choices = choices_of(o)
+        for i in 0..choices.len() { rows.push("[${button(choices[i].1, "$i:$on")}]") }
+        rows.push("[${button("I don't want to answer", "no:$on")}]")
+    }
+    let _ = t.ask("sendMessage", "{\"chat_id\":${r.chat},\"text\":${json(about)},\"reply_markup\":{\"inline_keyboard\":[${std.text.join(rows, ",")}]}}")?
+}

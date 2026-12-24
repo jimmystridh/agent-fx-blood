@@ -1,0 +1,54 @@
+namespace agent.server.telegram_tests
+
+fn html(markdown: str) -> str { agent.server.telegram_html(markdown, false).0 }
+
+test "answers get the little HTML that Telegram knows" {
+    assert html("# Hours\n\nOpen **nine** to `five` & <late>") == "<b>Hours</b>\n\nOpen <b>nine</b> to <code>five</code> &amp; &lt;late&gt;"
+    assert html("- one\n  * two\n> said") == "• one\n  • two\n<i>said</i>"
+    assert html("See [the page](https://a.example/?q=\"1\"&b) and [this](javascript:x)") == "See <a href=\"https://a.example/?q=%221%22&amp;b\">the page</a> and [this](javascript:x)"
+    assert html("```py\nif a < b: **x**\n```\nafter") == "<pre>if a &lt; b: **x**\n</pre>after"
+    assert html("2 ** 3, `open, [x](, ****") == "2 ** 3, `open, [x](, ****"
+}
+
+test "long answers are cut where it hurts least" {
+    let paragraph = std.text.repeat("word ", 500)
+    let pieces = agent.server.telegram_pieces("$paragraph\n\n$paragraph\n\nend")
+    assert pieces.len() == 2 && pieces[0].1 == paragraph.trim() && pieces[1].1.ends_with("end")
+    let code = agent.server.telegram_pieces("```\n${std.text.repeat("x < y;\n", 1000)}```\n**done**")
+    assert code.len() == 2 && code[0].0.starts_with("<pre>") && code[0].0.ends_with("</pre>") && code[1].0.starts_with("<pre>") && code[1].0.ends_with("<b>done</b>")
+    // Each of these counts as two.
+    let faces = agent.server.telegram_pieces(std.text.repeat("🙂", 4000))
+    assert faces.len() == 3 && faces[0].1.len() == 1900 * 4
+    assert agent.server.telegram_pieces(" \n ").is_empty()
+}
+
+test "whatever a model writes, Telegram gets HTML that is closed" {
+    let parts: Vec<str> = ["**", "`", "[", "](", ")", "https://a.example", "```", "\n", "# ", "- ", "> ", "å", "🙂", "<", "&", " ", "word"]
+    let seed: u64 = 7
+    for _ in 0..3000 {
+        let text = ""
+        for _ in 0..12 { seed = (seed * 1103515245 + 12345) % 2147483648; text.push(parts[seed / 65536 % parts.len()]) }
+        for p in agent.server.telegram_pieces(text) {
+            for tag in ["b", "i", "code", "pre", "a"] {
+                let opened = p.0.split("<$tag>").len() + p.0.split("<$tag href").len()
+                assert "$text: ${opened - 1}" == "$text: ${p.0.split("</$tag>").len()}"
+            }
+        }
+    }
+}
+
+const TRIP: str = r#"{"type":"object","properties":{"to":{"type":"string"},"nights":{"type":"integer"},"meals":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"class":{"type":"string","enum":["First","Second"]},"stops":{"type":"array","items":{"type":"string"}}}}"#
+
+test "a form is filled in with lines of text" {
+    let said = agent.server.filled_in_lines(TRIP, "To: Åre: top\nnights: 2\nMEALS: Ja\nclass: first\nstops: Oslo, Bergen\nmore: x")
+    assert said is .Some(v) && v.encode() == r#"{"to":"Åre: top","nights":2,"meals":true,"class":"First","stops":["Oslo","Bergen"]}"#
+    assert agent.server.filled_in_lines(TRIP, "nights: two") is .None && agent.server.filled_in_lines(TRIP, "Åre") is .None && agent.server.filled_in_lines(TRIP, "nights: nan") is .None
+    let one = agent.server.filled_in_lines(r#"{"type":"object","properties":{"answer":{"type":"string"}}}"#, " Red \"1\"\n2 ")
+    assert one is .Some(v) && v.encode() == r#"{"answer":"Red \"1\"\n2"}"#
+}
+
+test "people are named by their number" {
+    let people = agent.server.people_in("123=ada@example.com, 456 = bo@example.com,")?
+    assert people.len() == 2 && people[1].id == 456 && people[1].email == "bo@example.com"
+    for bad in ["ada@example.com", "x=ada@example.com", "1=ada", "1=a@b=c"] { let read = try agent.server.people_in(bad); assert read.is_err() }
+}

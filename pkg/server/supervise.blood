@@ -34,7 +34,7 @@ enum Ending { Completed, Failed { why: str, kind: str = "" }, Crashed { why: str
 struct StartedBody { id: str, name: str, args: str }
 
 @derive(std.Json)
-struct ResultBody { id: str, content: str, is_error: bool }
+struct ResultBody { id: str, content: str, is_error: bool, label: Option<agent.Label> = .None, note: str = "" }
 
 @derive(std.Json)
 struct StepBody { step: str, result: Option<str> = .None, data: Option<std.json.Value> = .None }
@@ -147,7 +147,7 @@ fn RunLog.save_pictures(log: RunLog, m: agent.Message) -> agent.Message needs { 
     for p in m.parts {
         parts.push(if p is .File { name, media_type, data, .. } {
             let whole: agent.Part = .File { id: new_id()?, name: name.clone(), media_type: media_type.clone(), data: data.clone() }
-            insist(log.lease_until, { => try add_file(log.trace.session, whole, true) })?
+            insist(log.lease_until, { => try add_file(log.trace.session, whole, !agent.is_drawn_by_hand(m)) })?
             whole
         } else { p.clone() })
     }
@@ -183,7 +183,7 @@ fn RunLog.record(mut log: RunLog, step: str, event: agent.Event, at: u64) -> boo
     let (kind, body) = match event {
         .MessageAdded { message } => ("message", std.json.encode(log.save_pictures(message)?))
         .ToolStarted { id, name, args } => ("tool.started", std.json.encode(StartedBody { id: id.clone(), name: name.clone(), args: args.clone() }))
-        .ToolFinished { id, content, is_error } => ("tool.finished", std.json.encode(ResultBody { id: id.clone(), content: content.clone(), is_error }))
+        .ToolFinished { id, content, is_error, label, note } => ("tool.finished", std.json.encode(ResultBody { id: id.clone(), content: content.clone(), is_error, label, note: note.clone() }))
         .ToolLeft { id, name, args } => ("tool.left", std.json.encode(StartedBody { id: id.clone(), name: name.clone(), args: args.clone() }))
         .TokensUsed { usage: u } => ("usage", std.json.encode(UsageBody { model: log.trace.model_in(step), input_tokens: u.input_tokens, output_tokens: u.output_tokens, cached_input_tokens: u.cached_input_tokens }))
         .StepStarted { step: name } => ("step.started", std.json.encode(StepBody { step: name.clone() }))
@@ -332,7 +332,7 @@ fn run_claimed(run: str, claimed: Claim, mut log: RunLog, desk: Desk) needs { sq
         } else if ending is .Completed && claimed.agent == READER {
             let read = progress(insist(log.lease_until, { => try events_after(run, 0) })?)?.added
             let text = ""
-            for m in read { if m.role is .assistant { text.push(m.text()) } }
+            for m in read { if m.role is .assistant { text.push(m.shown_text()) } }
             shelve(claimed.session, claimed.owner, text, if agent.turns_in(read) < READER_TURNS { "ready" } else { "partly" })?
             break
         } else if !(ending is .Completed) || log.finish("completed", "")? { break }
@@ -406,7 +406,7 @@ fn RunLog.repair(mut log: RunLog, ending: Ending) -> bool needs { sql.Db, Hub, L
         let (what, problem) = if ending is .Stuck { .. } { ("The tool took too long and was stopped.", "timeout") } else { ("The tool crashed.", "crashed") }
         log.trace.end_tool(c.step, c.id, problem, "", wall_ns())
         Log.write(LogEntry { severity: .Warning, message: if problem == "timeout" { "a tool took too long" } else { "a tool crashed" }, run: log.run.clone(), about: [("tool", c.name.clone())] })
-        if !log.record(c.step, .ToolFinished { id: c.id.clone(), content: "$what It isn't known whether it took effect.", is_error: true }, wall_ns())? { return false }
+        if !log.record(c.step, .ToolFinished { id: c.id.clone(), content: "$what It isn't known whether it took effect.", is_error: true, label: .Some(agent.Label {}) }, wall_ns())? { return false }
     }
     log.open.clear()
     log.save("turn.restarted", "{}")?
@@ -431,19 +431,17 @@ fn run_if_light_enough(run: str, desk: Desk) needs { sql.Db, Hub, Traces, std.sy
 }
 
 /// Runs queued agents until the job channel closes.
-fn run_queued(desk: Desk, pool: sql.pg.Pool)
-    needs { Hub, Traces, agent.models.Embeddings, std.sys.Process, std.sys.Clock, Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+fn run_queued(desk: Desk)
+    needs { sql.Db, Hub, Traces, agent.models.Embeddings, std.sys.Process, std.sys.Clock, Log, std.sys.Random }
 {
-    provide { sql.pg.Pooled(pool) } {
-        while (try desk.jobs.recv()) is .Ok(run) {
-            if desk.handle.is_stopping() { continue }
-            let done = try run_if_light_enough(run, desk)
-            if done is .Err(e) {
-                Log.write(LogEntry { severity: .Error, message: "database error: $e", run: run.clone() })
-                Hub.moved(run)
-            }
-            desk.handle.wake()
+    while (try desk.jobs.recv()) is .Ok(run) {
+        if desk.handle.is_stopping() { continue }
+        let done = try run_if_light_enough(run, desk)
+        if done is .Err(e) {
+            Log.write(LogEntry { severity: .Error, message: "database error: $e", run: run.clone() })
+            Hub.moved(run)
         }
+        desk.handle.wake()
     }
 }
 
@@ -466,56 +464,52 @@ const LEARN_AFTER_FAILURE_TICKS: u64 = 120
 
 /// Finds what documents' passages mean until the job channel closes, apart from everything else since
 /// the model may be slow. Two instances may both do the same passages, which only costs time.
-fn learn_meanings(jobs: std.sync.Channel<str>, pool: sql.pg.Pool)
-    needs { agent.models.Embeddings, std.sys.Clock, Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+fn learn_meanings(jobs: std.sync.Channel<str>)
+    needs { sql.Db, agent.models.Embeddings, std.sys.Clock, Log }
 {
-    provide { sql.pg.Pooled(pool) } {
-        let wait: u64 = 0
-        while !jobs.is_closed() {
-            if wait > 0 { wait -= 1; std.sys.Clock.sleep(std.time.millis(TICK_MS)); continue }
-            let learned = try learn_some()
-            match learned {
-                .Ok(.Some) => {}
-                .Ok(.Nothing) => wait = LEARN_EVERY_TICKS
-                .Ok(.NoModel) => return
-                .Ok(.NotNow { why }) => { Log.write(LogEntry { severity: .Error, message: "reading documents for their meaning: $why" }); wait = LEARN_AFTER_FAILURE_TICKS }
-                .Err(e) => { Log.write(LogEntry { severity: .Error, message: "reading documents for their meaning: database error: $e" }); wait = LEARN_AFTER_FAILURE_TICKS }
-            }
+    let wait: u64 = 0
+    while !jobs.is_closed() {
+        if wait > 0 { wait -= 1; std.sys.Clock.sleep(std.time.millis(TICK_MS)); continue }
+        let learned = try learn_some()
+        match learned {
+            .Ok(.Some) => {}
+            .Ok(.Nothing) => wait = LEARN_EVERY_TICKS
+            .Ok(.NoModel) => return
+            .Ok(.NotNow { why }) => { Log.write(LogEntry { severity: .Error, message: "reading documents for their meaning: $why" }); wait = LEARN_AFTER_FAILURE_TICKS }
+            .Err(e) => { Log.write(LogEntry { severity: .Error, message: "reading documents for their meaning: database error: $e" }); wait = LEARN_AFTER_FAILURE_TICKS }
         }
     }
 }
 
 /// Finds runs that wait for an instance, and feeds viewers of runs that other instances have.
-fn keep_house(desk: Desk, pool: sql.pg.Pool)
-    needs { Hub, std.sys.Clock, Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+fn keep_house(desk: Desk)
+    needs { sql.Db, Hub, std.sys.Clock, Log }
 {
-    provide { sql.pg.Pooled(pool) } {
-        let tick: u64 = 0
-        while !desk.jobs.is_closed() {
-            let done: Result<(), sql.Error> = try {
-                for l in Hub.lagging() {
-                    for e in events_after(l.run, l.cursor)? { Hub.saved(l.run, e, false) }
-                }
-                if tick % 10 == 0 && desk.jobs.len() == 0 && !desk.handle.is_stopping() {
-                    for run in claimable(desk.limits.active_runs)? { let _ = desk.jobs.try_send(run.clone()) }
-                }
+    let tick: u64 = 0
+    while !desk.jobs.is_closed() {
+        let done: Result<(), sql.Error> = try {
+            for l in Hub.lagging() {
+                for e in events_after(l.run, l.cursor)? { Hub.saved(l.run, e, false) }
             }
-            if done is .Err(e) { Log.write(LogEntry { severity: .Error, message: "housekeeping: database error: $e" }) }
-            if tick % 30 == 29 {
-                Hub.ping()
-                let checked: Result<(), sql.Error> = try { for l in Hub.lagging() { if !run_exists(l.run)? { Hub.gone(l.run) } } }
-                if checked is .Err(e) { Log.write(LogEntry { severity: .Error, message: "housekeeping: database error: $e" }) }
+            if tick % 10 == 0 && desk.jobs.len() == 0 && !desk.handle.is_stopping() {
+                for run in claimable(desk.limits.active_runs)? { let _ = desk.jobs.try_send(run.clone()) }
             }
-            if tick % FORGET_EVERY_TICKS == 0 {
-                let forgotten: Result<(), sql.Error> = try {
-                    let _ = forget_older_than(1, BRIEF)?
-                    if desk.limits.keep_days > 0 { let _ = forget_older_than(desk.limits.keep_days)? }
-                }
-                if forgotten is .Err(e) { Log.write(LogEntry { severity: .Error, message: "deleting old conversations: database error: $e" }) }
-            }
-            desk.handle.wake()
-            tick += 1
-            std.sys.Clock.sleep(std.time.millis(TICK_MS))
         }
+        if done is .Err(e) { Log.write(LogEntry { severity: .Error, message: "housekeeping: database error: $e" }) }
+        if tick % 30 == 29 {
+            Hub.ping()
+            let checked: Result<(), sql.Error> = try { for l in Hub.lagging() { if !run_exists(l.run)? { Hub.gone(l.run) } } }
+            if checked is .Err(e) { Log.write(LogEntry { severity: .Error, message: "housekeeping: database error: $e" }) }
+        }
+        if tick % FORGET_EVERY_TICKS == 0 {
+            let forgotten: Result<(), sql.Error> = try {
+                let _ = forget_older_than(1, BRIEF)?
+                if desk.limits.keep_days > 0 { let _ = forget_older_than(desk.limits.keep_days)? }
+            }
+            if forgotten is .Err(e) { Log.write(LogEntry { severity: .Error, message: "deleting old conversations: database error: $e" }) }
+        }
+        desk.handle.wake()
+        tick += 1
+        std.sys.Clock.sleep(std.time.millis(TICK_MS))
     }
 }

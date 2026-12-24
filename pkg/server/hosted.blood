@@ -1,0 +1,194 @@
+namespace agent.server
+
+// Running as a hosted agent of Microsoft Foundry. The platform starts a container for each of its sessions,
+// signs users in, and passes on requests in OpenAI's Responses format, as invocations or over A2A. The
+// conversations are in the session's own folder, which it keeps while the container sleeps.
+
+/// `session` is the platform's name for what this container serves. All requests go to the agent `agent`, and
+/// `a2a_url` is the address that others reach it at.
+pub struct Foundry { session: str = "", agent: str = "", a2a_url: str = "" }
+
+/// Foundry sets it in every container, and doesn't let anyone else do that.
+fn is_hosted_by_foundry() -> bool needs { std.sys.Env } { !setting("FOUNDRY_HOSTING_ENVIRONMENT", "").is_empty() }
+
+fn foundry_from_env(agents: Vec<AgentInfo>) -> Foundry needs { std.sys.Env } fails { Misconfigured } {
+    let agent = setting("HOSTED_AGENT", if agents.is_empty() { "" } else { agents[0].name })
+    if !agents.any({ a => a.name == agent }) { fail Misconfigured { why: "HOSTED_AGENT: there is no agent called $agent" } }
+    let endpoint = setting("FOUNDRY_PROJECT_ENDPOINT", "")
+    let name = setting("FOUNDRY_AGENT_NAME", "")
+    let a2a_url = if endpoint.is_empty() || name.is_empty() { "" } else { "$endpoint/agents/$name/endpoint/protocols/a2a" }
+    Foundry { session: setting("FOUNDRY_AGENT_SESSION_ID", ""), agent, a2a_url: setting("A2A_URL", a2a_url) }
+}
+
+/// Believes what the platform says about who is calling. Nobody but the platform can reach the container.
+pub layer SignIn.Foundry(at: Foundry): SignIn {
+    fn caller(user: Option<str>) -> Caller fails { Denied } {
+        let id = user ?? ""
+        // An application signed in as itself, and conversations need an owner.
+        if id.trim().is_empty() { fail Denied { why: "Foundry didn't say who the user is" } }
+        Caller { id: "foundry:$id", email: "" }
+    }
+    fn host() -> Host { Host { header: "x-agent-user-id", foundry: .Some(at.clone()) } }
+}
+
+/// The one agent that a container serves. What the program calls a model may be a deployment, or nothing.
+fn hosted_agent(agents: Vec<AgentInfo>, host: Host, name: str) -> AgentInfo fails { Refused } {
+    let .Some(f) = host.foundry else { return model_called(agents, name)? }
+    model_called(agents, f.agent)?
+}
+
+// ---- What the platform calls a response
+
+const KEY_LENGTH: u64 = 18
+const REST_LENGTH: u64 = 32
+
+/// The beginning of an ID of the platform, which it finds its session by.
+fn partition_of(id: str) -> str {
+    let at = id.find("_") catch { NotFound { .. } => return "" }
+    // Callers can send anything, and cutting through a letter would end the server.
+    for b in std.bytes.of_str(id) { if b >= 128 { return "" } }
+    if id.len() != at + 1 + KEY_LENGTH + REST_LENGTH { "" } else { id[at + 1..at + 1 + KEY_LENGTH].clone() }
+}
+
+/// The ID of a new response: the one that the platform gave it, or one like that beside `after`.
+fn response_name(given: str, after: str) -> str needs { std.sys.Random } fails { sql.Error } {
+    if given.starts_with("caresp_") && !partition_of(given).is_empty() { return given.clone() }
+    let key = partition_of(after)
+    let fresh = new_id()?
+    let rest = new_id()?
+    "caresp_${if key.is_empty() { "${fresh[0..KEY_LENGTH - 2]}00" } else { key }}${rest[0..REST_LENGTH]}"
+}
+
+fn keep_response_name(name: str, run: str, part: str) needs { sql.Db } fails { sql.Error } {
+    if name.is_empty() { return }
+    let _ = sql.exec("INSERT INTO response_names(name, run, part) VALUES(?, ?, ?) ON CONFLICT (name) DO NOTHING", [sql.text(name), sql.text(run), sql.text(part)])?
+}
+
+@derive(sql.Row)
+struct NamedPart { run: str, part: str }
+
+/// The run that a response is of, and which of its responses it is. See [[run_and_part]].
+fn run_of_response(name: str) -> (str, str) needs { sql.Db } fails { sql.Error } {
+    if name.starts_with("resp_") { return run_and_part(name) }
+    let found = sql.query_as<NamedPart>("SELECT run, part FROM response_names WHERE name = ?", [sql.text(name)])?.get_cloned(0)
+    if found is .Some(n) { (n.run.clone(), n.part.clone()) } else { run_and_part(name) }
+}
+
+fn Listener.response_id(l: Listener) -> str { if l.called.is_empty() { "resp_${l.run}${l.part}" } else { l.called.clone() } }
+
+// ---- Invocations
+
+fn invocation_error(r: Refused) -> str {
+    // A program may send it again once the answer before it is there.
+    let is_busy = r.code == "busy"
+    let code = if is_busy { "conversation_locked" } else { r.code.clone() }
+    let status = if is_busy { "400" } else { "${r.status}" }
+    "{\"message\":${json(r.why)},\"code\":${json(code)},\"status\":$status}"
+}
+
+fn invocation_problem(r: Refused) -> http.Outcome {
+    .Reply(http.Response.text(if r.code == "busy" { 400 } else { r.status }, "{\"error\":${invocation_error(r)}}").with_content_type("application/json"))
+}
+
+/// The text of a message, a part of one, or a list of them, as Agent Framework writes them.
+fn text_in_messages(v: std.json.Value) -> str fails { Refused } {
+    if v is .Str { value } { return value.clone() }
+    if v is .List { .. } {
+        let all: Vec<str> = []
+        for i in 0..v.len() { if v.at_view(i) is .Some(one) { all.push(text_in_messages(one.to_owned())?) } }
+        return std.text.join(all, "\n")
+    }
+    let role = text_at(v, "role")
+    if !role.is_empty() && role != "user" { fail Refused { why: "Only a user's messages can be sent, and not one of \"$role\"." } }
+    if v.get_view("contents") is .Some(parts) { return text_in_messages(parts.to_owned())? }
+    if text_at(v, "type") != "text" { fail Refused { why: "messages has to be a text, or messages with text." } }
+    text_at(v, "text")
+}
+
+fn question_id(run: str, o: OpenApproval) -> str { "apr_${run}_${o.approval}" }
+
+/// What a person said to a question: yes or no, or the fields of a form.
+fn answer_to(o: OpenApproval, said: std.json.Value) -> Answer {
+    if said is .Bool { value } { return Answer { approval: o.approval, approved: value } }
+    let decided = !field_at(said, "approved").is_null()
+    let approved = if decided { yes_at(said, "approved") } else { !o.form.is_empty() }
+    let given = field_at(said, "answer")
+    let answer: Option<std.json.Value> = if o.form.is_empty() || !approved { .None } else if given.is_null() { .Some(said.clone()) } else { .Some(given) }
+    Answer { approval: o.approval, approved, note: text_at(said, "note"), answer }
+}
+
+fn OpenApproval.request_info(o: OpenApproval, run: str) -> str {
+    let id = json(question_id(run, o))
+    let data = if !o.form.is_empty() {
+        "{\"type\":\"question\",\"id\":$id,\"question\":${json(o.what)},\"form\":${o.form}}"
+    } else if o.name.is_empty() {
+        "{\"type\":\"question\",\"id\":$id,\"question\":${json(o.what)}}"
+    } else {
+        "{\"type\":\"function_approval_request\",\"id\":$id,\"function_call\":{\"type\":\"function_call\",\"call_id\":${json(o.id)},\"name\":${json(o.name)},\"arguments\":${json(o.args)}}}"
+    }
+    "{\"type\":\"request_info\",\"request_id\":$id,\"data\":$data}"
+}
+
+/// One turn of the session's conversation: `{"messages": …}` or, if the agent waits for its user,
+/// `{"responses": {ID: {"approved": true}}}`. The answer is JSON, or a stream with `"stream": true`.
+fn invocations(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>, host: Host) -> http.Outcome
+    needs { std.sys.Clock, sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+{
+    let request = json_body(req)?
+    if yes_at(request, "background") { fail Refused { why: "Invocations can't be answered in the background." } }
+    let here = if host.foundry is .Some(f) { f.session.clone() } else { "" }
+    let wanted = brief(query_param(req, "agent_session_id") ?? "")?
+    if !here.is_empty() && !wanted.is_empty() && wanted != here { fail Refused { code: "wrong_session", why: "This is another session than $wanted." } }
+    let session = if !here.is_empty() { here } else if !wanted.is_empty() { wanted } else { new_id()? }
+    let outside = "invocations:$session"
+    let who = hosted_agent(agents, host, text_at(request, "agent"))?
+    let known = session_called("", outside, caller.id)? ?? ""
+    let waiting = if known.is_empty() { "" } else { waiting_run(known)? ?? "" }
+    let listener = Listener { style: if yes_at(request, "stream") { .Invoked } else { .InvokedWhole }, thread: session }
+    let said = field_at(request, "responses")
+    if !said.is_null() {
+        if waiting.is_empty() { fail NOT_OPEN }
+        if !field_at(request, "messages").is_null() { fail Refused { why: "Send either messages or responses." } }
+        let answers: Vec<Answer> = []
+        for o in left_open(waiting)? {
+            let one = field_at(said, question_id(waiting, o))
+            if !one.is_null() { answers.push(answer_to(o, one)) }
+        }
+        let (theirs, seq) = listener.from_here(waiting)?
+        settle_all(waiting, caller, answers, jobs)?
+        return watch(meta.request_id, waiting, seq, theirs, "")?
+    }
+    let words = Words { text: text_in_messages(field_at(request, "messages"))? }
+    if !waiting.is_empty() {
+        let (theirs, seq) = listener.from_here(waiting)?
+        say_all(waiting, caller, [acceptable(known, words)?], jobs)?
+        return watch(meta.request_id, waiting, seq, theirs, "")?
+    }
+    let place = place_for([Turn { role: .user, words }], known, caller, who.name, new_id()?, outside)?
+    begin_as(new_id()?, meta.request_id, place.session, caller, who.name, place.messages, jobs, listener)?
+}
+
+/// A listener that has heard of all that a waiting run did, and tells only what comes next.
+fn Listener.from_here(l: Listener, run: str) -> (Listener, i64) needs { sql.Db } fails { sql.Error } {
+    let (theirs, seq) = l.caught_up(run)?
+    theirs.texts.clear()
+    (theirs, seq)
+}
+
+fn told_as(kind: str, data: str) -> str { "event: $kind\ndata: $data\n\n" }
+
+fn Listener.invocation_waits(l: Listener, all: Vec<OpenApproval>) -> str {
+    let asked: Vec<str> = []
+    for o in all { asked.push(o.request_info(l.run)) }
+    if l.style is .InvokedWhole { return "{\"response\":${json(std.text.join(l.texts, "\n\n"))},\"requests\":[${std.text.join(asked, ",")}]}" }
+    let out = ""
+    for a in asked { out.push(told_as("request_info", a)) }
+    out.push(told_as("done", "{\"session_id\":${json(l.thread)}}"))
+    out
+}
+
+fn Listener.invocation_ended(l: Listener, why: str) -> str {
+    let error = if why.is_empty() { "" } else { invocation_error(Refused { status: 500, code: "agent_failed", why: why.clone() }) }
+    if l.style is .InvokedWhole { return if error.is_empty() { "{\"response\":${json(std.text.join(l.texts, "\n\n"))}}" } else { "{\"error\":$error}" } }
+    if error.is_empty() { told_as("done", "{\"session_id\":${json(l.thread)}}") } else { told_as("error", error) }
+}

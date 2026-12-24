@@ -19,7 +19,7 @@ fn keep_fact(owner: str, fact: str) -> bool needs { sql.Db } fails { sql.Error }
 
 /// Forgets the user's fact number `id` if those are its words: that is what they approved.
 fn forget_said_fact(owner: str, id: i64, words: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql.exec("DELETE FROM facts WHERE owner = ? AND id = ? AND lower(btrim(body)) = lower(btrim(?))", [sql.text(owner), sql.int(id), sql.text(words)])? == 1
+    sql.exec("DELETE FROM facts WHERE owner = ? AND id = ? AND lower(trim(body)) = lower(trim(?))", [sql.text(owner), sql.int(id), sql.text(words)])? == 1
 }
 
 fn forget_fact(owner: str, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
@@ -40,13 +40,14 @@ const MOST_FOUND: i64 = 8
 const PASSAGES_AT_ONCE: i64 = 12
 
 fn documents_of(owner: str) -> Vec<Document> needs { sql.Db } fails { sql.Error } {
-    sql.query_as<Document>("SELECT id, name, status, (extract(epoch FROM created_at) * 1000)::bigint AS added_ms FROM documents WHERE owner = ? ORDER BY created_at DESC, id", [sql.text(owner)])?
+    sql.query_as<Document>("SELECT id, name, status, ${ms_of("created_at")} AS added_ms FROM documents WHERE owner = ? ORDER BY created_at DESC, id", [sql.text(owner)])?
 }
 
 /// Adds an empty document, unless the user has too many. One with the same name stays until this one
 /// can be searched. See [[mark_document]].
-fn add_document(id: str, owner: str, name: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql.exec("INSERT INTO documents(id, owner, name) SELECT ?, ?, ? WHERE (SELECT count(*) FROM documents WHERE owner = ? AND name <> ?) < ?", [sql.text(id), sql.text(owner), sql.text(name), sql.text(owner), sql.text(name), sql.int(MOST_DOCUMENTS)])? == 1
+fn add_document(id: str, owner: str, name: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = if in_file() { "${wall_ms()}" } else { "now()" }
+    sql.exec("INSERT INTO documents(id, owner, name, created_at) SELECT ?, ?, ?, $at WHERE (SELECT count(*) FROM documents WHERE owner = ? AND name <> ?) < ?", [sql.text(id), sql.text(owner), sql.text(name), sql.text(owner), sql.text(name), sql.int(MOST_DOCUMENTS)])? == 1
 }
 
 fn delete_document(id: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
@@ -58,6 +59,7 @@ fn delete_document(id: str, owner: str) -> bool needs { sql.Db } fails { sql.Err
 /// Of documents with the same name, only the latest that can be searched is kept, and the latest that failed.
 fn mark_document(id: str, status: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("UPDATE documents SET status = ? WHERE id = ?", [sql.text(status), sql.text(id)])?
+    if in_file() { drop_old_copies_in_file(id)?; return }
     let _ = sql.exec(
         "WITH old AS (DELETE FROM documents o USING documents me, documents n WHERE me.id = ? AND o.owner = me.owner AND o.name = me.name AND n.owner = me.owner AND n.name = me.name AND (o.created_at, o.id) < (n.created_at, n.id) AND (n.status IN ('ready', 'partly') OR (n.status = 'failed' AND o.status = 'failed')) RETURNING o.id) DELETE FROM sessions WHERE id IN (SELECT id FROM old)",
         [sql.text(id)],
@@ -104,6 +106,8 @@ fn best_cut(text: str) -> u64 {
 const LONGEST_TEXT_DOCUMENT: u64 = 3000000
 /// How many passages are indexed in one go. The runs need the few database connections in between.
 const INDEXED_AT_ONCE: u64 = 100
+/// The same for a database in a file, where nobody else can write meanwhile.
+const INDEXED_AT_ONCE_IN_FILE: u64 = 10
 
 /// Replaces the document's passages. Words are indexed by their Swedish and their English stems.
 fn index_document(id: str, text: str) -> u64 needs { sql.Db } fails { sql.Error } {
@@ -111,7 +115,8 @@ fn index_document(id: str, text: str) -> u64 needs { sql.Db } fails { sql.Error 
     let _ = sql.exec("DELETE FROM passages WHERE document = ?", [sql.text(id)])?
     let at: u64 = 0
     while at < found.len() {
-        let next = std.num.min(at + INDEXED_AT_ONCE, found.len())
+        let next = std.num.min(at + if in_file() { INDEXED_AT_ONCE_IN_FILE } else { INDEXED_AT_ONCE }, found.len())
+        if in_file() { index_in_file(id, at.to_i64(), found.slice(at, next))?; at = next; continue }
         let _ = sql.exec(
             "INSERT INTO passages(document, n, body, words) SELECT d.id, t.n + ?, t.body, to_tsvector('swedish', d.name || ' ' || t.body) || to_tsvector('english', d.name || ' ' || t.body) FROM documents d, json_array_elements_text(?::json) WITH ORDINALITY AS t(body, n) WHERE d.id = ?",
             [sql.int(at.to_i64()), sql.text(std.json.encode(found.slice(at, next))), sql.text(id)],
@@ -183,7 +188,8 @@ fn learn_some() -> Learned needs { sql.Db, agent.models.Embeddings } fails { sql
 }
 
 fn keep_meaning(p: Unlearned, bits: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("UPDATE passages SET meaning = ?::text::bit(768) WHERE document = ? AND n = ? AND body = ?", [sql.text(bits), sql.text(p.document), sql.int(p.n), sql.text(p.body)])?
+    let as_bits = if in_file() { "?" } else { "?::text::bit(768)" }
+    let _ = sql.exec("UPDATE passages SET meaning = $as_bits WHERE document = ? AND n = ? AND body = ?", [sql.text(bits), sql.text(p.document), sql.int(p.n), sql.text(p.body)])?
 }
 
 /// The passages that match most of the words or come closest to the meaning, best first. A place in
@@ -192,6 +198,7 @@ fn keep_meaning(p: Unlearned, bits: str) needs { sql.Db } fails { sql.Error } {
 /// Words that say nothing are left out. Long words also match by their beginning, since stemming
 /// misses many Swedish forms: `hotell` and `hotellet` have different stems.
 fn search_passages(owner: str, words: str, meaning: str) -> Vec<Passage> needs { sql.Db } fails { sql.Error } {
+    if in_file() { return search_in_file(owner, words, meaning)? }
     sql.query_as<Passage>(
         "WITH w AS (SELECT DISTINCT word FROM regexp_split_to_table(lower(?), '[^[:alnum:]]+') AS word WHERE word <> '' AND to_tsvector('swedish', word) <> '' AND to_tsvector('english', word) <> ''), q AS (SELECT to_tsquery('simple', string_agg(term, ' | ')) AS any_word FROM (SELECT quote_literal(unnest(tsvector_to_array(to_tsvector('swedish', word) || to_tsvector('english', word)))) AS term FROM w UNION SELECT quote_literal(left(word, greatest(5, length(word) - 3))) || ':*' FROM w WHERE length(word) > 5) terms), by_words AS (SELECT p.document, p.n, row_number() OVER (ORDER BY ts_rank(p.words, q.any_word, 1) DESC, p.document, p.n) AS place FROM q, documents d JOIN passages p ON p.document = d.id WHERE d.owner = ? AND p.words @@ q.any_word ORDER BY place LIMIT 40), by_meaning AS (SELECT document, n, row_number() OVER (ORDER BY apart, document, n) AS place FROM (SELECT p.document, p.n, bit_count(p.meaning # NULLIF(?, '')::text::bit(768)) AS apart FROM documents d JOIN passages p ON p.document = d.id WHERE d.owner = ? AND ? <> '') theirs WHERE apart <= ? ORDER BY place LIMIT 40) SELECT d.name, p.n, p.body, (SELECT max(n) FROM passages WHERE document = d.id) AS last FROM by_words w FULL JOIN by_meaning m USING (document, n) JOIN passages p USING (document, n) JOIN documents d ON d.id = p.document ORDER BY coalesce(1.0 / (60 + w.place), 0) + coalesce(1.0 / (60 + m.place), 0) DESC, d.name, p.n LIMIT ?",
         [sql.text(words), sql.text(owner), sql.text(meaning), sql.text(owner), sql.text(meaning), sql.int(MOST_DIFFERENT), sql.int(MOST_FOUND)],
@@ -200,7 +207,7 @@ fn search_passages(owner: str, words: str, meaning: str) -> Vec<Passage> needs {
 
 fn read_passages(owner: str, name: str, from: i64) -> Vec<Passage> needs { sql.Db } fails { sql.Error } {
     sql.query_as<Passage>(
-        "SELECT d.name, p.n, p.body, (SELECT max(n) FROM passages WHERE document = d.id) AS last FROM documents d JOIN passages p ON p.document = d.id WHERE d.owner = ? AND d.name = ? AND p.n >= ? ORDER BY p.n LIMIT ?",
+        "SELECT d.name, p.n, p.body, (SELECT max(a.n) FROM passages a WHERE a.document = d.id) AS last FROM documents d JOIN passages p ON p.document = d.id WHERE d.owner = ? AND d.name = ? AND p.n >= ? ORDER BY p.n LIMIT ?",
         [sql.text(owner), sql.text(name), sql.int(from), sql.int(PASSAGES_AT_ONCE)],
     )?
 }

@@ -5,7 +5,7 @@ namespace agent.server
 // model, such as the temperature, are ignored.
 
 /// What the answer has to repeat from the request. `tools`, `metadata` and `instructions` are JSON.
-struct OpenAiRequest { model: str = "", at: i64 = 0, with_usage: bool = false, previous: str = "", tools: str = "[]", metadata: str = "{}", instructions: str = "null", store: bool = true }
+struct OpenAiRequest { model: str = "", at: i64 = 0, with_usage: bool = false, previous: str = "", tools: str = "[]", metadata: str = "{}", instructions: str = "null", store: bool = true, conversation: str = "", session: str = "" }
 
 fn openai_problem(r: Refused) -> http.Outcome {
     let kind = if r.status >= 500 { "server_error" } else { "invalid_request_error" }
@@ -119,10 +119,11 @@ fn yes_at(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(b) 
 fn json_at(v: std.json.Value, key: str, otherwise: str) -> str { if v.get_view(key) is .Some(found) && !found.is_null() { found.encode() } else { otherwise.clone() } }
 
 fn openai_begin(viewer: u64, place: Place, caller: Caller, who: AgentInfo, jobs: std.sync.Channel<str>, listener: Listener, later: bool) -> http.Outcome
-    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { std.sys.Clock, sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     let run = new_id()?
     let stream = begin_as(run, viewer, place.session, caller, who.name, place.messages, jobs, listener)?
+    keep_response_name(listener.called, run, "")?
     if !later { return move stream }
     Hub.leave(viewer)
     let theirs = listener.clone()
@@ -131,7 +132,7 @@ fn openai_begin(viewer: u64, place: Place, caller: Caller, who: AgentInfo, jobs:
 }
 
 fn chat_completions(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>, now: i64) -> http.Outcome
-    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { std.sys.Clock, sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     let request = json_body(req)?
     let who = model_called(agents, text_at(request, "model"))?
@@ -148,11 +149,11 @@ fn chat_completions(meta: http.RequestMeta, req: http.Request, caller: Caller, j
     openai_begin(meta.request_id, place, asking, who, jobs, Listener { style, asked, is_data: !asking.brought.answer_schema.is_empty() }, false)?
 }
 
-fn responses(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>, now: i64) -> http.Outcome
-    needs { sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+fn responses(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>, now: i64, host: Host) -> http.Outcome
+    needs { std.sys.Clock, sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     let request = json_body(req)?
-    let who = model_called(agents, text_at(request, "model"))?
+    let who = hosted_agent(agents, host, text_at(request, "model"))?
     let input = text_at(request, "input")
     let (turns, notes) = turns_in(list_at(request, "input"))?
     if !input.is_empty() { turns.push(Turn { role: .user, words: Words { text: input } }) }
@@ -160,25 +161,31 @@ fn responses(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: st
     asking.brought = openai_brought(request, notes, text_at(request, "instructions"))?
     let previous = text_at(request, "previous_response_id")
     let known = ""
+    let name = ""
     let fresh = new_id()?
     let store = if request.get_view("store") is .Some(kept) && kept.as_bool() == .Some(false) { false } else { true }
     let outside = "${if store { "openai:" } else { BRIEF }}$fresh"
     if !previous.is_empty() {
-        let (run, part) = run_and_part(previous)
+        let (run, part) = run_of_response(previous)?
         known = session_of(run, caller.id)? ?? ""
         if known.is_empty() { fail Refused { status: 404, code: "previous_response_not_found", why: "There is no response $previous." } }
         if latest_run(known)? != .Some(run.clone()) || latest_part(run)? != part { fail Refused { status: 409, code: "not_latest", why: "The conversation has gone on after that response, and only its latest one can be followed." } }
     } else if request.get_view("conversation") is .Some(c) && !c.is_null() {
-        let name = brief(c.as_str() ?? text_at(c, "id"))?
+        name = brief(c.as_str() ?? text_at(c, "id"))?
         if name.is_empty() { fail Refused { why: "The conversation has no id." } }
         outside = "openai:$name"
         known = session_called(name, outside, caller.id)? ?? ""
     }
-    let asked = OpenAiRequest { model: text_at(request, "model"), at: now, previous, tools: json_at(request, "tools", "[]"), metadata: json_at(request, "metadata", "{}"), instructions: json_at(request, "instructions", "null"), store }
+    let asked = OpenAiRequest { model: text_at(request, "model"), at: now, previous, tools: json_at(request, "tools", "[]"), metadata: json_at(request, "metadata", "{}"), instructions: json_at(request, "instructions", "null"), store, conversation: name }
+    let called = ""
+    if host.foundry is .Some(f) {
+        asked.session = f.session.clone()
+        called = response_name(req.header("x-agent-response-id") ?? "", if asked.conversation.is_empty() { asked.previous } else { asked.conversation })?
+    }
     if asked.tools.len() + asked.metadata.len() + asked.instructions.len() > MOST_BROUGHT_BYTES { fail Refused { why: "The tools, the metadata and the instructions are too long together." } }
     let later = yes_at(request, "background")
     let style: Style = if yes_at(request, "stream") && !later { .Responses } else { .ResponsesWhole }
-    let listener = Listener { style, asked, is_data: !asking.brought.answer_schema.is_empty() }
+    let listener = Listener { style, asked, called, is_data: !asking.brought.answer_schema.is_empty() }
     let (waiting, answers) = approvals_sent(list_at(request, "input"))?
     if !waiting.is_empty() {
         let session = session_of(waiting, caller.id)? ?? ""
@@ -194,11 +201,11 @@ fn responses(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: st
 
 /// A response as it is now.
 fn response_now(name: str, caller: Caller) -> http.Outcome needs { sql.Db } fails { sql.Error, Refused } {
-    let (run, part) = run_and_part(name)
+    let (run, part) = run_of_response(name)?
     let .Some(about) = about_run(run, caller.id)? else { fail Refused { status: 404, code: "not_found", why: "There is no response $name." } }
     let from = if part.is_empty() { 0 } else { number(part[1..part.len()]) }
     if !part.is_empty() && sql.scalar<i64>("SELECT count(*) FROM events WHERE run = ? AND seq = ? AND kind = 'run.continued'", [sql.text(run), sql.int(from)])? == 0 { fail Refused { status: 404, code: "not_found", why: "There is no response $name." } }
-    let l = Listener { style: .ResponsesWhole, run: run.clone(), part, began: true, asked: OpenAiRequest { model: slug(about.agent, "-"), at: about.at } }
+    let l = Listener { style: .ResponsesWhole, run: run.clone(), part, called: if name.starts_with("resp_") { "" } else { name.clone() }, began: true, asked: OpenAiRequest { model: slug(about.agent, "-"), at: about.at } }
     let whole = ""
     let events = events_after(run, from)?
     for i in 0..events.len() {
@@ -319,5 +326,6 @@ fn Listener.response(l: Listener, status: str, why: str) -> str {
     let error = if why.is_empty() || status == "cancelled" { "null" } else { "{\"code\":\"server_error\",\"message\":${json(why)}}" }
     let usage = if l.used.input_tokens == 0 { "null" } else { "{\"input_tokens\":${l.used.input_tokens},\"input_tokens_details\":{\"cached_tokens\":${l.used.cached_input_tokens},\"cache_write_tokens\":0},\"output_tokens\":${l.used.output_tokens},\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":${l.used.input_tokens + l.used.output_tokens}}" }
     let previous = if l.asked.previous.is_empty() { "null" } else { json(l.asked.previous) }
-    "{\"id\":${json("resp_${l.run}${l.part}")},\"object\":\"response\",\"created_at\":${l.asked.at},\"status\":\"$state\",\"error\":$error,\"incomplete_details\":null,\"instructions\":${l.asked.instructions},\"max_output_tokens\":null,\"model\":${json(l.asked.model)},\"output\":[${std.text.join(items, ",")}],\"parallel_tool_calls\":true,\"previous_response_id\":$previous,\"store\":${l.asked.store},\"temperature\":null,\"tool_choice\":\"auto\",\"tools\":${l.asked.tools},\"top_p\":null,\"truncation\":\"disabled\",\"usage\":$usage,\"metadata\":${l.asked.metadata}}"
+    let where = "${if l.asked.conversation.is_empty() { "" } else { ",\"conversation\":{\"id\":${json(l.asked.conversation)}}" }}${if l.asked.session.is_empty() { "" } else { ",\"agent_session_id\":${json(l.asked.session)}" }}"
+    "{\"id\":${json(l.response_id())},\"object\":\"response\",\"created_at\":${l.asked.at},\"status\":\"$state\",\"error\":$error,\"incomplete_details\":null,\"instructions\":${l.asked.instructions},\"max_output_tokens\":null,\"model\":${json(l.asked.model)},\"output\":[${std.text.join(items, ",")}],\"parallel_tool_calls\":true,\"previous_response_id\":$previous,\"store\":${l.asked.store},\"temperature\":null,\"tool_choice\":\"auto\",\"tools\":${l.asked.tools},\"top_p\":null,\"truncation\":\"disabled\",\"usage\":$usage,\"metadata\":${l.asked.metadata}$where}"
 }

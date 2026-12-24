@@ -1,0 +1,65 @@
+namespace agent.server
+
+// Requests are answered by parallel workers, which can't share a database. So a few tasks that have
+// it do the workers' errands. There are as many as there are workers, since one that waits
+// for its turn to write must not stand in the way of the one whose turn it is.
+
+enum Wanted {
+    Run { tx: sql.TxScope, kind: sql.BatchKind, statement: str, params: Vec<sql.Val>, stmt_id: u64 }
+    Script { text: str }
+    Begin { mode: sql.TxMode }
+    Commit { id: u64 }
+    Rollback { id: u64 }
+}
+
+enum Outcome { Out { out: sql.BatchOut }, Begun { id: u64 }, Nothing }
+
+linear struct Errand { what: Wanted, reply: std.sync.Sink<Result<Outcome, sql.Error>> }
+
+fn Errand.end(move e: Errand) { let Errand { reply, .. } = move e; reply.release() }
+
+fn send_out(errands: std.sync.Channel<Errand>, what: Wanted) -> Outcome fails { sql.Error } {
+    let reply: std.sync.Channel<Result<Outcome, sql.Error>> = std.sync.Channel.new(1)
+    defer reply.release()
+    let sent = errands.send(Errand { what: what.clone(), reply: reply.sink() })
+    match move sent {
+        .Ok(_) => {}
+        .Err(.Full { item }) => { item.end(); fail sql.Error.Connection }
+        .Err(.Closed { item }) => { item.end(); fail sql.Error.Connection }
+    }
+    let answer = reply.recv() catch { _ => fail sql.Error.Connection }
+    answer?
+}
+
+/// The database that [[run_errands]] has.
+layer ByErrand(errands: std.sync.Channel<Errand>, speaks: sql.Dialect): sql.Db {
+    fn dialect() -> sql.Dialect { speaks }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        match send_out(errands, .Run { tx, kind, statement: s.clone(), params: params.to_vec(), stmt_id })? { .Out { out } => out, _ => fail sql.Error.Internal }
+    }
+    fn exec_script(s: str) fails { sql.Error } { let _ = send_out(errands, .Script { text: s.clone() })? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { match send_out(errands, .Begin { mode })? { .Begun { id } => id, _ => fail sql.Error.Internal } }
+    fn commit(tx_id: u64) fails { sql.Error } { let _ = send_out(errands, .Commit { id: tx_id })? }
+    fn rollback(tx_id: u64) fails { sql.Error } { let _ = send_out(errands, .Rollback { id: tx_id })? }
+}
+
+/// Does errands until the channel closes.
+fn run_errands(errands: std.sync.Channel<Errand>) needs { sql.Db } {
+    loop {
+        let next = try errands.recv()
+        match move next {
+            .Ok(e) => { let done = try do_errand(e.what); let _ = e.reply.send(done); e.end() }
+            .Err(_) => return
+        }
+    }
+}
+
+fn do_errand(what: Wanted) -> Outcome needs { sql.Db } fails { sql.Error } {
+    match what {
+        .Run { tx, kind, statement, params, stmt_id } => .Out { out: sql.Db.run(tx, kind, statement, params, stmt_id)? }
+        .Script { text } => { sql.Db.exec_script(text)?; .Nothing }
+        .Begin { mode } => .Begun { id: sql.Db.begin(mode)? }
+        .Commit { id } => { sql.Db.commit(id)?; .Nothing }
+        .Rollback { id } => { sql.Db.rollback(id)?; .Nothing }
+    }
+}

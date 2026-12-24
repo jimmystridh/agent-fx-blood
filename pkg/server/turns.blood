@@ -50,7 +50,7 @@ struct Place { session: str, messages: Vec<agent.Message> }
 
 /// `known` is the conversation to go on with. If it is empty, the program has sent all of it, and the
 /// new one here gets the ID `fresh`, and is known by the name `outside`.
-fn place_for(turns: Vec<Turn>, known: str, caller: Caller, who: str, fresh: str, outside: str) -> Place needs { sql.Db, std.sys.Random } fails { sql.Error, Refused } {
+fn place_for(turns: Vec<Turn>, known: str, caller: Caller, who: str, fresh: str, outside: str) -> Place needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
     if caller.brought.problem() is .Some(why) { fail Refused { why } }
     let start = after_last_answer(turns)
     let said = said_since(turns)

@@ -1,0 +1,364 @@
+namespace agent.server
+
+// The same tables in one SQLite file, for a server that runs as a single instance. Only one task can
+// write at a time there, so what takes one statement in Postgres takes a few here, in a transaction.
+// Times are milliseconds since 1970, and always given: the engine's own clock stands still.
+
+const FILE_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, owner TEXT NOT NULL, created_at INTEGER NOT NULL, outside TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS session_by_outside_name ON sessions(owner, outside);
+CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, agent TEXT NOT NULL, owner_email TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued', epoch INTEGER NOT NULL DEFAULT 0, lease_until INTEGER NOT NULL DEFAULT 0, takeovers INTEGER NOT NULL DEFAULT 0,
+  cancel BOOLEAN NOT NULL DEFAULT false, created_at INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, brought TEXT NOT NULL DEFAULT '{}', answers INTEGER NOT NULL DEFAULT 0, wake_at INTEGER NOT NULL DEFAULT 0);
+CREATE UNIQUE INDEX IF NOT EXISTS one_unfinished_run ON runs(session) WHERE status IN ('queued', 'running', 'waiting');
+CREATE INDEX IF NOT EXISTS runs_of_session ON runs(session, created_at);
+CREATE INDEX IF NOT EXISTS runs_by_status ON runs(status);
+CREATE TABLE IF NOT EXISTS decisions(run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, about INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run, about));
+CREATE TABLE IF NOT EXISTS allowed(session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, agent TEXT NOT NULL, tool TEXT NOT NULL, PRIMARY KEY(session, agent, tool));
+CREATE TABLE IF NOT EXISTS events(run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, seq INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run, seq));
+CREATE TABLE IF NOT EXISTS said(n INTEGER PRIMARY KEY AUTOINCREMENT, run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, body TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS said_in_run ON said(run, n);
+CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, name TEXT NOT NULL, media_type TEXT NOT NULL, data TEXT NOT NULL, drawn BOOLEAN NOT NULL DEFAULT false);
+CREATE INDEX IF NOT EXISTS files_of_session ON files(session);
+CREATE TABLE IF NOT EXISTS facts(id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(owner, body));
+CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'reading', created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS documents_of_owner ON documents(owner);
+CREATE TABLE IF NOT EXISTS passages(document TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, n INTEGER NOT NULL, body TEXT NOT NULL, meaning TEXT, PRIMARY KEY(document, n));
+CREATE INDEX IF NOT EXISTS passages_to_learn ON passages(document, n) WHERE meaning IS NULL;
+CREATE TABLE IF NOT EXISTS words(word TEXT NOT NULL, document TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, n INTEGER NOT NULL, times INTEGER NOT NULL, PRIMARY KEY(word, document, n));
+CREATE INDEX IF NOT EXISTS words_of_document ON words(document);
+CREATE TABLE IF NOT EXISTS response_names(name TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, part TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS telegram(job TEXT PRIMARY KEY, next INTEGER NOT NULL DEFAULT 0, holder TEXT NOT NULL DEFAULT '', until INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS telegram_chats(chat TEXT PRIMARY KEY, owner TEXT NOT NULL, agent TEXT NOT NULL, talk INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS telegram_runs(run TEXT PRIMARY KEY, chat TEXT NOT NULL, owner TEXT NOT NULL, asked_at INTEGER NOT NULL, told TEXT NOT NULL DEFAULT '{}');
+"""
+
+fn in_file() -> bool needs { sql.Db } { sql.Db.dialect() is .Sqlite }
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { (wall_ns() / 1000000).to_i64() }
+
+/// Milliseconds since 1970, from a column with a time.
+fn ms_of(column: str) -> str needs { sql.Db } { if in_file() { column.clone() } else { "(extract(epoch FROM $column) * 1000)::bigint" } }
+
+/// One field of a column with JSON, as text.
+fn field_of(column: str, field: str) -> str needs { sql.Db } { if in_file() { "($column ->> '$field')" } else { "($column::json->>'$field')" } }
+
+fn save_event(run: str, seq: i64, kind: str, body: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO events(run, seq, kind, body) VALUES(?, ?, ?, ?)", [sql.text(run), sql.int(seq), sql.text(kind), sql.text(body)])?
+}
+
+fn save_event_as_it_is(run: str, e: Saved) needs { sql.Db } fails { sql.Error } { save_event(run, e.seq, e.kind, e.body)? }
+
+fn begin_run_in_file(id: str, session: str, caller: Caller, agent: str, messages: Vec<agent.Message>, at: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if !session_exists(session, caller.id)? { return false }
+    let _ = sql.exec("INSERT INTO runs(id, session, agent, owner_email, brought, created_at) VALUES(?, ?, ?, ?, ?, ?)", [sql.text(id), sql.text(session), sql.text(agent), sql.text(caller.email), sql.text(std.json.encode(caller.brought)), sql.int(at)])?
+    let n: i64 = 0
+    for m in messages { n += 1; save_event(id, n, "message", std.json.encode(m))? }
+    true
+}
+
+fn create_run_in_file(id: str, session: str, caller: Caller, agent: str, messages: Vec<agent.Message>, at: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } { begin_run_in_file(id, session, caller, agent, messages, at)? } })?
+}
+
+fn claim_in_file(run: str, at: i64) -> Option<Claim> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        let found = sql.query_as<Claim>(
+            "SELECT r.epoch + 1 AS epoch, r.takeovers + (CASE WHEN r.status = 'running' THEN 1 ELSE 0 END) AS takeovers, r.cancel AS cancel, r.session AS session, r.agent AS agent, s.owner AS owner, r.owner_email AS owner_email, r.brought AS brought FROM runs r JOIN sessions s ON s.id = r.session WHERE r.id = ? AND (r.status = 'queued' OR (r.status = 'running' AND r.lease_until < ?))",
+            [sql.text(run), sql.int(at)],
+        )?.get_cloned(0)
+        if found is .Some(c) {
+            let _ = sql.exec("UPDATE runs SET status = 'running', epoch = ?, takeovers = ?, lease_until = ? WHERE id = ?", [sql.int(c.epoch), sql.int(c.takeovers), sql.int(at + LEASE_SECONDS * 1000), sql.text(run)])?
+        }
+        found
+    } })?
+}
+
+fn renew_in_file(run: str, epoch: i64, at: i64) -> Option<bool> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        let held = sql.exec("UPDATE runs SET lease_until = ? WHERE id = ? AND epoch = ? AND status = 'running'", [sql.int(at + LEASE_SECONDS * 1000), sql.text(run), sql.int(epoch)])? == 1
+        if held { sql.scalar_opt<bool>("SELECT cancel FROM runs WHERE id = ?", [sql.text(run)])? } else { .None }
+    } })?
+}
+
+/// What the run waited for doesn't matter any more.
+fn wake_in_file(run: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE events SET kind = 'run.continued' WHERE run = ? AND kind = 'run.waiting'", [sql.text(run)])?
+}
+
+fn say_in_file(run: str, owner: str, message: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        let can = is_going(status_of(run, owner)? ?? "") && sql.exec("UPDATE runs SET unread = unread + 1, status = CASE WHEN status = 'waiting' THEN 'queued' ELSE status END WHERE id = ? AND unread < ?", [sql.text(run), sql.int(MOST_UNREAD)])? == 1
+        if can {
+            if status_of(run, owner)? is .Some("queued") { wake_in_file(run)? }
+            let _ = sql.exec("INSERT INTO said(run, body) VALUES(?, ?)", [sql.text(run), sql.text(message)])?
+        }
+        can
+    } })?
+}
+
+fn append_said_in_file(run: str, epoch: i64, n: i64, event: Saved) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        let can = holds(run, epoch)? && sql.exec("DELETE FROM said WHERE n = ? AND run = ?", [sql.int(n), sql.text(run)])? == 1
+        if can {
+            let _ = sql.exec("UPDATE runs SET unread = max(unread - 1, 0) WHERE id = ?", [sql.text(run)])?
+            save_event_as_it_is(run, event)?
+        }
+        can
+    } })?
+}
+
+/// Forgets what was said in the run and not read, with its files.
+fn drop_said_in_file(run: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM files WHERE session = (SELECT session FROM runs WHERE id = ?) AND EXISTS (SELECT 1 FROM said WHERE said.run = ? AND instr(said.body, files.id) > 0)", [sql.text(run), sql.text(run)])?
+    let _ = sql.exec("DELETE FROM said WHERE run = ?", [sql.text(run)])?
+}
+
+fn close_in_file(run: str, epoch: i64, status: str, event: Saved) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        let can = sql.exec("UPDATE runs SET status = ?, unread = 0 WHERE id = ? AND epoch = ? AND status = 'running' AND (unread = 0 OR ? <> 'completed')", [sql.text(status), sql.text(run), sql.int(epoch), sql.text(status)])? == 1
+        if can { drop_said_in_file(run)?; save_event_as_it_is(run, event)? }
+        can
+    } })?
+}
+
+fn cancel_in_file(run: str, owner: str, last: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        if status_of(run, owner)? is .None { false }
+        else if sql.exec("UPDATE runs SET status = 'cancelled', unread = 0 WHERE id = ? AND status IN ('queued', 'waiting') AND agent <> ?", [sql.text(run), sql.text(READER)])? == 1 {
+            drop_said_in_file(run)?
+            wake_in_file(run)?
+            save_event(run, last_seq(run)? + 1, "run.finished", last)?
+            true
+        } else { sql.exec("UPDATE runs SET cancel = true WHERE id = ? AND status IN ('queued', 'running')", [sql.text(run)])? == 1 }
+    } })?
+}
+
+fn begin_session_in_file(fresh: str, outside: str, caller: Caller, agent: str, past_run: str, past: Vec<agent.Message>, files: Vec<KeptFile>, at: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        let is_new = sql.exec("INSERT INTO sessions(id, owner, outside, created_at) VALUES(?, ?, ?, ?) ON CONFLICT (owner, outside) DO NOTHING", [sql.text(fresh), sql.text(caller.id), sql.text(outside), sql.int(at)])? == 1
+        if is_new {
+            if !past.is_empty() {
+                // One millisecond earlier than what comes next, since that is how runs are put in order.
+                let _ = begin_run_in_file(past_run, fresh, caller, agent, past, at - 1)?
+                let _ = sql.exec("UPDATE runs SET status = 'completed', brought = '{}' WHERE id = ?", [sql.text(past_run)])?
+            }
+            for f in files { let _ = sql.exec("INSERT INTO files(id, session, name, media_type, data) VALUES(?, ?, ?, ?, ?)", [sql.text(f.id), sql.text(fresh), sql.text(f.name), sql.text(f.media_type), sql.text(f.data)])? }
+        }
+    } })?
+}
+
+const NOTHING_LATER: str = "NOT EXISTS (SELECT 1 FROM runs later WHERE later.session = runs.session AND later.created_at > runs.created_at)"
+
+fn resume_in_file(run: str, owner: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        let again = status_of(run, owner)?.is_some() && sql.exec("UPDATE runs SET status = 'queued', cancel = false, takeovers = 0 WHERE id = ? AND status IN ('failed', 'cancelled') AND $NOTHING_LATER", [sql.text(run)])? == 1
+        if again {
+            let _ = sql.exec("UPDATE events SET kind = 'run.stopped' WHERE run = ? AND kind = 'run.finished'", [sql.text(run)])?
+            .Some(last_seq(run)?)
+        } else { .None }
+    } })?
+}
+
+fn restart_in_file(run: str, owner: str, step: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        let first = sql.scalar<i64>("SELECT coalesce(min(seq), 0) FROM events WHERE run = ? AND kind LIKE 'step.%' AND body ->> 'step' = ?", [sql.text(run), sql.text(step)])?
+        let last = last_seq(run)?
+        let again = first > 0 && status_of(run, owner)?.is_some() && sql.exec("UPDATE runs SET status = 'queued', cancel = false, takeovers = 0 WHERE id = ? AND status IN ('failed', 'cancelled', 'completed') AND $NOTHING_LATER", [sql.text(run)])? == 1
+        if again {
+            let _ = sql.exec("DELETE FROM events WHERE run = ? AND seq >= ?", [sql.text(run), sql.int(first)])?
+            save_event(run, last + 1, "run.stopped", "{}")?
+            .Some(last + 1)
+        } else { .None }
+    } })?
+}
+
+fn answer_in_file(run: str, owner: str, answers: Vec<Answer>, tools: Vec<str>) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        let taken = is_going(status_of(run, owner)? ?? "")
+        if taken {
+            let n = answers.len().to_i64()
+            let _ = sql.exec("UPDATE runs SET answers = answers + ?, status = CASE WHEN status = 'waiting' AND answers + ? >= wake_at THEN 'queued' ELSE status END WHERE id = ?", [sql.int(n), sql.int(n), sql.text(run)])?
+            for a in answers { let _ = sql.exec("INSERT INTO decisions(run, about, body) VALUES(?, ?, ?)", [sql.text(run), sql.int(a.approval), sql.text(std.json.encode(a))])? }
+            for t in tools { let _ = sql.exec("INSERT INTO allowed(session, agent, tool) SELECT session, agent, ? FROM runs WHERE id = ? ON CONFLICT DO NOTHING", [sql.text(t), sql.text(run)])? }
+            if status_of(run, owner)? is .Some("queued") { wake_in_file(run)? } else { say_what_is_left_in_file(run, answers)? }
+        }
+        if taken { status_of(run, owner)? } else { .None }
+    } })?
+}
+
+fn say_what_is_left_in_file(run: str, answers: Vec<Answer>) needs { sql.Db } fails { sql.Error } {
+    for e in sql.query_as<PastEvent>("SELECT run, seq, kind, body FROM events WHERE run = ? AND kind = 'run.waiting'", [sql.text(run)])? {
+        let waiting = body_as<WaitingBody>(e.body)?
+        waiting.approvals.retain({ o => !answers.any({ a => a.approval == o.approval }) })
+        let _ = sql.exec("UPDATE events SET body = ? WHERE run = ? AND seq = ?", [sql.text(std.json.encode(waiting)), sql.text(run), sql.int(e.seq)])?
+    }
+}
+
+fn park_in_file(run: str, epoch: i64, seen: u64, unread: i64, open: u64, event: Saved) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        let can = sql.exec("UPDATE runs SET status = 'waiting', wake_at = answers + ? WHERE id = ? AND epoch = ? AND status = 'running' AND unread = ? AND NOT cancel AND answers = ?", [sql.int(open.to_i64()), sql.text(run), sql.int(epoch), sql.int(unread), sql.int(seen.to_i64())])? == 1
+        if can { save_event_as_it_is(run, event)? }
+        can
+    } })?
+}
+
+
+fn conversations_in_file(owner: str) -> Vec<Listed> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Listed>(
+        "SELECT s.id AS id, (SELECT max(r.created_at) FROM runs r WHERE r.session = s.id) AS updated_ms, e.body AS question, EXISTS (SELECT 1 FROM runs r WHERE r.session = s.id AND r.status = 'waiting') AS waiting FROM sessions s JOIN events e ON e.run = (SELECT r.id FROM runs r WHERE r.session = s.id ORDER BY r.created_at LIMIT 1) AND e.seq = 1 WHERE s.owner = ? AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = s.id) AND coalesce(s.outside, '') NOT LIKE 'ag-ui:%' AND coalesce(s.outside, '') NOT LIKE 'openai:%' ORDER BY updated_ms DESC LIMIT 100",
+        [sql.text(owner)],
+    )?
+}
+
+fn forget_older_in_file(before: i64, known_as: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "DELETE FROM sessions WHERE id IN (SELECT s.id FROM sessions s WHERE substr(coalesce(s.outside, ''), 1, length(?)) = ? AND s.created_at < ? AND s.id NOT IN (SELECT r.session FROM runs r WHERE r.created_at >= ? OR r.status IN ('queued', 'running')) LIMIT 500)",
+        [sql.text(known_as), sql.text(known_as), sql.int(before), sql.int(before)],
+    )?.to_u64()
+}
+
+/// Of documents with the same name, only the latest that can be searched is kept, and the latest that failed.
+fn drop_old_copies_in_file(id: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        let old = sql.query_as<RunId>(
+            "SELECT DISTINCT o.id AS id FROM documents me JOIN documents o ON o.owner = me.owner AND o.name = me.name JOIN documents n ON n.owner = me.owner AND n.name = me.name WHERE me.id = ? AND (o.created_at, o.id) < (n.created_at, n.id) AND (n.status IN ('ready', 'partly') OR (n.status = 'failed' AND o.status = 'failed'))",
+            [sql.text(id)],
+        )?
+        for o in old {
+            let _ = sql.exec("DELETE FROM documents WHERE id = ?", [sql.text(o.id)])?
+            let _ = sql.exec("DELETE FROM sessions WHERE id = ?", [sql.text(o.id)])?
+        }
+    } })?
+}
+
+/// Swedish and English words that say nothing about what a text is about.
+const EMPTY_WORDS: [str; 116] = ["och", "att", "det", "som", "en", "ett", "den", "de", "är", "på", "av", "för", "med", "till", "i", "om", "var", "har", "inte", "vad", "hur", "när", "kan", "ska", "vi", "du", "jag", "han", "hon", "man", "min", "din", "sin", "vår", "er", "ni", "mig", "dig", "sig", "oss", "så", "men", "eller", "från", "vid", "ut", "upp", "in", "nu", "där", "här", "vem", "vilka", "vilken", "vilket", "alla", "blir", "bli", "hade", "skulle", "the", "a", "an", "and", "or", "of", "to", "is", "are", "was", "were", "be", "been", "it", "its", "this", "that", "these", "those", "for", "with", "on", "at", "by", "from", "as", "not", "what", "how", "when", "where", "who", "which", "why", "can", "do", "does", "did", "will", "would", "should", "has", "have", "had", "he", "she", "they", "we", "you", "your", "my", "our", "their", "there", "if", "but"]
+
+/// A text's words in lower case, without those that say nothing.
+fn words_in(text: str) -> Vec<str> {
+    let all: Vec<str> = []
+    let word = ""
+    for c in std.text.lower(text).chars() {
+        if c >= 128 || std.text.is_ascii_alnum(c.to_u8()) { std.text.push_scalar(mut word, c) } else if !word.is_empty() { keep_word(mut all, word); word = "" }
+    }
+    if !word.is_empty() { keep_word(mut all, word) }
+    all
+}
+
+const LONGEST_WORD: u64 = 60
+
+fn keep_word(mut all: Vec<str>, word: str) {
+    for e in EMPTY_WORDS { if e == word { return } }
+    all.push(word[0..word.floor_char_boundary(std.num.min(word.len(), LONGEST_WORD))].clone())
+}
+
+fn index_in_file(id: str, after: i64, texts: Vec<str>) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        let name = sql.scalar_opt<str>("SELECT name FROM documents WHERE id = ?", [sql.text(id)])?
+        if name is .Some(called) {
+            let n = after
+            for t in texts {
+                n += 1
+                let _ = sql.exec("INSERT INTO passages(document, n, body) VALUES(?, ?, ?)", [sql.text(id), sql.int(n), sql.text(t)])?
+                let counted: Map<str, i64> = Map.new()
+                for w in words_in("$called $t") { let before = counted.lookup(w) ?? 0; counted.insert(w.clone(), before + 1) }
+                for w in counted.keys_view() { let _ = sql.exec("INSERT INTO words(word, document, n, times) VALUES(?, ?, ?, ?)", [sql.text(w), sql.text(id), sql.int(n), sql.int(counted.lookup(w) ?? 0)])? }
+            }
+        }
+    } })?
+}
+
+@derive(sql.Row, std.Eq)
+struct Spot { document: str, n: i64 }
+
+@derive(sql.Row)
+struct Hit { document: str, n: i64, times: i64 }
+
+@derive(sql.Row)
+struct Meaning { document: str, n: i64, meaning: str }
+
+/// A passage with how well it answers a question. More is better.
+struct Scored { spot: Spot, score: f64 }
+
+const MOST_HITS: i64 = 4000
+const PLACES: u64 = 40
+
+/// Endings of Swedish and English words, the longest first.
+const ENDINGS: [str; 45] = ["ernas", "arnas", "ornas", "andet", "ingen", "ingar", "heten", "heter", "erna", "arna", "orna", "ande", "ende", "aste", "ings", "arne", "are", "ade", "ing", "ens", "ets", "ers", "ies", "ied", "het", "ats", "en", "et", "er", "ar", "or", "as", "es", "ed", "at", "an", "ly", "na", "te", "a", "e", "t", "s", "n", "y"]
+const SHORTEST_STEM: u64 = 3
+
+/// What a word's other forms begin with too, more or less.
+fn beginning_of(word: str) -> str {
+    for e in ENDINGS { if word.len() >= e.len() + SHORTEST_STEM && word.ends_with(e) { return word[0..word.len() - e.len()].clone() } }
+    word.clone()
+}
+
+fn best_of(move all: Vec<Scored>) -> Vec<Spot> {
+    all.sort_by({ a, b => if a.score != b.score { if a.score > b.score { .Less } else { .Greater } } else { std.text.cmp(a.spot.document, b.spot.document).then(std.Ord.cmp(a.spot.n, b.spot.n)) } })
+    let best: Vec<Spot> = []
+    for s in all { if best.len() < PLACES { best.push(s.spot.clone()) } }
+    best
+}
+
+/// Passages with the question's words: rare words count for more, and repeated ones for a little more.
+fn by_words_in_file(owner: str, question: str) -> Vec<Spot> needs { sql.Db } fails { sql.Error } {
+    let passages = sql.scalar<i64>("SELECT count(*) FROM documents d JOIN passages p ON p.document = d.id WHERE d.owner = ?", [sql.text(owner)])?
+    let scores: Map<str, f64> = Map.new()
+    let spots: Vec<Spot> = []
+    let asked: Set<str> = Set.new()
+    for w in words_in(question) {
+        let from = beginning_of(w)
+        if !asked.insert(from.clone()) { continue }
+        // No letter comes after this one, so every word with that beginning is in between.
+        let to = if w.len() <= 3 { from.clone() } else { "$from\u{10ffff}" }
+        let hits = sql.query_as<Hit>("SELECT w.document AS document, w.n AS n, sum(w.times) AS times FROM words w JOIN documents d ON d.id = w.document WHERE d.owner = ? AND w.word >= ? AND w.word <= ? GROUP BY w.document, w.n ORDER BY times DESC LIMIT ?", [sql.text(owner), sql.text(from), sql.text(to), sql.int(MOST_HITS)])?
+        let rare = std.f64.ln(1.0 + passages.to_f64() / (1.0 + hits.len().to_f64()))
+        for h in hits {
+            let key = "${h.document} ${h.n}"
+            let before = scores.lookup(key)
+            if before is .None { spots.push(Spot { document: h.document.clone(), n: h.n }) }
+            scores.insert(key, (before ?? 0.0) + rare * h.times.to_f64() / (h.times.to_f64() + 1.2))
+        }
+    }
+    let all: Vec<Scored> = []
+    for p in spots { all.push(Scored { spot: p.clone(), score: scores.lookup("${p.document} ${p.n}") ?? 0.0 }) }
+    best_of(move all)
+}
+
+fn difference(a: str, b: str) -> i64 {
+    if a.len() != b.len() { return MOST_DIFFERENT + 1 }
+    let n: i64 = 0
+    for i in 0..a.len() { if a.byte(i) != b.byte(i) { n += 1 } }
+    n
+}
+
+fn by_meaning_in_file(owner: str, meaning: str) -> Vec<Spot> needs { sql.Db } fails { sql.Error } {
+    if meaning.is_empty() { return [] }
+    let near: Vec<Scored> = []
+    for m in sql.query_as<Meaning>("SELECT p.document AS document, p.n AS n, p.meaning AS meaning FROM documents d JOIN passages p ON p.document = d.id WHERE d.owner = ? AND p.meaning IS NOT NULL", [sql.text(owner)])? {
+        let apart = difference(m.meaning, meaning)
+        if apart <= MOST_DIFFERENT { near.push(Scored { spot: Spot { document: m.document.clone(), n: m.n }, score: 0.0 - apart.to_f64() }) }
+    }
+    best_of(move near)
+}
+
+/// Like [[search_passages]]: a place in either order counts the same.
+fn search_in_file(owner: str, words: str, meaning: str) -> Vec<Passage> needs { sql.Db } fails { sql.Error } {
+    let all: Vec<Scored> = []
+    for found in [by_words_in_file(owner, words)?, by_meaning_in_file(owner, meaning)?] {
+        for i in 0..found.len() {
+            let score = 1.0 / (61.0 + i.to_f64())
+            match all.find_index({ s => s.spot == found[i] }) {
+                .Some(at) => all[at].score += score
+                .None => all.push(Scored { spot: found[i].clone(), score })
+            }
+        }
+    }
+    let passages: Vec<Passage> = []
+    for p in best_of(move all) {
+        if passages.len().to_i64() == MOST_FOUND { break }
+        for f in sql.query_as<Passage>("SELECT d.name AS name, p.n AS n, p.body AS body, (SELECT max(a.n) FROM passages a WHERE a.document = d.id) AS last FROM documents d JOIN passages p ON p.document = d.id WHERE d.id = ? AND p.n = ?", [sql.text(p.document), sql.int(p.n)])? { passages.push(f.clone()) }
+    }
+    passages
+}

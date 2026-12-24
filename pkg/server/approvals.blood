@@ -8,22 +8,23 @@ namespace agent.server
 struct Approval { seq: i64, step: str, about: agent.Proposal, after: i64, decision: Option<agent.Decision> = .None }
 
 @derive(std.Json)
-struct AskedBody { id: str, name: str = "", args: str = "", what: str = "", after: i64 = 0 }
+struct AskedBody { id: str, name: str = "", args: str = "", what: str = "", form: str = "", after: i64 = 0 }
 
 /// `about` is the approval's number.
 @derive(std.Json)
-struct GivenBody { about: i64, id: str, name: str, verdict: agent.Verdict, note: str = "", always: bool = false }
+struct GivenBody { about: i64, id: str, name: str, verdict: agent.Verdict, note: str = "", always: bool = false, answer: str = "" }
 
-/// An approval as clients see it.
+/// An approval as clients see it. With a `form`, it's the question `what`, and the form is what to fill in.
 @derive(std.Json, std.Eq, std.Show)
-struct OpenApproval { approval: i64, step: str = "", id: str = "", name: str = "", args: str = "", what: str = "" }
+struct OpenApproval { approval: i64, step: str = "", id: str = "", name: str = "", args: str = "", what: str = "", form: str = "" }
 
 @derive(std.Json)
 struct WaitingBody { approvals: Vec<OpenApproval> }
 
 /// A person's answer. With `always`, the tool may be used in the rest of the conversation without asking.
+/// `answer` is the form as they filled it in.
 @derive(std.Json)
-struct Answer { approval: i64, approved: bool, note: str = "", always: bool = false }
+struct Answer { approval: i64, approved: bool, note: str = "", always: bool = false, answer: Option<std.json.Value> = .None }
 
 const LONGEST_NOTE: u64 = 4000
 
@@ -42,12 +43,12 @@ fn approvals_in(events: Vec<Saved>) -> Vec<Approval> {
         let (step, kind, body) = out_of_step(e)
         match kind {
             "approval.asked" => if decoded_body<AskedBody>(body) is .Some(b) {
-                let p = agent.Proposal { id: b.id.clone(), name: b.name.clone(), args: b.args.clone(), what: b.what.clone() }
+                let p = agent.Proposal { id: b.id.clone(), name: b.name.clone(), args: b.args.clone(), what: b.what.clone(), form: b.form.clone() }
                 make_way(mut all, step, p)
                 all.push(Approval { seq: e.seq, step, about: p, after: b.after })
             }
             "approval.given" => if decoded_body<GivenBody>(body) is .Some(g) {
-                for a in mut all { if a.seq == g.about { a.decision = .Some(agent.Decision { id: g.id.clone(), verdict: g.verdict, note: g.note.clone() }) } }
+                for a in mut all { if a.seq == g.about { a.decision = .Some(agent.Decision { id: g.id.clone(), verdict: g.verdict, note: g.note.clone(), answer: g.answer.clone() }) } }
             }
             "message" => all.retain({ a => a.step != step })
             "run.stopped" => all.clear()
@@ -63,19 +64,23 @@ fn make_way(mut all: Vec<Approval>, step: str, p: agent.Proposal) { if p.name.is
 fn still_open(all: Vec<Approval>) -> Vec<OpenApproval> {
     let open: Vec<OpenApproval> = []
     for a in all {
-        if a.decision is .None { open.push(OpenApproval { approval: a.seq, step: a.step.clone(), id: a.about.id.clone(), name: a.about.name.clone(), args: a.about.args.clone(), what: a.about.what.clone() }) }
+        if a.decision is .None { open.push(OpenApproval { approval: a.seq, step: a.step.clone(), id: a.about.id.clone(), name: a.about.name.clone(), args: a.about.args.clone(), what: a.about.what.clone(), form: a.about.form.clone() }) }
     }
     open
 }
 
-/// `NotOpen` means that the run is over, or that one of the approvals isn't waiting for an answer.
-@derive(std.Copy, std.Eq, std.Show)
-enum Answered { Taken, NotOpen }
+/// `NotOpen` means that the run is over, or that one of the approvals isn't waiting for an answer, and
+/// `Misfit` that an answer doesn't fit its form.
+@derive(std.Eq, std.Show)
+enum Answered { Taken, NotOpen, Misfit { why: str } }
 
 /// What a run in `r` waited for doesn't matter any more.
 const WOKEN: str = "woken AS (UPDATE events SET kind = 'run.continued' WHERE run IN (SELECT id FROM r WHERE status = 'queued') AND kind = 'run.waiting')"
 /// A run in `r` goes on once everything it waits for has been answered. Until then, the event says what is left.
 const ANSWERED: str = "answered AS (UPDATE events SET kind = CASE WHEN r.status = 'queued' THEN 'run.continued' ELSE kind END, body = CASE WHEN r.status = 'queued' THEN events.body ELSE json_build_object('approvals', (SELECT coalesce(json_agg(a), '[]'::json) FROM json_array_elements(events.body::json->'approvals') AS a WHERE a->>'approval' NOT IN (SELECT d->>'approval' FROM json_array_elements(?::json) AS d)))::text END FROM r WHERE run = r.id AND kind = 'run.waiting')"
+
+/// Whether the question is about any use of a tool, and not about this one.
+fn OpenApproval.is_about_the_tool(o: OpenApproval) -> bool { !o.name.is_empty() && o.what.is_empty() && o.form.is_empty() }
 
 /// Takes a person's answers to some of what the run asked. All of them are taken, or none.
 fn answer_approvals(run: str, owner: str, answers: Vec<Answer>) -> Answered needs { sql.Db } fails { sql.Error } {
@@ -85,20 +90,21 @@ fn answer_approvals(run: str, owner: str, answers: Vec<Answer>) -> Answered need
     let tools: Vec<str> = []
     for a in answers {
         let .Some(at) = open.find_index({ o => o.approval == a.approval }) else { return .NotOpen }
+        if open[at].misfit(a) is .Some(why) { return .Misfit { why } }
         let taken = a.clone()
         taken.note = a.note[0..a.note.floor_char_boundary(std.num.min(a.note.len(), LONGEST_NOTE))].clone()
-        taken.always = a.always && a.approved && !open[at].name.is_empty()
+        taken.always = a.always && a.approved && open[at].is_about_the_tool()
         if taken.always { tools.push(open[at].name.clone()) }
         all.push(taken)
     }
     for o in open {
-        if tools.contains(o.name) && !all.any({ a => a.approval == o.approval }) { all.push(Answer { approval: o.approval, approved: true }) }
+        if tools.contains(o.name) && o.is_about_the_tool() && !all.any({ a => a.approval == o.approval }) { all.push(Answer { approval: o.approval, approved: true }) }
     }
     let n = sql.int(all.len().to_i64())
-    let taken = try sql.scalar_opt<str>(
+    let taken = if in_file() { try answer_in_file(run, owner, all, tools) } else { try sql.scalar_opt<str>(
         "WITH r AS (UPDATE runs SET answers = answers + ?, status = CASE WHEN status = 'waiting' AND answers + ? >= wake_at THEN 'queued' ELSE status END FROM sessions s WHERE runs.id = ? AND s.id = runs.session AND s.owner = ? AND status IN ('queued', 'running', 'waiting') RETURNING runs.id, runs.status, runs.session, runs.agent), added AS (INSERT INTO decisions(run, about, body) SELECT r.id, (d->>'approval')::bigint, d::text FROM r, json_array_elements(?::json) AS d), known AS (INSERT INTO allowed(session, agent, tool) SELECT DISTINCT r.session, r.agent, t FROM r, json_array_elements_text(?::json) AS t ON CONFLICT DO NOTHING), $ANSWERED SELECT status FROM r",
         [n.clone(), n, sql.text(run), sql.text(owner), sql.text(std.json.encode(all)), sql.text(std.json.encode(tools)), sql.text(std.json.encode(all))],
-    )
+    ) }
     match taken {
         .Ok(.Some(_)) => .Taken
         .Ok(.None) => .NotOpen
@@ -141,10 +147,10 @@ fn unread_in(run: str) -> Unread needs { sql.Db } fails { sql.Error } {
 /// Puts the run aside until `open` more answers have come. False if something has come already.
 /// `seen` is how many answers the supervisor knows of, and `unread` how many messages.
 fn park(run: str, epoch: i64, seen: u64, unread: i64, open: u64, event: Saved) -> bool needs { sql.Db } fails { sql.Error } {
-    let parked = sql.exec(
+    let parked = if in_file() { park_in_file(run, epoch, seen, unread, open, event)? } else { sql.exec(
         "WITH r AS (UPDATE runs SET status = 'waiting', wake_at = answers + ? WHERE id = ? AND epoch = ? AND status = 'running' AND unread = ? AND NOT cancel AND answers = ? RETURNING id) INSERT INTO events(run, seq, kind, body) SELECT id, ?, ?, ? FROM r",
         [sql.int(open.to_i64()), sql.text(run), sql.int(epoch), sql.int(unread), sql.int(seen.to_i64()), sql.int(event.seq), sql.text(event.kind), sql.text(event.body)],
-    )? == 1
+    )? == 1 }
     parked || sql.scalar<i64>("SELECT count(*) FROM events WHERE run = ? AND seq = ? AND kind IN ('run.waiting', 'run.continued')", [sql.text(run), sql.int(event.seq)])? == 1
 }
 
@@ -203,9 +209,9 @@ fn RunLog.decide(mut log: RunLog, step: str, proposals: Vec<agent.Proposal>) -> 
     for p in proposals {
         if log.approvals.asked.any({ a => a.step == step && a.about.id == p.id }) { asking.push(p.id.clone()); continue }
         if log.approvals.nobody_to_ask { decisions.push(agent.Decision { id: p.id.clone(), verdict: .nobody_to_ask }); continue }
-        if !p.name.is_empty() && log.approvals.allowed.contains(p.name) { decisions.push(agent.Decision { id: p.id.clone(), verdict: .approved }); continue }
+        if !p.name.is_empty() && p.what.is_empty() && p.form.is_empty() && log.approvals.allowed.contains(p.name) { decisions.push(agent.Decision { id: p.id.clone(), verdict: .approved }); continue }
         let after = insist(log.lease_until, { => try unread_in(log.run) })?.latest
-        let (kind, body) = in_step(step, "approval.asked", std.json.encode(AskedBody { id: p.id.clone(), name: p.name.clone(), args: p.args.clone(), what: p.what.clone(), after }))
+        let (kind, body) = in_step(step, "approval.asked", std.json.encode(AskedBody { id: p.id.clone(), name: p.name.clone(), args: p.args.clone(), what: p.what.clone(), form: p.form.clone(), after }))
         if !log.flush()? || !log.save(kind, body)? { return Told { problem: "The run is somewhere else now." } }
         make_way(mut log.approvals.asked, step, p)
         log.approvals.asked.push(Approval { seq: log.seq, step: step.clone(), about: p.clone(), after })
@@ -234,9 +240,10 @@ fn RunLog.take_answers(mut log: RunLog) -> bool needs { sql.Db, Hub, std.sys.Clo
         if given is .Some(g) {
             decision.verdict = if g.approved { .approved } else { .declined }
             decision.note = g.note.clone()
+            if g.answer is .Some(v) { decision.answer = v.encode() }
             always = g.always
         } else if unread.latest <= a.after { continue }
-        let (kind, body) = in_step(a.step, "approval.given", std.json.encode(GivenBody { about: a.seq, id: decision.id.clone(), name: a.about.name.clone(), verdict: decision.verdict, note: decision.note.clone(), always }))
+        let (kind, body) = in_step(a.step, "approval.given", std.json.encode(GivenBody { about: a.seq, id: decision.id.clone(), name: a.about.name.clone(), verdict: decision.verdict, note: decision.note.clone(), always, answer: decision.answer.clone() }))
         if !log.flush()? || !log.save(kind, body)? { return false }
         log.approvals.asked[i].decision = .Some(decision)
         log.approvals.quiet_since = now_ms()
