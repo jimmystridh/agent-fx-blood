@@ -1,0 +1,602 @@
+namespace agent.claude_code
+
+// Claude Code as an agent. It runs as a program that says what it does in lines of JSON, and asks here
+// before it does something that a person has to approve. It has its own tools, and gets those of the
+// [[agent.Toolbox]] as well.
+
+/// How to run Claude Code.
+@derive(std.Eq, std.Show)
+pub struct Code {
+    /// The folder that it works in.
+    folder: str
+    program: str = "claude"
+    /// Its own default if empty.
+    model: str = ""
+    /// Takes the place of its own instructions, unless empty.
+    system: str = ""
+    /// Added to its own instructions.
+    more_system: str = ""
+    /// Which of its own tools it has, such as `Read`. All if not set, and none if empty.
+    tools: Option<Vec<str>> = .None
+    /// What it may do without asking, in the words of its settings, such as `Edit` or `Bash(git log *)`.
+    /// It never asks before it reads in its folder.
+    free: Vec<str> = []
+    /// What it may never do.
+    never: Vec<str> = []
+    /// `acceptEdits` lets it change files in its folder without asking, and `plan` lets it only plan.
+    mode: str = "default"
+    max_turns: u64 = 0
+    max_cost_usd: f64 = 0.0
+    /// Which settings of the machine and the folder it takes in: `user`, `project` and `local`. With
+    /// `project`, it also reads the folder's CLAUDE.md.
+    settings: Vec<str> = []
+    /// The only variables that it gets, and with it the commands that it runs. See [[usual_env]].
+    env: Vec<(str, str)> = []
+    limit_ms: u64 = 3600000
+}
+
+const USUAL: Vec<str> = ["PATH", "HOME", "USER", "SHELL", "LANG", "TMPDIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"]
+
+/// What Claude Code needs from this program's own variables to start and to sign in, and those in `more`.
+pub fn usual_env(more: Vec<str>) -> Vec<(str, str)> needs { std.sys.Env } {
+    let env: Vec<(str, str)> = []
+    for names in [USUAL.clone(), more.clone()] { for name in names { if std.sys.Env.var(name) is .Some(value) { env.push((name.clone(), value)) } } }
+    env
+}
+
+/// What its messages are marked with, so that it finds its own memory of a conversation again.
+const PROVIDER: str = "claude_code"
+const OWN_SERVER: str = "own"
+const OWN_PREFIX: str = "mcp__own__"
+const LONGEST_LINE: u64 = 67108864
+
+@derive(std.Json)
+struct Mark { session: str }
+
+fn session_of(m: agent.Message) -> Option<str> {
+    for p in m.parts { if p is .Opaque { provider, json } && provider == PROVIDER { let mark: Option<Mark> = try std.json.decode<Mark>(json); if mark is .Some(k) { return .Some(k.session.clone()) } } }
+    .None
+}
+
+/// Lets Claude Code answer `input`. It remembers the conversation itself, and is told what it missed.
+pub fn run(code: Code, history: [agent.Message], input: str) -> agent.Outcome needs { agent.Toolbox, agent.Events, std.sys.Process, std.sys.Clock } fails { agent.RunError } {
+    let question = agent.Message.user(input)
+    agent.Events.emit("", .MessageAdded { message: question.clone() })
+    resume(code, history, agent.Progress { added: [question] })?
+}
+
+/// Like [[agent.resume]]. What a person has approved meanwhile is asked for again, and then done.
+pub fn resume(code: Code, history: [agent.Message], progress: agent.Progress) -> agent.Outcome needs { agent.Toolbox, agent.Events, std.sys.Process, std.sys.Clock } fails { agent.RunError } {
+    let all: Vec<agent.Message> = []
+    for m in history { all.push(m.clone()) }
+    for m in progress.added { all.push(m.clone()) }
+    let work = Work { code: code.clone(), before: history.len, all, specs: agent.Toolbox.specs().filter({ s => !s.is_callers }) }
+    let last = work.all[work.all.len() - 1].clone()
+    if last.role is .assistant {
+        if !last.parts.any({ p => p is .ToolCall { .. } }) { return work.outcome(last.text()) }
+        work.settle_interrupted(last, progress)
+    }
+    let session: Option<str> = .None
+    let known: u64 = 0
+    for i in 0..work.all.len() { if session_of(work.all[i]) is .Some(s) { session = .Some(s); known = i + 1 } }
+    if session is .Some(s) {
+        // Its own messages of the same run.
+        while known < work.all.len() && !(work.all[known].role is .user) { known += 1 }
+        let found = work.go(.Some(s), blocks_for(work.all[known..work.all.len()], work.interrupted, false))?
+        if found is .Some(text) { return work.outcome(text) }
+    }
+    // It has no memory of the conversation, or lost it with the machine that it ran on.
+    let text = work.go(.None, blocks_for(work.all.view_of(), work.interrupted, true))? ?? ""
+    work.outcome(text)
+}
+
+/// A call that Claude Code made and a person approved while it wasn't running.
+struct Approved { name: str, args: str, note: str }
+
+struct Work {
+    code: Code
+    before: u64
+    all: Vec<agent.Message>
+    specs: Vec<agent.ToolSpec>
+    approved: Vec<Approved> = []
+    /// What a person let it do, and what it hasn't done yet.
+    granted: Vec<Approved> = []
+    /// What to tell it about an interruption. Empty if there was none.
+    interrupted: str = ""
+    usage: agent.Usage = agent.Usage {}
+    turns: u64 = 0
+    // The message that is being written.
+    parts: Vec<agent.Part> = []
+    is_writing: bool = false
+    was_asked: bool = false
+    spent: agent.Usage = agent.Usage {}
+    session: str = ""
+    is_marked: bool = false
+    // The calls of the last message, and what came of them.
+    calls: Vec<str> = []
+    results: Vec<agent.Part> = []
+    started: Vec<str> = []
+    notes: Vec<(str, str)> = []
+    /// Questions to this program that wait until the message they are about is saved.
+    waiting: Vec<std.json.Value> = []
+}
+
+fn Work.outcome(w: Work, text: str) -> agent.Outcome {
+    agent.Outcome { text: text.clone(), stop: .EndTurn, added: w.all.slice(w.before, w.all.len()), usage: w.usage, turns: w.turns }
+}
+
+fn Work.add(mut w: Work, move m: agent.Message) needs { agent.Events } {
+    agent.Events.emit("", .MessageAdded { message: m.clone() })
+    w.all.push(m)
+}
+
+/// Finishes the message whose calls were interrupted, since Claude Code forgets such calls.
+fn Work.settle_interrupted(mut w: Work, last: agent.Message, progress: agent.Progress) needs { agent.Events } {
+    let results: Vec<agent.Part> = []
+    let told = "[Note from the application: this conversation was interrupted, and goes on now."
+    for p in last.parts {
+        let .ToolCall { id, name, args } = p else { continue }
+        let result = agent.Part.ToolResult { id: id.clone(), content: "This was interrupted, and it isn't known what came of it.", is_error: true }
+        if progress.results.find_index({ r => r is .ToolResult { id: of, .. } && of == id }) is .Some(at) { result = progress.results[at].clone() }
+        else if progress.started.contains(id) { told.push(" Your call of $name with the input $args may or may not have taken effect, so check that before you try again.") }
+        else if progress.decisions.find_index({ d => d.id == id }) is .Some(at) {
+            let d = progress.decisions[at].clone()
+            if d.is_approved() {
+                w.approved.push(Approved { name: name.clone(), args: args.clone(), note: d.note.clone() })
+                told.push(" The user approved your call of $name with the input $args, but it hasn't been made yet. Make it again, exactly like that.")
+                result = .ToolResult { id: id.clone(), content: "Approved, and called again.", is_error: false }
+            } else {
+                told.push(" You asked to use $name with the input $args. ${refusal(d)}")
+                result = .ToolResult { id: id.clone(), content: refusal(d), is_error: true }
+            }
+        }
+        results.push(result)
+    }
+    w.add(agent.Message { role: .tool, parts: results })
+    w.interrupted = "$told]"
+}
+
+fn refusal(d: agent.Decision) -> str {
+    let said = if d.note.is_empty() { "" } else { " They said: ${d.note}" }
+    match d.verdict {
+        .approved => "",
+        .declined => "The user declined this, so it wasn't done. Don't try to reach the same in another way.$said",
+        .unanswered => "The user wrote something else instead of approving this, so it wasn't done.$said",
+        .nobody_to_ask => "This needs a person's approval, and nobody can give it here. Go on without it.",
+    }
+}
+
+// ---- What it is told
+
+/// The content of a message to Claude Code: `messages` in words, if there's more than a question.
+fn blocks_for(messages: [agent.Message], interrupted: str, is_new: bool) -> str {
+    let last = messages.len
+    while last > 0 && messages[last - 1].role is .user { last -= 1 }
+    let blocks: Vec<str> = []
+    let before = ""
+    for i in 0..last { before.push(in_words(messages[i])) }
+    if !before.is_empty() { blocks.push(text_block(if is_new { "[The conversation so far:]$before\n\n[What the user says now:]" } else { "[Meanwhile in this conversation, without you:]$before\n\n[What the user says now:]" })) }
+    for i in last..messages.len {
+        for p in messages[i].parts {
+            match p {
+                .Text { text } => blocks.push(text_block(text)),
+                .File { name, media_type, data, .. } => blocks.push(file_block(name, media_type, data)),
+                _ => {}
+            }
+        }
+    }
+    if !interrupted.is_empty() { blocks.push(text_block(interrupted)) }
+    if blocks.is_empty() { blocks.push(text_block("Go on.")) }
+    "[${std.text.join(blocks, ",")}]"
+}
+
+fn in_words(m: agent.Message) -> str {
+    let out = ""
+    for p in m.parts {
+        match p {
+            .Text { text } => out.push("\n\n${if m.role is .user { "User" } else { "You" }}: $text"),
+            .ToolCall { name, args, .. } => out.push("\n\nYou used $name: $args"),
+            .ToolResult { content, .. } => out.push("\n\nIt answered: $content"),
+            .File { name, .. } => out.push("\n\n[The file $name]"),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn text_block(text: str) -> str { "{\"type\":\"text\",\"text\":${std.json.encode(text)}}" }
+
+fn file_block(name: str, media_type: str, data: str) -> str {
+    let source = "\"source\":{\"type\":\"base64\",\"media_type\":${std.json.encode(media_type)},\"data\":${std.json.encode(data)}}"
+    if data.is_empty() { return text_block("[The user added the file $name, which can't be read here.]") }
+    if media_type.starts_with("image/") { return "{\"type\":\"image\",$source}" }
+    if media_type == "application/pdf" { return "{\"type\":\"document\",$source}" }
+    let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)
+    let read: Option<str> = if bytes is .Some(b) { try std.text.from_utf8_slice(b.view_of()) } else { .None }
+    if read is .Some(text) { text_block("[The file $name:]\n$text") } else { text_block("[The user added the file $name, which can't be read here.]") }
+}
+
+// ---- The program
+
+fn command_for(c: Code, session: Option<str>) -> std.sys.Command {
+    let start = std.sys.command(c.program)
+    let words: Vec<str> = ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--include-partial-messages", "--permission-prompt-tool=stdio", "--strict-mcp-config", "--setting-sources=${std.text.join(c.settings, ",")}", "--permission-mode=${c.mode}"]
+    words.push("--mcp-config={\"mcpServers\":{\"$OWN_SERVER\":{\"type\":\"sdk\",\"name\":\"$OWN_SERVER\"}}}")
+    if !c.model.is_empty() { words.push("--model=${c.model}") }
+    if !c.system.is_empty() { words.push("--system-prompt=${c.system}") }
+    if !c.more_system.is_empty() { words.push("--append-system-prompt=${c.more_system}") }
+    if c.tools is .Some(tools) { words.push("--tools=${std.text.join(tools, ",")}") }
+    if !c.free.is_empty() { words.push("--allowedTools=${std.text.join(c.free, ",")}") }
+    if !c.never.is_empty() { words.push("--disallowedTools=${std.text.join(c.never, ",")}") }
+    if c.max_turns > 0 { words.push("--max-turns=${c.max_turns}") }
+    if c.max_cost_usd > 0.0 { words.push("--max-budget-usd=${c.max_cost_usd}") }
+    if session is .Some(s) { words.push("--resume=$s") }
+    for w in words { std.sys.arg(mut start, w) }
+    let env: Vec<str> = ["CLAUDE_CODE_ENTRYPOINT=sdk-blood", "DISABLE_AUTOUPDATER=1"]
+    for (name, value) in c.env { env.push("$name=$value") }
+    start.env = .Some(env)
+    start.cwd = c.folder.clone()
+    std.sys.timeout(mut start, c.limit_ms * 1000000)
+    start
+}
+
+fn broken(why: str) -> agent.RunError { .Model { error: .Transport { why: why.clone() } } }
+
+/// Runs the program until it has answered, and returns what it said last. None if it doesn't know the session.
+fn Work.go(mut w: Work, session: Option<str>, content: str) -> Option<str> needs { agent.Toolbox, agent.Events, std.sys.Process, std.sys.Clock } fails { agent.RunError } {
+    let child = std.sys.spawn_io(command_for(w.code, session), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) catch {
+        std.sys.IoError { kind, .. } => fail broken("Claude Code could not be started ($kind)")
+    }
+    let until = std.sys.Clock.now() + w.code.limit_ms * 1000000
+    let answer = try w.converse(mut child, content, until, session.is_some())
+    child.close_stdin()
+    let _: Option<Option<std.sys.Exit>> = try child.wait_within(if answer.is_ok() { 2000000000 } else { 0 })
+    child.abort()
+    answer?
+}
+
+fn Work.converse(mut w: Work, mut child: std.sys.IoChild, content: str, until: u64, is_resumed: bool) -> Option<str> needs { agent.Toolbox, agent.Events, std.sys.Process, std.sys.Clock } fails { agent.RunError } {
+    try {
+        child.write_all("{\"type\":\"control_request\",\"request_id\":\"start\",\"request\":{\"subtype\":\"initialize\",\"hooks\":null}}\n${user_line(content)}")?
+        w.follow(mut child, until, is_resumed)?
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail .Model { error: .Timeout }
+        std.sys.IoError { kind, .. } => fail broken("the connection to Claude Code broke ($kind)")
+        _ => ?
+    }
+}
+
+fn user_line(content: str) -> str { "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":$content},\"parent_tool_use_id\":null,\"session_id\":\"default\"}\n" }
+
+fn Work.follow(mut w: Work, mut child: std.sys.IoChild, until: u64, is_resumed: bool) -> Option<str> needs { agent.Toolbox, agent.Events, std.sys.Process, std.sys.Clock } fails { agent.RunError, std.sys.IoError } {
+    let unread = std.bytes.Bytes.new()
+    let looked: u64 = 0
+    loop {
+        let end = looked
+        while end < unread.len() && unread.view_of()[end] != '\n' { end += 1 }
+        if end == unread.len() {
+            looked = end
+            let now = std.sys.Clock.now()
+            if now >= until { fail .Model { error: .Timeout } }
+            if unread.len() > LONGEST_LINE { fail broken("Claude Code sent too much at once") }
+            if child.read_stdout_within(mut unread, until - now)? == 0 { fail broken("Claude Code stopped before it had answered") }
+            continue
+        }
+        let line = std.json.Value.parse_bytes(unread.view_of()[0..end]) catch { std.json.Bad { .. } => std.json.Value.Null }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(unread.view_of()[end + 1..unread.len()])
+        unread = move rest
+        looked = 0
+        match text_at(line, "type") {
+            "control_request" => w.waiting.push(line),
+            "stream_event" => if is_main(line) { w.saw(at(line, "event")) }
+            // Without a model behind it, it's about an error.
+            "assistant" => if is_main(line) && text_at(at(line, "message"), "model") != "<synthetic>" { w.collect(at(at(line, "message"), "content"), text_at(line, "session_id")) }
+            "user" => if is_main(line) { w.saw_results(at(at(line, "message"), "content")) }
+            "tool_progress" => if is_main(line) { w.begin(text_at(line, "tool_use_id")) }
+            "system" => {
+                if text_at(line, "subtype") == "status" && text_at(line, "status") == "requesting" { w.ask_model() }
+                // It would try for minutes, whatever went wrong.
+                if text_at(line, "subtype") == "api_retry" && failure_of(at(line, "error_status").as_i64() ?? 0) is .Some(e) && !e.is_temporary() { fail .Model { error: e } }
+            }
+            "result" => {
+                if is_resumed && text_at(line, "startup_failure_reason") == "resume_target_not_found" { return .None }
+                w.end_message()
+                w.save_results()
+                if at(line, "is_error") is .Bool { value } && value { fail failure_in(line, w.code.max_turns) }
+                let more = agent.Events.heard()
+                if more.is_empty() { return .Some(text_at(line, "result")) }
+                for m in more { w.all.push(m.clone()) }
+                child.write_all(user_line(blocks_for(more.view_of(), "", false)))?
+            }
+            _ => {}
+        }
+        // A tool must not begin before the message that asks for it is saved.
+        if !w.is_writing { for r in std.mem.replace(mut w.waiting, []) { child.write_all("${w.answer_to(r)}\n")? } }
+    }
+}
+
+/// Whether a line is about the conversation itself, and not about a helper that Claude Code started.
+fn is_main(line: std.json.Value) -> bool { text_at(line, "parent_tool_use_id").is_empty() }
+
+fn failure_of(status: i64) -> Option<agent.ModelError> {
+    match status {
+        401 | 403 => .Some(.Auth)
+        404 => .Some(.UnknownModel)
+        429 => .Some(.RateLimited { retry_after_ms: .None })
+        503 | 529 => .Some(.Overloaded)
+        _ => .None
+    }
+}
+
+fn failure_in(line: std.json.Value, max_turns: u64) -> agent.RunError {
+    let kind = text_at(line, "subtype")
+    if kind == "error_max_turns" { return .TooManyTurns { limit: max_turns } }
+    if kind == "error_max_budget_usd" { return .NotAllowed { why: "This would cost more than it may." } }
+    if failure_of(at(line, "api_error_status").as_i64() ?? 0) is .Some(e) { return .Model { error: e } }
+    let why = text_at(line, "result")
+    let errors = at(line, "errors")
+    if errors is .List { .. } { for i in 0..errors.len() { if errors.at_view(i) is .Some(e) && e.to_owned() is .Str { value } { why.push("${if why.is_empty() { "" } else { "; " }}$value") } } }
+    broken("Claude Code failed: ${if why.is_empty() { kind } else { why }}")
+}
+
+// ---- What it does
+
+fn Work.ask_model(mut w: Work) needs { agent.Events } {
+    if w.was_asked { return }
+    w.was_asked = true
+    agent.Events.emit("", .ModelAsked { provider: PROVIDER.clone(), model: w.code.model.clone(), system: if w.code.system.is_empty() { w.code.more_system.clone() } else { w.code.system.clone() } })
+}
+
+fn Work.saw(mut w: Work, event: std.json.Value) needs { agent.Events } {
+    match text_at(event, "type") {
+        "message_start" => {
+            w.end_message()
+            w.save_results()
+            w.ask_model()
+            w.is_writing = true
+            w.spent = usage_in(at(at(event, "message"), "usage"))
+        }
+        "content_block_delta" => {
+            let delta = at(event, "delta")
+            let text = text_at(delta, "text")
+            let thought = text_at(delta, "thinking")
+            if !text.is_empty() { agent.Events.emit("", .TextDelta { text }) }
+            if !thought.is_empty() { agent.Events.emit("", .ThoughtDelta { text: thought }) }
+        }
+        "message_delta" => w.spent.output_tokens = std.num.max(w.spent.output_tokens, number_at(at(event, "usage"), "output_tokens")),
+        "message_stop" => w.end_message(),
+        _ => {}
+    }
+}
+
+fn usage_in(u: std.json.Value) -> agent.Usage {
+    let cached = number_at(u, "cache_read_input_tokens")
+    agent.Usage { input_tokens: number_at(u, "input_tokens") + number_at(u, "cache_creation_input_tokens") + cached, output_tokens: number_at(u, "output_tokens"), cached_input_tokens: cached }
+}
+
+/// Takes in the finished parts of a message, which come one at a time.
+fn Work.collect(mut w: Work, content: std.json.Value, session: str) {
+    w.is_writing = true
+    if !session.is_empty() { w.session = session.clone() }
+    for i in 0..content.len() {
+        let .Some(b) = content.at_view(i) else { continue }
+        let block = b.to_owned()
+        match text_at(block, "type") {
+            "text" => if !text_at(block, "text").is_empty() { w.parts.push(.Text { text: text_at(block, "text") }) }
+            "thinking" => if !text_at(block, "thinking").is_empty() { w.parts.push(.Thought { text: text_at(block, "thinking") }) }
+            "tool_use" => w.parts.push(.ToolCall { id: text_at(block, "id"), name: shown_name(text_at(block, "name")), args: at(block, "input").encode() }),
+            _ => {}
+        }
+    }
+}
+
+fn shown_name(name: str) -> str { if name.starts_with(OWN_PREFIX) { name[OWN_PREFIX.len()..name.len()].clone() } else { name.clone() } }
+
+fn Work.end_message(mut w: Work) needs { agent.Events } {
+    if !w.is_writing { return }
+    w.is_writing = false
+    let parts = std.mem.replace(mut w.parts, [])
+    if w.was_asked {
+        w.was_asked = false
+        w.turns += 1
+        w.usage.add(w.spent)
+        agent.Events.emit("", .TokensUsed { usage: w.spent })
+        w.spent = agent.Usage {}
+    }
+    if parts.is_empty() { return }
+    w.save_results()
+    for p in parts { if p is .ToolCall { id, .. } { w.calls.push(id.clone()) } }
+    if !w.is_marked && !w.session.is_empty() {
+        w.is_marked = true
+        parts.push(.Opaque { provider: PROVIDER.clone(), json: std.json.encode(Mark { session: w.session.clone() }) })
+    }
+    w.add(agent.Message { role: .assistant, parts })
+}
+
+/// Reports that a call of the last message begins, if that isn't known yet.
+fn Work.begin(mut w: Work, id: str) needs { agent.Events } {
+    if w.started.contains(id) || !w.calls.contains(id) { return }
+    w.started.push(id.clone())
+    for p in w.all[w.all.len() - 1].parts { if p is .ToolCall { id: of, name, args } && of == id { agent.Events.emit("", .ToolStarted { id: id.clone(), name: name.clone(), args: args.clone() }) } }
+}
+
+fn Work.saw_results(mut w: Work, content: std.json.Value) needs { agent.Events } {
+    if !(content is .List { .. }) { return }
+    for i in 0..content.len() {
+        let .Some(b) = content.at_view(i) else { continue }
+        let block = b.to_owned()
+        let id = text_at(block, "tool_use_id")
+        if text_at(block, "type") != "tool_result" || !w.calls.contains(id) { continue }
+        w.end_message()
+        w.begin(id)
+        let is_error = at(block, "is_error") is .Bool { value } && value
+        let note = ""
+        for (of, said) in w.notes { if of == id { note = said.clone() } }
+        let told = words_in(at(block, "content"))
+        agent.Events.emit("", .ToolFinished { id: id.clone(), content: told.clone(), is_error, note: note.clone() })
+        w.results.push(.ToolResult { id, content: told, is_error, note })
+    }
+    if w.results.len() >= w.calls.len() { w.save_results() }
+}
+
+fn words_in(content: std.json.Value) -> str {
+    if content is .Str { value } { return value.clone() }
+    let out = ""
+    if content is .List { .. } {
+        for i in 0..content.len() {
+            let .Some(b) = content.at_view(i) else { continue }
+            let block = b.to_owned()
+            if !out.is_empty() { out.push("\n") }
+            out.push(if text_at(block, "type") == "text" { text_at(block, "text") } else { "[${text_at(block, "type")}]" })
+        }
+    }
+    out
+}
+
+fn Work.save_results(mut w: Work) needs { agent.Events } {
+    if w.calls.is_empty() { return }
+    for id in w.calls { if !w.results.any({ r => r is .ToolResult { id: of, .. } && of == id }) { w.results.push(.ToolResult { id: id.clone(), content: "Nothing came of this.", is_error: true }) } }
+    w.calls.clear()
+    w.started.clear()
+    w.notes.clear()
+    let parts = std.mem.replace(mut w.results, [])
+    w.add(agent.Message { role: .tool, parts })
+}
+
+// ---- What it asks
+
+fn Work.answer_to(mut w: Work, asked: std.json.Value) -> str needs { agent.Toolbox, agent.Events } {
+    let request = at(asked, "request")
+    let id = std.json.encode(text_at(asked, "request_id"))
+    let answer = match text_at(request, "subtype") {
+        "can_use_tool" => Option<str>.Some(w.permission(request))
+        "mcp_message" => Option<str>.Some("{\"mcp_response\":${w.tool_server(at(request, "message"))}}")
+        _ => Option<str>.None
+    }
+    if answer is .Some(a) { return "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":$id,\"response\":$a}}" }
+    "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":$id,\"error\":\"This isn't supported.\"}}"
+}
+
+fn denied(why: str) -> str { "{\"behavior\":\"deny\",\"message\":${std.json.encode(why)}}" }
+
+/// Whether Claude Code may do what it asks for.
+fn Work.permission(mut w: Work, request: std.json.Value) -> str needs { agent.Events } {
+    let id = text_at(request, "tool_use_id")
+    let tool = text_at(request, "tool_name")
+    let input = at(request, "input")
+    let args = input.encode()
+    let allowed = "{\"behavior\":\"allow\",\"updatedInput\":$args}"
+    if tool.starts_with(OWN_PREFIX) && w.specs.any({ s => s.name == shown_name(tool) && !s.needs_approval }) { return allowed }
+    let form = if tool == "AskUserQuestion" { form_of(input) } else { "" }
+    let d = w.decided(id, shown_name(tool), args, form)
+    if !d.is_approved() { return denied(if form.is_empty() { refusal(d) } else { "The user doesn't answer this. Go on with what is most likely, and say what you assumed.${if d.note.is_empty() { "" } else { " They said: ${d.note}" }}" }) }
+    w.begin(id)
+    // It mustn't run twice, should this program stop meanwhile.
+    agent.Events.commit()
+    if form.is_empty() { allowed } else { "{\"behavior\":\"allow\",\"updatedInput\":{\"questions\":${at(input, "questions").encode()},\"answers\":${answers_in(input, d.answer)}}}" }
+}
+
+/// What a person says about a call. If they approve it, it's in `granted` until it's made.
+fn Work.decided(mut w: Work, id: str, name: str, args: str, form: str) -> agent.Decision needs { agent.Events } {
+    let d = agent.Decision { id: id.clone(), verdict: .nobody_to_ask }
+    if w.approved.find_index({ a => a.name == name && a.args == args }) is .Some(i) {
+        d.verdict = .approved
+        d.note = w.approved[i].note.clone()
+        w.approved.retain({ other => !(other.name == name && other.args == args) })
+    } else {
+        let all = agent.Events.decide("", [agent.Proposal { id: id.clone(), name: name.clone(), args: args.clone(), what: if form.is_empty() { "" } else { "Claude Code asks" }, form: form.clone() }])
+        if !all.is_empty() { d = all[0].clone() }
+    }
+    if d.is_approved() {
+        w.granted.push(Approved { name: name.clone(), args: args.clone(), note: "" })
+        if !d.note.is_empty() { w.notes.push((id.clone(), d.note.clone())) }
+    }
+    d
+}
+
+/// Why a call of one of this program's own tools can't be made, or nothing. The settings of a folder can
+/// let Claude Code use any tool without asking, but these are not its own.
+fn Work.reason_against(mut w: Work, id: str, name: str, args: str) -> str needs { agent.Events } {
+    let .Some(at) = w.specs.find_index({ s => s.name == name }) else { return "There is no tool called $name." }
+    if !w.specs[at].needs_approval { return "" }
+    if w.granted.find_index({ g => g.name == name && g.args == args }) is .None {
+        if id.is_empty() { return refusal(agent.Decision { id: "", verdict: .nobody_to_ask }) }
+        let d = w.decided(id, name, args, "")
+        if !d.is_approved() { return refusal(d) }
+    }
+    let left = w.granted.find_index({ g => g.name == name && g.args == args })
+    if left is .Some(i) { let _ = try w.granted.remove(i) }
+    ""
+}
+
+/// The form for the questions that Claude Code asks with its own tool.
+fn form_of(input: std.json.Value) -> str {
+    let fields: Vec<str> = []
+    let names: Vec<str> = []
+    let questions = at(input, "questions")
+    if !(questions is .List { .. }) { return "" }
+    for i in 0..questions.len() {
+        let .Some(v) = questions.at_view(i) else { continue }
+        let q = v.to_owned()
+        let labels: Vec<str> = []
+        let options = at(q, "options")
+        let about = text_at(q, "question")
+        for j in 0..options.len() {
+            let .Some(o) = options.at_view(j) else { continue }
+            let label = text_at(o.to_owned(), "label")
+            labels.push(std.json.encode(label))
+            about.push("\n- $label: ${text_at(o.to_owned(), "description")}")
+        }
+        let is_choice = !labels.is_empty() && !(at(q, "multiSelect") is .Bool { value } && value)
+        fields.push("\"question_${i + 1}\":{\"type\":\"string\",\"description\":${std.json.encode(about)}${if is_choice { ",\"enum\":[${std.text.join(labels, ",")}]" } else { "" }}}")
+        names.push("\"question_${i + 1}\"")
+    }
+    if fields.is_empty() { "" } else { "{\"type\":\"object\",\"properties\":{${std.text.join(fields, ",")}},\"required\":[${std.text.join(names, ",")}]}" }
+}
+
+fn answers_in(input: std.json.Value, answer: str) -> str {
+    let filled = std.json.Value.parse(answer) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let questions = at(input, "questions")
+    let out: Vec<str> = []
+    for i in 0..questions.len() { if questions.at_view(i) is .Some(q) { out.push("${std.json.encode(text_at(q.to_owned(), "question"))}:${std.json.encode(text_at(filled, "question_${i + 1}"))}") } }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// Answers Claude Code as an MCP server that has the tools of the [[agent.Toolbox]].
+fn Work.tool_server(mut w: Work, message: std.json.Value) -> str needs { agent.Toolbox, agent.Events } {
+    let id = at(message, "id").encode()
+    let params = at(message, "params")
+    let result = match text_at(message, "method") {
+        "initialize" => "{\"protocolVersion\":${std.json.encode(text_at(params, "protocolVersion"))},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"$OWN_SERVER\",\"version\":\"1\"}}"
+        "tools/list" => {
+            let all: Vec<str> = []
+            for s in w.specs { all.push("{\"name\":${std.json.encode(s.name)},\"description\":${std.json.encode(s.description)},\"inputSchema\":${s.schema}}") }
+            "{\"tools\":[${std.text.join(all, ",")}]}"
+        }
+        "tools/call" => {
+            let call = text_at(at(params, "_meta"), "claudecode/toolUseId")
+            let name = text_at(params, "name")
+            let args = if at(params, "arguments").is_null() { "{}" } else { at(params, "arguments").encode() }
+            let why = w.reason_against(call, name, args)
+            if !why.is_empty() { called(why, true) }
+            else {
+                w.begin(call)
+                // It mustn't run twice, should this program stop meanwhile.
+                agent.Events.commit()
+                let answer = try agent.Toolbox.call(name, args)
+                match answer { .Ok(text) => called(text, false), .Err(e) => called(e.why, true) }
+            }
+        }
+        _ => "{}"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+fn called(text: str, is_error: bool) -> str { "{\"content\":[${text_block(text)}],\"isError\":$is_error}" }
+
+fn at(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(found) { found.to_owned() } else { std.json.Value.Null } }
+
+fn text_at(v: std.json.Value, key: str) -> str { if at(v, key) is .Str { value } { value.clone() } else { "" } }
+
+fn number_at(v: std.json.Value, key: str) -> u64 { std.num.max(at(v, key).as_i64() ?? 0, 0).to_u64() }
