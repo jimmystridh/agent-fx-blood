@@ -11,17 +11,17 @@ fn refusal(r: Refused) -> http.Outcome { problem(r.status, r.code, r.why) }
 
 /// Starts a run and answers with what happens in it, in the listener's words.
 fn begin(viewer: u64, session: str, caller: Caller, name: str, message: agent.Message, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
-    needs { std.sys.Clock, sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { std.sys.Clock, Store, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     begin_as(new_id()?, viewer, session, caller, name, [message.clone()], jobs, listener)?
 }
 
 /// Like [[begin]], with a new run's ID that is known already, and perhaps with several messages.
 fn begin_as(run: str, viewer: u64, session: str, caller: Caller, name: str, messages: Vec<agent.Message>, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
-    needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error, Refused }
+    needs { Store, Hub, std.sys.Clock } fails { sql.Error, Refused }
 {
     if caller.brought.problem() is .Some(why) { fail Refused { why } }
-    let created = create_run(run, session, caller, name, messages)?
+    let created = Store.create_run(run, session, caller, name, messages)?
     if !(created is .Queued) { for m in messages { forget_files(m)? } }
     match created {
         .Queued => {
@@ -37,7 +37,7 @@ fn begin_as(run: str, viewer: u64, session: str, caller: Caller, name: str, mess
     }
 }
 
-fn acceptable(session: str, said: Words) -> agent.Message needs { sql.Db, std.sys.Random } fails { sql.Error, Refused } {
+fn acceptable(session: str, said: Words) -> agent.Message needs { Store, std.sys.Random } fails { sql.Error, Refused } {
     message_of(session, said.text, said.files) catch { Unacceptable { why } => fail Refused { status: 400, code: "no_input", why }, _ => ? }
 }
 
@@ -88,7 +88,7 @@ fn agent_called(agents: [AgentInfo], slugged: str) -> AgentInfo fails { Refused 
 // ---- AG-UI
 
 fn ag_ui(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>) -> http.Outcome
-    needs { std.sys.Clock, sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { std.sys.Clock, Store, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     let who = agent_called(agents, req.param(0) ?? "")?
     let input = json_body(req)?
@@ -101,8 +101,8 @@ fn ag_ui(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sy
     notes.push(ag_ui_context(input))
     let asking = caller.clone()
     asking.brought = Brought { tools, notes: std.text.join(notes, "\n\n").trim().clone(), state: ag_ui_state(input) }
-    let known = session_called(thread, "ag-ui:$thread", caller.id)? ?? ""
-    let waiting = if known.is_empty() { "" } else { waiting_run(known)? ?? "" }
+    let known = Store.session_called(thread, "ag-ui:$thread", caller.id)? ?? ""
+    let waiting = if known.is_empty() { "" } else { Store.waiting_run(known)? ?? "" }
     let listener = Listener { style: .AgUi, thread: thread.clone(), its_run }
     if !list_at(input, "resume").is_empty() { return ag_ui_go_on(meta.request_id, input, waiting, .None, caller, jobs, listener)? }
     let place = place_for(turns, known, asking, who.name, new_id()?, "ag-ui:$thread")?
@@ -210,7 +210,7 @@ const BAD_PARAMS: i64 = -32602
 const INTERNAL: i64 = -32603
 
 fn a2a(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>, host: Host) -> http.Outcome
-    needs { std.sys.Clock, sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { std.sys.Clock, Store, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     let who = if req.param(0) is .Some(name) { agent_called(agents, name)? } else { hosted_agent(agents, host, "")? }
     let request = json_body(req)?
@@ -221,7 +221,7 @@ fn a2a(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync
 }
 
 fn a2a_call(viewer: u64, id: str, method: str, params: std.json.Value, who: AgentInfo, caller: Caller, jobs: std.sync.Channel<str>) -> http.Outcome
-    needs { std.sys.Clock, sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { std.sys.Clock, Store, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     let run = text_at(params, "id")
     match method {
@@ -248,21 +248,21 @@ fn a2a_call(viewer: u64, id: str, method: str, params: std.json.Value, who: Agen
     }
 }
 
-fn task_status(run: str, caller: Caller) -> str needs { sql.Db } fails { sql.Error, Refused } {
-    let .Some(status) = status_of(run, caller.id)? else { fail Refused { why: "There is no such task.", rpc: NO_TASK } }
+fn task_status(run: str, caller: Caller) -> str needs { Store } fails { sql.Error, Refused } {
+    let .Some(status) = Store.status_of(run, caller.id)? else { fail Refused { why: "There is no such task.", rpc: NO_TASK } }
     status
 }
 
 /// A message starts a task, or adds to one that is going on.
 fn a2a_send(viewer: u64, id: str, params: std.json.Value, who: AgentInfo, caller: Caller, jobs: std.sync.Channel<str>, style: Style) -> http.Outcome
-    needs { sql.Db, Hub, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused }
+    needs { Store, Hub, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused }
 {
     let message = if params.get_view("message") is .Some(m) { m.to_owned() } else { fail Refused { why: "Send a message." } }
     let said = a2a_content(message)?
     let task = text_at(message, "taskId")
     let wanted = brief(text_at(message, "contextId"))?
     // A new message in a conversation that waits for approval can only be about that.
-    if task.is_empty() && !wanted.is_empty() && session_called(wanted, "a2a:$wanted", caller.id)? is .Some(known) { task = waiting_run(known)? ?? "" }
+    if task.is_empty() && !wanted.is_empty() && Store.session_called(wanted, "a2a:$wanted", caller.id)? is .Some(known) { task = Store.waiting_run(known)? ?? "" }
     if !task.is_empty() {
         let status = task_status(task, caller)?
         if !is_going(status) { fail Refused { why: "That task is already finished. Send the message without a taskId.", rpc: UNSUPPORTED } }
@@ -271,8 +271,8 @@ fn a2a_send(viewer: u64, id: str, params: std.json.Value, who: AgentInfo, caller
             settle_all(task, caller, answers, jobs)?
             return a2a_follow(viewer, id, task, style, caller)?
         }
-        let words = acceptable(session_of(task, caller.id)? ?? "", said)?
-        if !say_in_run(task, caller.id, std.json.encode(words))? {
+        let words = acceptable(Store.session_of(task, caller.id)? ?? "", said)?
+        if !Store.say_in_run(task, caller.id, std.json.encode(words))? {
             forget_files(words)?
             fail Refused { why: "That task is already finished. Send the message without a taskId.", rpc: UNSUPPORTED }
         }
@@ -280,12 +280,12 @@ fn a2a_send(viewer: u64, id: str, params: std.json.Value, who: AgentInfo, caller
         return a2a_follow(viewer, id, task, style, caller)?
     }
     let fresh = new_id()?
-    let session = if wanted.is_empty() { create_session(fresh, caller.id)?; fresh } else { session_known_as(wanted, "a2a:$wanted", caller.id, fresh)? }
+    let session = if wanted.is_empty() { Store.create_session(fresh, caller.id)?; fresh } else { Store.session_known_as(wanted, "a2a:$wanted", caller.id, fresh)? }
     let thread = if wanted.is_empty() { session } else { wanted }
     let later = if params.get_view("configuration") is .Some(c) && c.get_view("returnImmediately") is .Some(r) { r.as_bool() ?? false } else { false }
     let stream = begin(viewer, session, caller, who.name, acceptable(session, said)?, jobs, Listener { style, thread: thread.clone(), request: id.clone() })?
     if !later || !(style is .A2aWhole) { return move stream }
-    let .Some(run) = active_run(session)? else { return move stream }
+    let .Some(run) = Store.active_run(session)? else { return move stream }
     Hub.leave(viewer)
     rpc_result(id, "{\"task\":${Listener { style, run, thread }.task("TASK_STATE_SUBMITTED", "")}}")
 }
@@ -306,14 +306,14 @@ fn json_reply(body: str) -> http.Outcome { .Reply(http.Response.text(200, body.c
 
 /// A listener that has heard all that is saved of the run, what it says of the end if that was it, and
 /// the number of the last event it has heard.
-fn heard_so_far(run: str, id: str, style: Style, caller: Caller) -> (Listener, str, i64) needs { sql.Db } fails { sql.Error, Refused } {
+fn heard_so_far(run: str, id: str, style: Style, caller: Caller) -> (Listener, str, i64) needs { Store } fails { sql.Error, Refused } {
     let _ = task_status(run, caller)?
-    let session = session_of(run, caller.id)? ?? ""
-    let outside = outside_name(session)?
+    let session = Store.session_of(run, caller.id)? ?? ""
+    let outside = Store.outside_name(session)?
     let l = Listener { style, run: run.clone(), thread: if outside.starts_with("a2a:") { outside[4..outside.len()].clone() } else { session }, request: id.clone(), began: true }
     let last = ""
     let seq: i64 = 0
-    for e in events_after(run, 0)? {
+    for e in Store.events_after(run, 0)? {
         seq = e.seq
         let said = l.frame(e.kind, e.body, false)
         // A run that failed and was continued has ended before.
@@ -323,7 +323,7 @@ fn heard_so_far(run: str, id: str, style: Style, caller: Caller) -> (Listener, s
 }
 
 /// Goes on from where the run is, beginning with the whole task as it is now.
-fn a2a_follow(viewer: u64, id: str, run: str, style: Style, caller: Caller) -> http.Outcome needs { sql.Db, Hub } fails { sql.Error, Refused } {
+fn a2a_follow(viewer: u64, id: str, run: str, style: Style, caller: Caller) -> http.Outcome needs { Store, Hub } fails { sql.Error, Refused } {
     let (l, ending, seq) = heard_so_far(run, id, style, caller)?
     let first = if style is .A2a { l.result("{\"task\":${l.task("TASK_STATE_WORKING", "")}}") } else { "" }
     if !ending.is_empty() {
@@ -345,7 +345,7 @@ const FOR_EVERYONE_AWHILE: str = "\"resultType\":\"complete\",\"ttlMs\":300000,\
 
 /// Offers every agent as a tool. No session is kept between requests, so any instance can answer.
 fn mcp(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>) -> http.Outcome
-    needs { std.sys.Clock, sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { std.sys.Clock, Store, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     let request = json_body(req)?
     let .Some(id) = rpc_id(request)? else { return .Reply(http.Response.status(202)) }
@@ -380,7 +380,7 @@ fn mcp_tool(a: AgentInfo) -> str {
 }
 
 fn mcp_ask(viewer: u64, id: str, params: std.json.Value, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>, can_be_asked: bool) -> http.Outcome
-    needs { sql.Db, Hub, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused }
+    needs { Store, Hub, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused }
 {
     let name = text_at(params, "name")
     let who: Option<AgentInfo> = .None
@@ -392,12 +392,12 @@ fn mcp_ask(viewer: u64, id: str, params: std.json.Value, caller: Caller, jobs: s
     let conversation = text_at(args, "conversation")
     if conversation.is_empty() {
         conversation = new_id()?
-        create_session(conversation, caller.id)?
-    } else if !session_exists(conversation, caller.id)? { return rpc_result(id, failed_tool("There is no such conversation. Leave it out to begin a new one.")) }
+        Store.create_session(conversation, caller.id)?
+    } else if !Store.session_exists(conversation, caller.id)? { return rpc_result(id, failed_tool("There is no such conversation. Leave it out to begin a new one.")) }
     let message = acceptable(conversation, Words { text: text_at(args, "question") })?
     let asking = caller.clone()
     asking.brought.nobody_to_ask = !can_be_asked
     let listener = Listener { style: .Mcp, thread: conversation.clone(), request: id.clone(), progress, can_be_asked }
-    if waiting_run(conversation)? is .Some(run) { return mcp_say(viewer, run, message, caller, jobs, listener)? }
+    if Store.waiting_run(conversation)? is .Some(run) { return mcp_say(viewer, run, message, caller, jobs, listener)? }
     begin(viewer, conversation, asking, found.name, message, jobs, listener)?
 }

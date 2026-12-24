@@ -262,17 +262,17 @@ fn file_bytes_of(m: agent.Message) -> i64 {
 }
 
 /// Saves the files in the session, and returns the message without their contents.
-fn message_of(session: str, input: str, files: Vec<NewFile>) -> agent.Message needs { sql.Db, std.sys.Random } fails { sql.Error, Unacceptable } {
+fn message_of(session: str, input: str, files: Vec<NewFile>) -> agent.Message needs { Store, std.sys.Random } fails { sql.Error, Unacceptable } {
     let whole = whole_message(input, files)?
-    if text_bytes_in(session, "")? > MOST_TEXT_BYTES { fail Unacceptable { why: "This conversation has grown too long. Start a new one." } }
+    if Store.text_bytes_in(session, "")? > MOST_TEXT_BYTES { fail Unacceptable { why: "This conversation has grown too long. Start a new one." } }
     let bytes = file_bytes_of(whole)
-    if bytes > 0 && file_bytes_in(session)? + bytes > MOST_FILE_BYTES { fail Unacceptable { why: "This conversation has no room for more files. Start a new one, or send smaller files." } }
-    for f in whole.parts { add_file(session, f)? }
+    if bytes > 0 && Store.file_bytes_in(session)? + bytes > MOST_FILE_BYTES { fail Unacceptable { why: "This conversation has no room for more files. Start a new one, or send smaller files." } }
+    for f in whole.parts { Store.add_file(session, f, false)? }
     without_contents(whole)
 }
 
-fn forget_files(m: agent.Message) needs { sql.Db } fails { sql.Error } {
-    for p in m.parts { if p is .File { id, .. } { delete_file(id)? } }
+fn forget_files(m: agent.Message) needs { Store } fails { sql.Error } {
+    for p in m.parts { if p is .File { id, .. } { Store.delete_file(id)? } }
 }
 
 /// The file as a browser may show it. Text is never shown as anything but text.
@@ -292,7 +292,7 @@ fn suggestions_page(messages: Vec<agent.Message>) -> str {
 fn problem(status: u16, code: str, message: str) -> http.Outcome { .Reply(http.Response.error_json(status, code, message)) }
 
 /// Answers requests that need the database, on the server's small pool of blocking workers.
-layer Api(jobs: std.sync.Channel<str>, errands: std.sync.Channel<Errand>, dialect: sql.Dialect, agents: Vec<AgentInfo>): http.WorkerHandler
+layer Api(jobs: std.sync.Channel<str>, errands: std.sync.Channel<Errand>, speaks: sql.Dialect, agents: Vec<AgentInfo>): http.WorkerHandler
     needs { Hub, SignIn, Log, std.sys.Clock, std.sys.Random }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -305,13 +305,13 @@ layer Api(jobs: std.sync.Channel<str>, errands: std.sync.Channel<Errand>, dialec
                 return problem(401, "not_signed_in", "Sign in to use this service.")
             }
         }
-        provide { ByErrand(errands, dialect) } {
+        provide { ByErrand(errands, speaks) } { provide { Store.InSql } {
             let answered = try answer(meta, req, caller, jobs, agents, host)
             match answered {
                 .Ok(outcome) => return move outcome
                 .Err(e) => Log.write(LogEntry { severity: .Error, message: "request failed: database error: $e" })
             }
-        }
+        } }
         problem(503, "unavailable", "The database can't be reached. Try again in a moment.")
     }
 }
@@ -322,7 +322,7 @@ fn seconds() -> i64 needs { std.sys.Clock } { (wall_ns() / 1000000000).to_i64() 
 fn is_json(req: http.Request) -> bool { (req.header("content-type") ?? "").starts_with("application/json") }
 
 fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>, host: Host) -> http.Outcome
-    needs { sql.Db, Hub, std.sys.Random, std.sys.Clock } fails { sql.Error }
+    needs { Store, Hub, std.sys.Random, std.sys.Clock } fails { sql.Error }
 {
     let id = req.param(0) ?? ""
     match meta.route_id {
@@ -330,38 +330,38 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
         NEW_SESSION => {
             if !is_json(req) { return problem(415, "json_only", "Send application/json.") }
             let session = new_id()?
-            create_session(session, caller.id)?
+            Store.create_session(session, caller.id)?
             .Reply(http.Response.json(201, NewSession { id: session }))
         }
         SESSION => {
-            if !session_exists(id, caller.id)? { return problem(404, "no_session", "There is no such conversation.") }
-            let active = active_run(id)?
+            if !Store.session_exists(id, caller.id)? { return problem(404, "no_session", "There is no such conversation.") }
+            let active = Store.active_run(id)?
             let messages: Vec<agent.Message> = []
             for m in history(id, active ?? "")? { messages.push(public_message(m)) }
             .Reply(http.Response.json(200, SessionBody { id, messages, active_run: active }))
         }
         CONVERSATIONS => {
             let listed: Vec<Conversation> = []
-            for c in conversations(caller.id)? { listed.push(Conversation { id: c.id.clone(), title: title_of(body_as<agent.Message>(c.question)?), updated_ms: c.updated_ms, waiting: c.waiting }) }
+            for c in Store.conversations(caller.id)? { listed.push(Conversation { id: c.id.clone(), title: title_of(body_as<agent.Message>(c.question)?), updated_ms: c.updated_ms, waiting: c.waiting }) }
             .Reply(http.Response.json(200, Conversations { sessions: listed }))
         }
         FORGET => {
-            let active = active_run(id)?
-            if !delete_session(id, caller.id)? { return problem(404, "no_session", "There is no such conversation.") }
+            let active = Store.active_run(id)?
+            if !Store.delete_session(id, caller.id)? { return problem(404, "no_session", "There is no such conversation.") }
             // Nothing else would tell those who listen to a run that hasn't begun.
             if active is .Some(run) { Hub.gone(run) }
             .Reply(http.Response.status(204))
         }
         PAST_RUNS => {
-            if !session_exists(id, caller.id)? { return problem(404, "no_session", "There is no such conversation.") }
-            let runs = runs_of(id, query_param(req, "before") ?? "")?
-            .Reply(http.Response.text(200, past_runs(runs, past_events(runs)?)).with_content_type("application/json"))
+            if !Store.session_exists(id, caller.id)? { return problem(404, "no_session", "There is no such conversation.") }
+            let runs = Store.runs_of(id, query_param(req, "before") ?? "")?
+            .Reply(http.Response.text(200, past_runs(runs, Store.past_events(runs)?)).with_content_type("application/json"))
         }
         RESUME => {
             if !is_json(req) { return problem(415, "json_only", "Send application/json.") }
             let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
             let wanted = std.json.decode<Resume>(if body.trim().is_empty() { "{}" } else { body }) catch { std.json.Bad { .. } => return problem(400, "bad_request", "Send an object, with from_step if it should start over from there.") }
-            let resumed = if wanted.from_step.is_empty() { try resume_run(id, caller.id) } else { try restart_run(id, caller.id, wanted.from_step) }
+            let resumed = if wanted.from_step.is_empty() { try Store.resume_run(id, caller.id) } else { try Store.restart_run(id, caller.id, wanted.from_step) }
             if resumed is .Err(.UniqueViolation) { return problem(409, "busy", "This conversation is still being answered.") }
             let .Some(last) = resumed? else { return problem(409, "not_resumable", if wanted.from_step.is_empty() { "Only the latest answer can be continued, if it failed or was stopped." } else { "Only the latest answer can start over, from one of its steps." }) }
             let stream = watch(meta.request_id, id, last, Listener {}, "")?
@@ -373,23 +373,23 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
             let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
             let wanted = std.json.decode<NewRun>(text) catch { std.json.Bad { .. } => return problem(400, "bad_request", "Send an agent and an input.") }
             if !agents.any({ a => a.name == wanted.agent }) { return problem(400, "no_agent", "There is no such agent.") }
-            if !session_exists(id, caller.id)? { return problem(404, "no_session", "There is no such conversation.") }
+            if !Store.session_exists(id, caller.id)? { return problem(404, "no_session", "There is no such conversation.") }
             let message = message_of(id, wanted.input, wanted.files) catch { Unacceptable { why } => return problem(400, "no_input", why), _ => ? }
             begin(meta.request_id, id, caller, wanted.agent, message, jobs, Listener {}) catch { Refused { status, code, why, .. } => problem(status, code, why), _ => ? }
         }
         RUN_EVENTS => {
-            let .Some(status) = status_of(id, caller.id)? else { return problem(404, "no_run", "There is no such run.") }
-            let stream = watch(meta.request_id, id, std.num.min(number(query_param(req, "after") ?? req.header("last-event-id") ?? "0"), last_seq(id)?), Listener {}, "")?
+            let .Some(status) = Store.status_of(id, caller.id)? else { return problem(404, "no_run", "There is no such run.") }
+            let stream = watch(meta.request_id, id, std.num.min(number(query_param(req, "after") ?? req.header("last-event-id") ?? "0"), Store.last_seq(id)?), Listener {}, "")?
             if status != "queued" && status != "running" { Hub.end(meta.request_id) }
             move stream
         }
         SAY => {
             if !is_json(req) { return problem(415, "json_only", "Send application/json.") }
-            let .Some(session) = session_of(id, caller.id)? else { return problem(404, "no_run", "There is no such run.") }
+            let .Some(session) = Store.session_of(id, caller.id)? else { return problem(404, "no_run", "There is no such run.") }
             let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
             let wanted = std.json.decode<NewMessage>(text) catch { std.json.Bad { .. } => return problem(400, "bad_request", "Send an input.") }
             let message = message_of(session, wanted.input, wanted.files) catch { Unacceptable { why } => return problem(400, "no_input", why), _ => ? }
-            if say_in_run(id, caller.id, std.json.encode(message))? {
+            if Store.say_in_run(id, caller.id, std.json.encode(message))? {
                 let _ = jobs.try_send(id)
                 return .Reply(http.Response.status(202))
             }
@@ -398,7 +398,7 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
         }
         DECIDE => {
             if !is_json(req) { return problem(415, "json_only", "Send application/json.") }
-            if status_of(id, caller.id)?.is_none() { return problem(404, "no_run", "There is no such run.") }
+            if Store.status_of(id, caller.id)?.is_none() { return problem(404, "no_run", "There is no such run.") }
             let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
             let given = std.json.decode<Decisions>(text) catch { std.json.Bad { .. } => return problem(400, "bad_request", "Send decisions, each with an approval and whether it's approved.") }
             match answer_approvals(id, caller.id, given.decisions)? {
@@ -406,21 +406,21 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
                 .Misfit { why } => return problem(422, "unfit_answer", why)
                 .Taken => {}
             }
-            let status = status_of(id, caller.id)? ?? ""
+            let status = Store.status_of(id, caller.id)? ?? ""
             let _ = jobs.try_send(id.clone())
             .Reply(http.Response.json(200, RunStatus { status }))
         }
         SUGGESTIONS => {
-            if status_of(id, caller.id)?.is_none() { return problem(404, "no_run", "There is no such run.") }
-            .Reply(http.Response.text(200, suggestions_page(searched_in(id)?)).with_content_type("text/html; charset=utf-8"))
+            if Store.status_of(id, caller.id)?.is_none() { return problem(404, "no_run", "There is no such run.") }
+            .Reply(http.Response.text(200, suggestions_page(Store.searched_in(id)?)).with_content_type("text/html; charset=utf-8"))
         }
         FILE => {
-            let .Some(file) = file_of(id, caller.id)? else { return problem(404, "no_file", "There is no such file.") }
+            let .Some(file) = Store.file_of(id, caller.id)? else { return problem(404, "no_file", "There is no such file.") }
             .Reply(file_response(file))
         }
-        FACTS => .Reply(http.Response.json(200, Facts { facts: facts_of(caller.id)? }))
-        FORGET_FACT => if forget_fact(caller.id, number(id))? { .Reply(http.Response.status(204)) } else { problem(404, "no_fact", "There is no such fact.") }
-        DOCUMENTS => .Reply(http.Response.json(200, DocumentList { documents: documents_of(caller.id)? }))
+        FACTS => .Reply(http.Response.json(200, Facts { facts: Store.facts_of(caller.id)? }))
+        FORGET_FACT => if Store.forget_fact(caller.id, number(id))? { .Reply(http.Response.status(204)) } else { problem(404, "no_fact", "There is no such fact.") }
+        DOCUMENTS => .Reply(http.Response.json(200, DocumentList { documents: Store.documents_of(caller.id)? }))
         ADD_DOCUMENT => {
             if !is_json(req) { return problem(415, "json_only", "Send application/json.") }
             let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
@@ -430,24 +430,24 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
             if media_type.starts_with("image/") { return problem(400, "bad_file", "Add PDFs, recordings and text files here. Pictures can be sent with a question.") }
             let is_text = media_type.starts_with("text/")
             if is_text && wanted.data.len() / 4 * 3 > LONGEST_TEXT_DOCUMENT { return problem(400, "bad_file", "A text file can be 3 MB here, which is more than a thousand pages. Split it into parts.") }
-            if !add_document(document, caller.id, name)? { return problem(409, "full", "You have $MOST_DOCUMENTS documents, and that's the most. Delete some first.") }
+            if !Store.add_document(document, caller.id, name)? { return problem(409, "full", "You have $MOST_DOCUMENTS documents, and that's the most. Delete some first.") }
             if is_text {
                 let bytes: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(wanted.data), .Standard) ?? []
-                mark_document(document, if index_document(document, std.text.from_utf8_lossy(bytes))? > 0 { "ready" } else { "failed" })?
+                Store.mark_document(document, if Store.index_document(document, std.text.from_utf8_lossy(bytes))? > 0 { "ready" } else { "failed" })?
             } else {
-                create_session(document, caller.id)?
-                add_file(document, file)?
+                Store.create_session(document, caller.id)?
+                Store.add_file(document, file, false)?
                 let run = new_id()?
                 let message = agent.Message { role: .user, parts: [.File { id: document.clone(), name: name.clone(), media_type: media_type.clone(), data: "" }] }
-                if !(create_run(run, document, caller, READER, [message])? is .Queued) {
-                    let _ = delete_document(document, caller.id)?
+                if !(Store.create_run(run, document, caller, READER, [message])? is .Queued) {
+                    let _ = Store.delete_document(document, caller.id)?
                     return problem(503, "full", "Too many conversations are waiting. Try again in a minute.")
                 }
                 let _ = jobs.try_send(run)
             }
-            .Reply(http.Response.json(201, DocumentList { documents: documents_of(caller.id)? }))
+            .Reply(http.Response.json(201, DocumentList { documents: Store.documents_of(caller.id)? }))
         }
-        DELETE_DOCUMENT => if delete_document(id, caller.id)? { .Reply(http.Response.status(204)) } else { problem(404, "no_document", "There is no such document.") }
+        DELETE_DOCUMENT => if Store.delete_document(id, caller.id)? { .Reply(http.Response.status(204)) } else { problem(404, "no_document", "There is no such document.") }
         AG_UI => ag_ui(meta, req, caller, jobs, agents) catch { Refused { status, code, why, .. } => problem(status, code, why), _ => ? }
         A2A | HOSTED_A2A => a2a(meta, req, caller, jobs, agents, host) catch { Refused { status, code, why, .. } => problem(status, code, why), _ => ? }
         MCP => mcp(meta, req, caller, jobs, agents) catch { Refused { status, code, why, .. } => problem(status, code, why), _ => ? }
@@ -465,7 +465,7 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
         AGENT_CARD => agent_card(req, agent_called(agents, id) catch { Refused { status, code, why, .. } => return problem(status, code, why) })
         FIRST_AGENT_CARD | HOSTED_AGENT_CARD => agent_card(req, agents[0])
         CANCEL => {
-            if status_of(id, caller.id)?.is_none() { return problem(404, "no_run", "There is no such run.") }
+            if Store.status_of(id, caller.id)?.is_none() { return problem(404, "no_run", "There is no such run.") }
             if request_cancel(id, caller.id)? { Hub.hurry(id) }
             .Reply(http.Response.status(202))
         }
@@ -474,9 +474,9 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
 }
 
 /// Streams the run's events after `cursor`, starting with the saved ones, as `listener` puts them.
-fn watch(viewer: u64, run: str, cursor: i64, listener: Listener, first: str) -> http.Outcome needs { sql.Db, Hub } fails { sql.Error } {
+fn watch(viewer: u64, run: str, cursor: i64, listener: Listener, first: str) -> http.Outcome needs { Store, Hub } fails { sql.Error } {
     Hub.join(viewer, run, cursor, listener, first)
-    let missed = try events_after(run, cursor)
+    let missed = try Store.events_after(run, cursor)
     if missed is .Err(e) { Hub.leave(viewer); fail e }
     if missed is .Ok(events) { for e in events { Hub.saved(run, e, false) } }
     let head = if listener.style.is_json() { add_header(http.ResponseHead.ok(), "Content-Type", "application/json") } else { http.ResponseHead.sse() }

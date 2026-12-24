@@ -7,25 +7,6 @@ pub struct Fact { id: i64, text: str }
 const MOST_FACTS: i64 = 100
 const LONGEST_FACT: u64 = 500
 
-fn facts_of(owner: str) -> Vec<Fact> needs { sql.Db } fails { sql.Error } {
-    sql.query_as<Fact>("SELECT id, body AS text FROM facts WHERE owner = ? ORDER BY id", [sql.text(owner)])?
-}
-
-/// Whether it's kept now. A fact that is there already stays as it is.
-fn keep_fact(owner: str, fact: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("INSERT INTO facts(owner, body) SELECT ?, ? WHERE (SELECT count(*) FROM facts WHERE owner = ?) < ? ON CONFLICT (owner, body) DO NOTHING", [sql.text(owner), sql.text(fact), sql.text(owner), sql.int(MOST_FACTS)])?
-    sql.scalar<i64>("SELECT count(*) FROM facts WHERE owner = ? AND body = ?", [sql.text(owner), sql.text(fact)])? == 1
-}
-
-/// Forgets the user's fact number `id` if those are its words: that is what they approved.
-fn forget_said_fact(owner: str, id: i64, words: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql.exec("DELETE FROM facts WHERE owner = ? AND id = ? AND lower(trim(body)) = lower(trim(?))", [sql.text(owner), sql.int(id), sql.text(words)])? == 1
-}
-
-fn forget_fact(owner: str, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql.exec("DELETE FROM facts WHERE owner = ? AND id = ?", [sql.text(owner), sql.int(id)])? == 1
-}
-
 /// A document that the user's questions can be answered from. `status` is `reading`, `ready`,
 /// `partly` if it was too long to read to the end, or `failed`.
 @derive(std.Json, sql.Row)
@@ -38,33 +19,6 @@ const PASSAGE_BYTES: u64 = 1400
 const LONGEST_HEADING: u64 = 200
 const MOST_FOUND: i64 = 8
 const PASSAGES_AT_ONCE: i64 = 12
-
-fn documents_of(owner: str) -> Vec<Document> needs { sql.Db } fails { sql.Error } {
-    sql.query_as<Document>("SELECT id, name, status, ${ms_of("created_at")} AS added_ms FROM documents WHERE owner = ? ORDER BY created_at DESC, id", [sql.text(owner)])?
-}
-
-/// Adds an empty document, unless the user has too many. One with the same name stays until this one
-/// can be searched. See [[mark_document]].
-fn add_document(id: str, owner: str, name: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let at = if in_file() { "${wall_ms()}" } else { "now()" }
-    sql.exec("INSERT INTO documents(id, owner, name, created_at) SELECT ?, ?, ?, $at WHERE (SELECT count(*) FROM documents WHERE owner = ? AND name <> ?) < ?", [sql.text(id), sql.text(owner), sql.text(name), sql.text(owner), sql.text(name), sql.int(MOST_DOCUMENTS)])? == 1
-}
-
-fn delete_document(id: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let there = sql.exec("DELETE FROM documents WHERE id = ? AND owner = ?", [sql.text(id), sql.text(owner)])? == 1
-    if there { let _ = delete_session(id, owner)? }
-    there
-}
-
-/// Of documents with the same name, only the latest that can be searched is kept, and the latest that failed.
-fn mark_document(id: str, status: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("UPDATE documents SET status = ? WHERE id = ?", [sql.text(status), sql.text(id)])?
-    if in_file() { drop_old_copies_in_file(id)?; return }
-    let _ = sql.exec(
-        "WITH old AS (DELETE FROM documents o USING documents me, documents n WHERE me.id = ? AND o.owner = me.owner AND o.name = me.name AND n.owner = me.owner AND n.name = me.name AND (o.created_at, o.id) < (n.created_at, n.id) AND (n.status IN ('ready', 'partly') OR (n.status = 'failed' AND o.status = 'failed')) RETURNING o.id) DELETE FROM sessions WHERE id IN (SELECT id FROM old)",
-        [sql.text(id)],
-    )?
-}
 
 /// Splits text into passages at its paragraphs, each with the heading it is under.
 fn passages(text: str) -> Vec<str> {
@@ -109,23 +63,6 @@ const INDEXED_AT_ONCE: u64 = 100
 /// The same for a database in a file, where nobody else can write meanwhile.
 const INDEXED_AT_ONCE_IN_FILE: u64 = 10
 
-/// Replaces the document's passages. Words are indexed by their Swedish and their English stems.
-fn index_document(id: str, text: str) -> u64 needs { sql.Db } fails { sql.Error } {
-    let found = passages(text)
-    let _ = sql.exec("DELETE FROM passages WHERE document = ?", [sql.text(id)])?
-    let at: u64 = 0
-    while at < found.len() {
-        let next = std.num.min(at + if in_file() { INDEXED_AT_ONCE_IN_FILE } else { INDEXED_AT_ONCE }, found.len())
-        if in_file() { index_in_file(id, at.to_i64(), found.slice(at, next))?; at = next; continue }
-        let _ = sql.exec(
-            "INSERT INTO passages(document, n, body, words) SELECT d.id, t.n + ?, t.body, to_tsvector('swedish', d.name || ' ' || t.body) || to_tsvector('english', d.name || ' ' || t.body) FROM documents d, json_array_elements_text(?::json) WITH ORDINALITY AS t(body, n) WHERE d.id = ?",
-            [sql.int(at.to_i64()), sql.text(std.json.encode(found.slice(at, next))), sql.text(id)],
-        )?
-        at = next
-    }
-    found.len()
-}
-
 @derive(sql.Row)
 struct Passage { name: str, n: i64, body: str, last: i64 }
 
@@ -164,52 +101,29 @@ enum Learned { Some, Nothing, NoModel, NotNow { why: str } }
 
 /// Finds the meaning of the next passages that don't have one. They can be found by their words
 /// until then. This also catches up with documents that were added before there was a model.
-fn learn_some() -> Learned needs { sql.Db, agent.models.Embeddings } fails { sql.Error } {
-    let next = sql.query_as<Unlearned>("SELECT p.document, p.n, d.name, p.body FROM passages p JOIN documents d ON d.id = p.document WHERE p.meaning IS NULL AND p.document = (SELECT document FROM passages WHERE meaning IS NULL LIMIT 1) ORDER BY p.n LIMIT ?", [sql.int(LEARNED_AT_ONCE)])?
+fn learn_some() -> Learned needs { Store, agent.models.Embeddings } fails { sql.Error } {
+    let next = Store.unlearned()?
     if next.is_empty() { return .Nothing }
     let texts: Vec<str> = []
     for p in next { texts.push(p.body.clone()) }
     let whole = try agent.models.Embeddings.embed(texts, .Passage { title: next[0].name.clone() }, SKETCH_BITS)
     if whole is .Ok(all) {
         if all.is_empty() { return .NoModel }
-        for i in 0..next.len() { keep_meaning(next[i], sketch(all[i]))? }
+        let learned: Vec<(Unlearned, str)> = []
+        for i in 0..next.len() { learned.push((next[i].clone(), sketch(all[i]))) }
+        Store.keep_meanings(learned)?
         return .Some
     }
     if !(whole is .Err(.BadRequest)) { return .NotNow { why: std.text.show(whole) } }
     for p in next {
         let alone = try agent.models.Embeddings.embed([p.body.clone()], .Passage { title: p.name.clone() }, SKETCH_BITS)
         match alone {
-            .Ok(one) => keep_meaning(p, sketch(one[0]))?
-            .Err(.BadRequest) => keep_meaning(p, std.text.repeat("0", SKETCH_BITS))?
+            .Ok(one) => Store.keep_meanings([(p.clone(), sketch(one[0]))])?
+            .Err(.BadRequest) => Store.keep_meanings([(p.clone(), std.text.repeat("0", SKETCH_BITS))])?
             .Err(e) => return .NotNow { why: std.text.show(e) }
         }
     }
     .Some
-}
-
-fn keep_meaning(p: Unlearned, bits: str) needs { sql.Db } fails { sql.Error } {
-    let as_bits = if in_file() { "?" } else { "?::text::bit(768)" }
-    let _ = sql.exec("UPDATE passages SET meaning = $as_bits WHERE document = ? AND n = ? AND body = ?", [sql.text(bits), sql.text(p.document), sql.int(p.n), sql.text(p.body)])?
-}
-
-/// The passages that match most of the words or come closest to the meaning, best first. A place in
-/// either order counts the same, since the two measures can't be compared.
-///
-/// Words that say nothing are left out. Long words also match by their beginning, since stemming
-/// misses many Swedish forms: `hotell` and `hotellet` have different stems.
-fn search_passages(owner: str, words: str, meaning: str) -> Vec<Passage> needs { sql.Db } fails { sql.Error } {
-    if in_file() { return search_in_file(owner, words, meaning)? }
-    sql.query_as<Passage>(
-        "WITH w AS (SELECT DISTINCT word FROM regexp_split_to_table(lower(?), '[^[:alnum:]]+') AS word WHERE word <> '' AND to_tsvector('swedish', word) <> '' AND to_tsvector('english', word) <> ''), q AS (SELECT to_tsquery('simple', string_agg(term, ' | ')) AS any_word FROM (SELECT quote_literal(unnest(tsvector_to_array(to_tsvector('swedish', word) || to_tsvector('english', word)))) AS term FROM w UNION SELECT quote_literal(left(word, greatest(5, length(word) - 3))) || ':*' FROM w WHERE length(word) > 5) terms), by_words AS (SELECT p.document, p.n, row_number() OVER (ORDER BY ts_rank(p.words, q.any_word, 1) DESC, p.document, p.n) AS place FROM q, documents d JOIN passages p ON p.document = d.id WHERE d.owner = ? AND p.words @@ q.any_word ORDER BY place LIMIT 40), by_meaning AS (SELECT document, n, row_number() OVER (ORDER BY apart, document, n) AS place FROM (SELECT p.document, p.n, bit_count(p.meaning # NULLIF(?, '')::text::bit(768)) AS apart FROM documents d JOIN passages p ON p.document = d.id WHERE d.owner = ? AND ? <> '') theirs WHERE apart <= ? ORDER BY place LIMIT 40) SELECT d.name, p.n, p.body, (SELECT max(n) FROM passages WHERE document = d.id) AS last FROM by_words w FULL JOIN by_meaning m USING (document, n) JOIN passages p USING (document, n) JOIN documents d ON d.id = p.document ORDER BY coalesce(1.0 / (60 + w.place), 0) + coalesce(1.0 / (60 + m.place), 0) DESC, d.name, p.n LIMIT ?",
-        [sql.text(words), sql.text(owner), sql.text(meaning), sql.text(owner), sql.text(meaning), sql.int(MOST_DIFFERENT), sql.int(MOST_FOUND)],
-    )?
-}
-
-fn read_passages(owner: str, name: str, from: i64) -> Vec<Passage> needs { sql.Db } fails { sql.Error } {
-    sql.query_as<Passage>(
-        "SELECT d.name, p.n, p.body, (SELECT max(a.n) FROM passages a WHERE a.document = d.id) AS last FROM documents d JOIN passages p ON p.document = d.id WHERE d.owner = ? AND d.name = ? AND p.n >= ? ORDER BY p.n LIMIT ?",
-        [sql.text(owner), sql.text(name), sql.int(from), sql.int(PASSAGES_AT_ONCE)],
-    )?
 }
 
 fn listed(found: Vec<Passage>, otherwise: str) -> Told {
@@ -219,17 +133,17 @@ fn listed(found: Vec<Passage>, otherwise: str) -> Told {
 }
 
 /// Does what a worker asked for, in the name of the run's user.
-fn serve_ask(ask: Ask, owner: str) -> Told needs { sql.Db, agent.models.Embeddings, Log } fails { sql.Error } {
+fn serve_ask(ask: Ask, owner: str) -> Told needs { Store, agent.models.Embeddings, Log } fails { sql.Error } {
     match ask {
         .Heard | .ChangeState { .. } | .Decide { .. } => Told {}
         .Remember { fact } => {
             let short = fact.trim().replace("\0", "")
             if short.is_empty() || short.len() > LONGEST_FACT { return Told { problem: "A fact has to be between 1 and $LONGEST_FACT bytes long." } }
-            if keep_fact(owner, short)? { Told { text: "Remembered." } } else { Told { problem: "There is no room for more. Something has to be forgotten first." } }
+            if Store.keep_fact(owner, short)? { Told { text: "Remembered." } } else { Told { problem: "There is no room for more. Something has to be forgotten first." } }
         }
-        .Forget { id, words } => if forget_said_fact(owner, id, words)? { Told { text: "Forgotten." } } else { Told { problem: "There is no fact with that number and those words. Repeat it word for word." } }
-        .Search { question, words } => listed(search_passages(owner, words, meaning_of(question))?, "Nothing in the documents matches. Try other words, or words in the documents' language.")
-        .Read { document, from } => listed(read_passages(owner, document, from)?, "There is no such document, or nothing from that passage on.")
+        .Forget { id, words } => if Store.forget_said_fact(owner, id, words)? { Told { text: "Forgotten." } } else { Told { problem: "There is no fact with that number and those words. Repeat it word for word." } }
+        .Search { question, words } => listed(Store.search_passages(owner, words, meaning_of(question))?, "Nothing in the documents matches. Try other words, or words in the documents' language.")
+        .Read { document, from } => listed(Store.read_passages(owner, document, from)?, "There is no such document, or nothing from that passage on.")
     }
 }
 
@@ -308,7 +222,7 @@ pub fn Caller.introduction(c: Caller) -> str {
 pub const READER: str = "document reader"
 
 /// A run that read a document has ended: keeps what it read, and forgets the rest. Without any text, it has failed.
-fn shelve(session: str, owner: str, text: str, status: str) needs { sql.Db } fails { sql.Error } {
-    mark_document(session, if index_document(session, text)? > 0 { status } else { "failed" })?
-    let _ = delete_session(session, owner)?
+fn shelve(session: str, owner: str, text: str, status: str) needs { Store } fails { sql.Error } {
+    Store.mark_document(session, if Store.index_document(session, text)? > 0 { status } else { "failed" })?
+    let _ = Store.delete_session(session, owner)?
 }

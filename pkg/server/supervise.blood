@@ -61,15 +61,15 @@ fn insist<T>(lease_until: u64, statement: () -> Result<T, sql.Error>) -> T needs
     }
 }
 
-fn RunLog.save(mut log: RunLog, kind: str, body: str) -> bool needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+fn RunLog.save(mut log: RunLog, kind: str, body: str) -> bool needs { Store, Hub, std.sys.Clock } fails { sql.Error } {
     let event = Saved { seq: log.seq + 1, before: log.seq, kind: kind.clone(), body: body.clone() }
-    if !insist(log.lease_until, { => try append(log.run, log.epoch, event) })? { return false }
+    if !insist(log.lease_until, { => try Store.append(log.run, log.epoch, event) })? { return false }
     log.seq += 1
     Hub.saved(log.run, event, true)
     true
 }
 
-fn RunLog.flush(mut log: RunLog) -> bool needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+fn RunLog.flush(mut log: RunLog) -> bool needs { Store, Hub, std.sys.Clock } fails { sql.Error } {
     if log.text.is_empty() { return true }
     let body = std.json.encode(TextBody { text: log.text.clone() })
     log.text = ""
@@ -77,10 +77,10 @@ fn RunLog.flush(mut log: RunLog) -> bool needs { sql.Db, Hub, std.sys.Clock } fa
 }
 
 /// Saves a message the user sent during the run, now that the agent has it.
-fn RunLog.save_said(mut log: RunLog, body: str) -> bool needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+fn RunLog.save_said(mut log: RunLog, body: str) -> bool needs { Store, Hub, std.sys.Clock } fails { sql.Error } {
     let n = log.waiting[0]
     let event = Saved { seq: log.seq + 1, before: log.seq, kind: "message", body: body.clone() }
-    if !insist(log.lease_until, { => try append_said(log.run, log.epoch, n, event) })? { return false }
+    if !insist(log.lease_until, { => try Store.append_said(log.run, log.epoch, n, event) })? { return false }
     log.waiting.retain({ w => w != n })
     log.seq += 1
     Hub.saved(log.run, event, true)
@@ -88,9 +88,9 @@ fn RunLog.save_said(mut log: RunLog, body: str) -> bool needs { sql.Db, Hub, std
 }
 
 /// Takes more memory if there are new files. False if other runs use too much of it.
-fn RunLog.has_room_for(mut log: RunLog, heard: [agent.Message], desk: Desk) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn RunLog.has_room_for(mut log: RunLog, heard: [agent.Message], desk: Desk) -> bool needs { Store, std.sys.Clock } fails { sql.Error } {
     if !heard.any({ m => m.parts.any({ p => p is .File { .. } }) }) { return true }
-    let weight = insist(log.lease_until, { => try weight_of(log.run) })?
+    let weight = insist(log.lease_until, { => try Store.weight_of(log.run) })?
     let more = std.num.min(weight, BYTES_IN_RUNS).saturating_sub(log.held)
     if !desk.memory.try_acquire(more) { return false }
     log.held += more
@@ -98,11 +98,11 @@ fn RunLog.has_room_for(mut log: RunLog, heard: [agent.Message], desk: Desk) -> b
 }
 
 /// Answers the worker, unless there is no room for the answer. Then the run has to wait, and hears it later.
-fn RunLog.tell(mut log: RunLog, ask: Ask, desk: Desk) -> Option<Told> needs { sql.Db, Hub, std.sys.Clock, Log, agent.models.Embeddings } fails { sql.Error } {
+fn RunLog.tell(mut log: RunLog, ask: Ask, desk: Desk) -> Option<Told> needs { Store, Hub, std.sys.Clock, Log, agent.models.Embeddings } fails { sql.Error } {
     if ask is .ChangeState { changes } { return .Some(log.change_state(changes)?) }
     if ask is .Decide { step, proposals } { return .Some(log.decide(step, proposals)?) }
     if !(ask is .Heard) { return .Some(insist(log.lease_until, { => try serve_ask(ask, log.owner) })?) }
-    let heard = insist(log.lease_until, { => try said_in(log.run) })?
+    let heard = insist(log.lease_until, { => try Store.said_in(log.run) })?
     let messages: Vec<agent.Message> = []
     log.waiting.clear()
     for s in heard { log.waiting.push(s.n); messages.push(body_as<agent.Message>(s.body)?) }
@@ -112,7 +112,7 @@ fn RunLog.tell(mut log: RunLog, ask: Ask, desk: Desk) -> Option<Told> needs { sq
 
 /// Takes changes to what the user's page shows, and tells the page. If another instance has the run
 /// now, the worker will find out the next time it does something.
-fn RunLog.change_state(mut log: RunLog, changes: str) -> Told needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+fn RunLog.change_state(mut log: RunLog, changes: str) -> Told needs { Store, Hub, std.sys.Clock } fails { sql.Error } {
     let wanted = std.json.Value.parse(changes) ?? std.json.Value.Null
     if !wanted.is_object() { return Told { problem: "The changes have to be a JSON object." } }
     let state = merged(std.json.Value.parse(log.state) ?? std.json.Value.Null, wanted).encode()
@@ -123,9 +123,9 @@ fn RunLog.change_state(mut log: RunLog, changes: str) -> Told needs { sql.Db, Hu
 }
 
 /// False if the run has to go on, because the user has said something more.
-fn RunLog.finish(mut log: RunLog, status: str, error: str) -> bool needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+fn RunLog.finish(mut log: RunLog, status: str, error: str) -> bool needs { Store, Hub, std.sys.Clock } fails { sql.Error } {
     let event = Saved { seq: log.seq + 1, before: log.seq, kind: "run.finished", body: std.json.encode(FinishedBody { status: status.clone(), error: error.clone() }) }
-    let closing = insist(log.lease_until, { => try close_run(log.run, log.epoch, status, event) })?
+    let closing = insist(log.lease_until, { => try Store.close_run(log.run, log.epoch, status, event) })?
     match closing { .Closed => Hub.saved(log.run, event, true), .Lost => Hub.moved(log.run), .Unread => {} }
     !(closing is .Unread)
 }
@@ -141,20 +141,20 @@ fn in_step(step: str, kind: str, body: str) -> (str, str) {
 }
 
 /// Saves the pictures an agent made. Returns the message without them, as it is saved itself.
-fn RunLog.save_pictures(log: RunLog, m: agent.Message) -> agent.Message needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+fn RunLog.save_pictures(log: RunLog, m: agent.Message) -> agent.Message needs { Store, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(m.role is .assistant) { return without_contents(m) }
     let parts: Vec<agent.Part> = []
     for p in m.parts {
         parts.push(if p is .File { name, media_type, data, .. } {
             let whole: agent.Part = .File { id: new_id()?, name: name.clone(), media_type: media_type.clone(), data: data.clone() }
-            insist(log.lease_until, { => try add_file(log.trace.session, whole, !agent.is_drawn_by_hand(m)) })?
+            insist(log.lease_until, { => try Store.add_file(log.trace.session, whole, !agent.is_drawn_by_hand(m)) })?
             whole
         } else { p.clone() })
     }
     without_contents(agent.Message { role: m.role, parts })
 }
 
-fn RunLog.record(mut log: RunLog, step: str, event: agent.Event, at: u64) -> bool needs { sql.Db, Hub, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+fn RunLog.record(mut log: RunLog, step: str, event: agent.Event, at: u64) -> bool needs { Store, Hub, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if event is .ToolFinished { id, content, .. } && log.approvals.has_refused(step, id) { log.trace.end_tool(step, id, "", content, at) }
     log.trace.saw(step, event, at)
     match event {
@@ -218,7 +218,7 @@ fn take_lines(mut input: std.bytes.Bytes) -> Option<str> {
 
 /// Follows the worker until its output ends or it has to be stopped.
 fn follow(mut child: std.sys.PipeChild, mut log: RunLog, desk: Desk) -> Ending
-    needs { sql.Db, Hub, std.sys.Process, std.sys.Clock, std.sys.Random, Log, agent.models.Embeddings } fails { sql.Error }
+    needs { Store, Hub, std.sys.Process, std.sys.Clock, std.sys.Random, Log, agent.models.Embeddings } fails { sql.Error }
 {
     let renewed = now_ms()
     let give_back_at: Option<u64> = .None
@@ -253,7 +253,7 @@ fn follow(mut child: std.sys.PipeChild, mut log: RunLog, desk: Desk) -> Ending
             desk.handle.wake()
         }
         if now - renewed >= RENEW_EVERY_MS || Hub.hurried(log.run) {
-            let cancelled = insist(log.lease_until, { => try renew(log.run, log.epoch) })?
+            let cancelled = insist(log.lease_until, { => try Store.renew(log.run, log.epoch) })?
             if cancelled is .None { return .LostToAnother }
             if cancelled == .Some(true) { return .Cancelled }
             renewed = now
@@ -280,7 +280,7 @@ fn hand_over(mut child: std.sys.PipeChild, move job: str) -> bool needs { std.sy
     given.is_ok()
 }
 
-fn supervise(move job: str, mut log: RunLog, desk: Desk) -> Ending needs { sql.Db, Hub, std.sys.Process, std.sys.Clock, std.sys.Random, Log, agent.models.Embeddings } fails { sql.Error } {
+fn supervise(move job: str, mut log: RunLog, desk: Desk) -> Ending needs { Store, Hub, std.sys.Process, std.sys.Clock, std.sys.Random, Log, agent.models.Embeddings } fails { sql.Error } {
     let command = std.sys.command(desk.program)
     std.sys.arg(mut command, "worker")
     command.stderr = .Inherit
@@ -301,25 +301,28 @@ fn supervise(move job: str, mut log: RunLog, desk: Desk) -> Ending needs { sql.D
 }
 
 /// `held` is what the run has taken of the desk's memory, which may grow.
-fn run_one(run: str, desk: Desk, mut held: u64) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random, Log, agent.models.Embeddings } fails { sql.Error } {
+fn run_one(run: str, desk: Desk, mut held: u64) needs { Store, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random, Log, agent.models.Embeddings } fails { sql.Error } {
     let lease_until = now_ms() + LEASE_MS
-    let .Some(claimed) = (claim(run) catch { sql.Error.Busy => claim(run)?, _ => ? }) else { return }
-    insist(lease_until, { => try woke_up(run, claimed.epoch) })?
-    let events = insist(lease_until, { => try events_after(run, 0) })?
+    let .Some(taken) = (Store.claim(run) catch { sql.Error.Busy => Store.claim(run)?, _ => ? }) else { return }
+    let claimed = taken.claim.clone()
+    insist(lease_until, { => try Store.woke_up(run, claimed.epoch) })?
+    let events = insist(lease_until, { => try Store.events_after(run, 0) })?
     let ids = otel.IdGenerator.from_random() catch { std.os.Errno { .. } => otel.IdGenerator.seeded(wall_ns()) }
-    let log = RunLog { run: run.clone(), owner: claimed.owner.clone(), epoch: claimed.epoch, held, seq: if events.is_empty() { 0 } else { events[events.len() - 1].seq }, began: now_ms(), lease_until, trace: RunTrace.begin(run, claimed, if desk.traces_content { questions_in(events) } else { .None }, move ids, wall_ns()), state: state_in(events, brought_by(claimed).state), approvals: Waiting { asked: approvals_in(events), allowed: insist(lease_until, { => try allowed_in(claimed.session, claimed.agent) })?, nobody_to_ask: brought_by(claimed).nobody_to_ask } }
-    let done = try run_claimed(run, claimed, mut log, desk)
+    let log = RunLog { run: run.clone(), owner: claimed.owner.clone(), epoch: claimed.epoch, held, seq: if events.is_empty() { 0 } else { events[events.len() - 1].seq }, began: now_ms(), lease_until, trace: RunTrace.begin(run, claimed, if desk.traces_content { questions_in(events) } else { .None }, move ids, wall_ns()), state: state_in(events, brought_by(claimed).state), approvals: Waiting { asked: approvals_in(events), allowed: insist(lease_until, { => try Store.allowed_in(claimed.session, claimed.agent) })?, nobody_to_ask: brought_by(claimed).nobody_to_ask } }
+    let done = try run_claimed(run, taken, mut log, desk)
     held = log.held
     done?
 }
 
-fn run_claimed(run: str, claimed: Claim, mut log: RunLog, desk: Desk) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random, Log, agent.models.Embeddings } fails { sql.Error } {
+fn run_claimed(run: str, taken: Taken, mut log: RunLog, desk: Desk) needs { Store, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random, Log, agent.models.Embeddings } fails { sql.Error } {
+    let claimed = taken.claim.clone()
+    if taken.first is .Some(e) { Hub.saved(run, e, true) }
     if claimed.cancel || claimed.takeovers > desk.limits.takeovers {
         if claimed.agent == READER { shelve(claimed.session, claimed.owner, "", "failed")?; return }
         let _ = if claimed.cancel { log.finish("cancelled", "")? } else { log.finish("failed", "The run was interrupted too many times.")? }
         return
     }
-    if !log.save(if claimed.epoch == 1 { "run.started" } else { "turn.restarted" }, "{}")? { return }
+    if taken.first.is_none() && !log.save(if claimed.epoch == 1 { "run.started" } else { "turn.restarted" }, "{}")? { return }
     desk.handle.wake()
     // The worker has to know them even if it wouldn't ask again.
     if log.approvals.has_open() && !log.take_answers()? { return }
@@ -330,7 +333,7 @@ fn run_claimed(run: str, claimed: Claim, mut log: RunLog, desk: Desk) needs { sq
             repairs += 1
             if !log.repair(ending)? { ending = .LostToAnother; break }
         } else if ending is .Completed && claimed.agent == READER {
-            let read = progress(insist(log.lease_until, { => try events_after(run, 0) })?)?.added
+            let read = progress(insist(log.lease_until, { => try Store.events_after(run, 0) })?)?.added
             let text = ""
             for m in read { if m.role is .assistant { text.push(m.shown_text()) } }
             shelve(claimed.session, claimed.owner, text, if agent.turns_in(read) < READER_TURNS { "ready" } else { "partly" })?
@@ -349,8 +352,8 @@ fn run_claimed(run: str, claimed: Claim, mut log: RunLog, desk: Desk) needs { sq
         .Failed { why, .. } | .Crashed { why } => { let _ = log.finish("failed", why)? }
         .Stuck { .. } => { let _ = log.finish("failed", "Its tools kept taking too long.")? }
         .Cancelled => { let _ = log.finish("cancelled", "")? }
-        .LostToAnother => if run_exists(run)? { Hub.moved(run) } else { Hub.gone(run) }
-        .GivenBack => { let _ = log.flush()?; give_back(run, claimed.epoch)?; Hub.moved(run) }
+        .LostToAnother => if Store.run_exists(run)? { Hub.moved(run) } else { Hub.gone(run) }
+        .GivenBack => { let _ = log.flush()?; Store.give_back(run, claimed.epoch)?; Hub.moved(run) }
     }
 }
 
@@ -378,11 +381,11 @@ pub const READER_TURNS: u64 = 6
 fn brought_by(claimed: Claim) -> Brought { std.json.decode<Brought>(claimed.brought) ?? Brought {} }
 
 /// All that a worker needs to go on with the run from where it is, as one line of JSON.
-fn job_for(run: str, claimed: Claim, lease_until: u64) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn job_for(run: str, claimed: Claim, lease_until: u64) -> str needs { Store, std.sys.Clock } fails { sql.Error } {
     insist(lease_until, { => try {
         let names: Vec<str> = []
-        for d in documents_of(claimed.owner)? { if d.status == "ready" || d.status == "partly" { names.push(d.name.clone()) } }
-        let events = events_after(run, 0)?
+        for d in Store.documents_of(claimed.owner)? { if d.status == "ready" || d.status == "partly" { names.push(d.name.clone()) } }
+        let events = Store.events_after(run, 0)?
         let so_far = progress(events)?
         let brought = brought_by(claimed)
         brought.state = state_in(events, brought.state)
@@ -390,7 +393,7 @@ fn job_for(run: str, claimed: Claim, lease_until: u64) -> str needs { sql.Db, st
         for i in 0..so_far.steps.len() { if so_far.steps[i].result is .None { so_far.steps[i].added = with_files(so_far.steps[i].added)? } }
         std.json.encode(Job {
             agent: claimed.agent.clone()
-            caller: Caller { id: claimed.owner.clone(), email: claimed.owner_email.clone(), facts: facts_of(claimed.owner)?, documents: names, brought }
+            caller: Caller { id: claimed.owner.clone(), email: claimed.owner_email.clone(), facts: Store.facts_of(claimed.owner)?, documents: names, brought }
             history: with_files(history(claimed.session, run)?)?
             progress: so_far
         })
@@ -399,7 +402,7 @@ fn job_for(run: str, claimed: Claim, lease_until: u64) -> str needs { sql.Db, st
 
 /// After a worker died in the middle of tool calls, answers them with an error, so that a new worker
 /// can go on from there. False if another instance has the run now.
-fn RunLog.repair(mut log: RunLog, ending: Ending) -> bool needs { sql.Db, Hub, Log, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+fn RunLog.repair(mut log: RunLog, ending: Ending) -> bool needs { Store, Hub, Log, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let blamed = log.open.clone()
     for c in blamed {
         if ending is .Stuck { why: id } && c.id != id { continue }
@@ -421,18 +424,18 @@ const HEAVY_BYTES: u64 = 1000000
 
 /// Leaves the run queued if other runs take up the memory it needs. [[keep_house]] tries
 /// again, or another instance does.
-fn run_if_light_enough(run: str, desk: Desk) needs { sql.Db, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random, Log, agent.models.Embeddings } fails { sql.Error } {
-    let held = std.num.min(weight_of(run)?, BYTES_IN_RUNS)
+fn run_if_light_enough(run: str, desk: Desk) needs { Store, Hub, Traces, std.sys.Process, std.sys.Clock, std.sys.Random, Log, agent.models.Embeddings } fails { sql.Error } {
+    let held = std.num.min(Store.weight_of(run)?, BYTES_IN_RUNS)
     if !desk.memory.try_acquire(held) { return }
     let done = try run_one(run, desk, mut held)
     desk.memory.release(held)
-    if held >= HEAVY_BYTES && !desk.handle.is_stopping() { for next in claimable(desk.limits.active_runs)? { let _ = desk.jobs.try_send(next.clone()) } }
+    if held >= HEAVY_BYTES && !desk.handle.is_stopping() { for next in Store.claimable(desk.limits.active_runs)? { let _ = desk.jobs.try_send(next.clone()) } }
     done?
 }
 
 /// Runs queued agents until the job channel closes.
 fn run_queued(desk: Desk)
-    needs { sql.Db, Hub, Traces, agent.models.Embeddings, std.sys.Process, std.sys.Clock, Log, std.sys.Random }
+    needs { Store, Hub, Traces, agent.models.Embeddings, std.sys.Process, std.sys.Clock, Log, std.sys.Random }
 {
     while (try desk.jobs.recv()) is .Ok(run) {
         if desk.handle.is_stopping() { continue }
@@ -465,7 +468,7 @@ const LEARN_AFTER_FAILURE_TICKS: u64 = 120
 /// Finds what documents' passages mean until the job channel closes, apart from everything else since
 /// the model may be slow. Two instances may both do the same passages, which only costs time.
 fn learn_meanings(jobs: std.sync.Channel<str>)
-    needs { sql.Db, agent.models.Embeddings, std.sys.Clock, Log }
+    needs { Store, agent.models.Embeddings, std.sys.Clock, Log }
 {
     let wait: u64 = 0
     while !jobs.is_closed() {
@@ -483,28 +486,28 @@ fn learn_meanings(jobs: std.sync.Channel<str>)
 
 /// Finds runs that wait for an instance, and feeds viewers of runs that other instances have.
 fn keep_house(desk: Desk)
-    needs { sql.Db, Hub, std.sys.Clock, Log }
+    needs { Store, Hub, std.sys.Clock, Log }
 {
     let tick: u64 = 0
     while !desk.jobs.is_closed() {
         let done: Result<(), sql.Error> = try {
             for l in Hub.lagging() {
-                for e in events_after(l.run, l.cursor)? { Hub.saved(l.run, e, false) }
+                for e in Store.events_after(l.run, l.cursor)? { Hub.saved(l.run, e, false) }
             }
             if tick % 10 == 0 && desk.jobs.len() == 0 && !desk.handle.is_stopping() {
-                for run in claimable(desk.limits.active_runs)? { let _ = desk.jobs.try_send(run.clone()) }
+                for run in Store.claimable(desk.limits.active_runs)? { let _ = desk.jobs.try_send(run.clone()) }
             }
         }
         if done is .Err(e) { Log.write(LogEntry { severity: .Error, message: "housekeeping: database error: $e" }) }
         if tick % 30 == 29 {
             Hub.ping()
-            let checked: Result<(), sql.Error> = try { for l in Hub.lagging() { if !run_exists(l.run)? { Hub.gone(l.run) } } }
+            let checked: Result<(), sql.Error> = try { for l in Hub.lagging() { if !Store.run_exists(l.run)? { Hub.gone(l.run) } } }
             if checked is .Err(e) { Log.write(LogEntry { severity: .Error, message: "housekeeping: database error: $e" }) }
         }
         if tick % FORGET_EVERY_TICKS == 0 {
             let forgotten: Result<(), sql.Error> = try {
-                let _ = forget_older_than(1, BRIEF)?
-                if desk.limits.keep_days > 0 { let _ = forget_older_than(desk.limits.keep_days)? }
+                let _ = Store.forget_older_than(1, BRIEF)?
+                if desk.limits.keep_days > 0 { let _ = Store.forget_older_than(desk.limits.keep_days, "")? }
             }
             if forgotten is .Err(e) { Log.write(LogEntry { severity: .Error, message: "deleting old conversations: database error: $e" }) }
         }

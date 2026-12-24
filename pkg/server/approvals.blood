@@ -74,17 +74,12 @@ fn still_open(all: Vec<Approval>) -> Vec<OpenApproval> {
 @derive(std.Eq, std.Show)
 enum Answered { Taken, NotOpen, Misfit { why: str } }
 
-/// What a run in `r` waited for doesn't matter any more.
-const WOKEN: str = "woken AS (UPDATE events SET kind = 'run.continued' WHERE run IN (SELECT id FROM r WHERE status = 'queued') AND kind = 'run.waiting')"
-/// A run in `r` goes on once everything it waits for has been answered. Until then, the event says what is left.
-const ANSWERED: str = "answered AS (UPDATE events SET kind = CASE WHEN r.status = 'queued' THEN 'run.continued' ELSE kind END, body = CASE WHEN r.status = 'queued' THEN events.body ELSE json_build_object('approvals', (SELECT coalesce(json_agg(a), '[]'::json) FROM json_array_elements(events.body::json->'approvals') AS a WHERE a->>'approval' NOT IN (SELECT d->>'approval' FROM json_array_elements(?::json) AS d)))::text END FROM r WHERE run = r.id AND kind = 'run.waiting')"
-
 /// Whether the question is about any use of a tool, and not about this one.
 fn OpenApproval.is_about_the_tool(o: OpenApproval) -> bool { !o.name.is_empty() && o.what.is_empty() && o.form.is_empty() }
 
 /// Takes a person's answers to some of what the run asked. All of them are taken, or none.
-fn answer_approvals(run: str, owner: str, answers: Vec<Answer>) -> Answered needs { sql.Db } fails { sql.Error } {
-    if answers.is_empty() || status_of(run, owner)? is .None { return .NotOpen }
+fn answer_approvals(run: str, owner: str, answers: Vec<Answer>) -> Answered needs { Store } fails { sql.Error } {
+    if answers.is_empty() || Store.status_of(run, owner)? is .None { return .NotOpen }
     let open = left_open(run)?
     let all: Vec<Answer> = []
     let tools: Vec<str> = []
@@ -100,14 +95,10 @@ fn answer_approvals(run: str, owner: str, answers: Vec<Answer>) -> Answered need
     for o in open {
         if tools.contains(o.name) && o.is_about_the_tool() && !all.any({ a => a.approval == o.approval }) { all.push(Answer { approval: o.approval, approved: true }) }
     }
-    let n = sql.int(all.len().to_i64())
-    let taken = if in_file() { try answer_in_file(run, owner, all, tools) } else { try sql.scalar_opt<str>(
-        "WITH r AS (UPDATE runs SET answers = answers + ?, status = CASE WHEN status = 'waiting' AND answers + ? >= wake_at THEN 'queued' ELSE status END FROM sessions s WHERE runs.id = ? AND s.id = runs.session AND s.owner = ? AND status IN ('queued', 'running', 'waiting') RETURNING runs.id, runs.status, runs.session, runs.agent), added AS (INSERT INTO decisions(run, about, body) SELECT r.id, (d->>'approval')::bigint, d::text FROM r, json_array_elements(?::json) AS d), known AS (INSERT INTO allowed(session, agent, tool) SELECT DISTINCT r.session, r.agent, t FROM r, json_array_elements_text(?::json) AS t ON CONFLICT DO NOTHING), $ANSWERED SELECT status FROM r",
-        [n.clone(), n, sql.text(run), sql.text(owner), sql.text(std.json.encode(all)), sql.text(std.json.encode(tools)), sql.text(std.json.encode(all))],
-    ) }
+    let taken = try Store.take_answers(run, owner, all, tools)
     match taken {
-        .Ok(.Some(_)) => .Taken
-        .Ok(.None) => .NotOpen
+        .Ok(true) => .Taken
+        .Ok(false) => .NotOpen
         // Somebody else has answered one of them.
         .Err(.UniqueViolation) => .NotOpen
         .Err(e) => fail e
@@ -115,44 +106,17 @@ fn answer_approvals(run: str, owner: str, answers: Vec<Answer>) -> Answered need
 }
 
 /// What the run has asked and nobody has answered yet.
-fn left_open(run: str) -> Vec<OpenApproval> needs { sql.Db } fails { sql.Error } {
-    let open = still_open(approvals_in(events_after(run, 0)?))
+fn left_open(run: str) -> Vec<OpenApproval> needs { Store } fails { sql.Error } {
+    let open = still_open(approvals_in(Store.events_after(run, 0)?))
     if open.is_empty() { return open }
-    let answers = answers_to(run)?
+    let answers = Store.answers_to(run)?
     open.retain({ o => !answers.any({ a => a.approval == o.approval }) })
     open
-}
-
-fn answers_to(run: str) -> Vec<Answer> needs { sql.Db } fails { sql.Error } {
-    let all: Vec<Answer> = []
-    for b in sql.query_as<Body>("SELECT body FROM decisions WHERE run = ? ORDER BY about", [sql.text(run)])? { all.push(body_as<Answer>(b.body)?) }
-    all
-}
-
-/// The tools that the agent may use in this conversation without asking again.
-fn allowed_in(session: str, agent: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    let tools: Vec<str> = []
-    for b in sql.query_as<Body>("SELECT tool AS body FROM allowed WHERE session = ? AND agent = ?", [sql.text(session), sql.text(agent)])? { tools.push(b.body.clone()) }
-    tools
 }
 
 /// The user's messages that the agent hasn't read: how many there are, and the number of the latest.
 @derive(sql.Row, std.Copy)
 struct Unread { count: i64 = 0, latest: i64 = 0 }
-
-fn unread_in(run: str) -> Unread needs { sql.Db } fails { sql.Error } {
-    sql.query_as<Unread>("SELECT count(*) AS count, coalesce(max(n), 0) AS latest FROM said WHERE run = ?", [sql.text(run)])?.get_cloned(0) ?? Unread {}
-}
-
-/// Puts the run aside until `open` more answers have come. False if something has come already.
-/// `seen` is how many answers the supervisor knows of, and `unread` how many messages.
-fn park(run: str, epoch: i64, seen: u64, unread: i64, open: u64, event: Saved) -> bool needs { sql.Db } fails { sql.Error } {
-    let parked = if in_file() { park_in_file(run, epoch, seen, unread, open, event)? } else { sql.exec(
-        "WITH r AS (UPDATE runs SET status = 'waiting', wake_at = answers + ? WHERE id = ? AND epoch = ? AND status = 'running' AND unread = ? AND NOT cancel AND answers = ? RETURNING id) INSERT INTO events(run, seq, kind, body) SELECT id, ?, ?, ? FROM r",
-        [sql.int(open.to_i64()), sql.text(run), sql.int(epoch), sql.int(unread), sql.int(seen.to_i64()), sql.int(event.seq), sql.text(event.kind), sql.text(event.body)],
-    )? == 1 }
-    parked || sql.scalar<i64>("SELECT count(*) FROM events WHERE run = ? AND seq = ? AND kind IN ('run.waiting', 'run.continued')", [sql.text(run), sql.int(event.seq)])? == 1
-}
 
 /// What the supervisor knows about a run's approvals, and about what else is going on in it.
 /// `seen` is how many answers it has read, and `unread` how many messages wait for the agent.
@@ -203,14 +167,14 @@ fn Waiting.is_idle(w: Waiting, now: u64) -> bool {
 fn Waiting.has_refused(w: Waiting, step: str, id: str) -> bool { w.asked.any({ a => a.step == step && a.about.id == id && a.decision is .Some(d) && !d.is_approved() }) }
 
 /// Answers a worker with the decisions there are so far. It asks again until none is missing.
-fn RunLog.decide(mut log: RunLog, step: str, proposals: Vec<agent.Proposal>) -> Told needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+fn RunLog.decide(mut log: RunLog, step: str, proposals: Vec<agent.Proposal>) -> Told needs { Store, Hub, std.sys.Clock } fails { sql.Error } {
     let decisions: Vec<agent.Decision> = []
     let asking: Vec<str> = []
     for p in proposals {
         if log.approvals.asked.any({ a => a.step == step && a.about.id == p.id }) { asking.push(p.id.clone()); continue }
         if log.approvals.nobody_to_ask { decisions.push(agent.Decision { id: p.id.clone(), verdict: .nobody_to_ask }); continue }
         if !p.name.is_empty() && p.what.is_empty() && p.form.is_empty() && log.approvals.allowed.contains(p.name) { decisions.push(agent.Decision { id: p.id.clone(), verdict: .approved }); continue }
-        let after = insist(log.lease_until, { => try unread_in(log.run) })?.latest
+        let after = insist(log.lease_until, { => try Store.unread_in(log.run) })?.latest
         let (kind, body) = in_step(step, "approval.asked", std.json.encode(AskedBody { id: p.id.clone(), name: p.name.clone(), args: p.args.clone(), what: p.what.clone(), form: p.form.clone(), after }))
         if !log.flush()? || !log.save(kind, body)? { return Told { problem: "The run is somewhere else now." } }
         make_way(mut log.approvals.asked, step, p)
@@ -225,10 +189,10 @@ fn RunLog.decide(mut log: RunLog, step: str, proposals: Vec<agent.Proposal>) -> 
 
 /// Saves the answers that have come. If the user wrote something else instead, that is the answer to
 /// everything that is still open. False if another instance has the run now.
-fn RunLog.take_answers(mut log: RunLog) -> bool needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+fn RunLog.take_answers(mut log: RunLog) -> bool needs { Store, Hub, std.sys.Clock } fails { sql.Error } {
     // Read before the answers, so that one is never missed that the user gave before they wrote this.
-    let unread = insist(log.lease_until, { => try unread_in(log.run) })?
-    let answers = insist(log.lease_until, { => try answers_to(log.run) })?
+    let unread = insist(log.lease_until, { => try Store.unread_in(log.run) })?
+    let answers = insist(log.lease_until, { => try Store.answers_to(log.run) })?
     log.approvals.seen = answers.len()
     log.approvals.unread = unread.count
     for i in 0..log.approvals.asked.len() {
@@ -252,18 +216,12 @@ fn RunLog.take_answers(mut log: RunLog) -> bool needs { sql.Db, Hub, std.sys.Clo
     true
 }
 
-/// Before a run that waited goes on. An answer that came in the same moment as the run was put aside
-/// can't see the event that says so, which would then send everyone away who looks at the run.
-fn woke_up(run: str, epoch: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("UPDATE events SET kind = 'run.continued' WHERE run = ? AND kind = 'run.waiting' AND EXISTS (SELECT 1 FROM runs WHERE id = ? AND epoch = ? AND status = 'running')", [sql.text(run), sql.text(run), sql.int(epoch)])?
-}
-
 /// Puts the run aside. False if something has come that it can go on with.
-fn RunLog.wait_for_answers(mut log: RunLog) -> bool needs { sql.Db, Hub, std.sys.Clock } fails { sql.Error } {
+fn RunLog.wait_for_answers(mut log: RunLog) -> bool needs { Store, Hub, std.sys.Clock } fails { sql.Error } {
     if !log.flush()? { return false }
     let open = still_open(log.approvals.asked)
     let event = Saved { seq: log.seq + 1, before: log.seq, kind: "run.waiting", body: std.json.encode(WaitingBody { approvals: open.clone() }) }
-    if !insist(log.lease_until, { => try park(log.run, log.epoch, log.approvals.seen, log.approvals.unread, open.len(), event) })? { log.approvals.quiet_since = now_ms(); return false }
+    if !insist(log.lease_until, { => try Store.park(log.run, log.epoch, log.approvals.seen, log.approvals.unread, open.len(), event) })? { log.approvals.quiet_since = now_ms(); return false }
     log.seq += 1
     Hub.saved(log.run, event, true)
     true

@@ -106,7 +106,7 @@ fn Listener.a2a_question(l: Listener) -> str {
 // ---- Answers
 
 /// Wakes the run with the user's answers, which have to settle everything that it waits for.
-fn settle_all(run: str, caller: Caller, answers: Vec<Answer>, jobs: std.sync.Channel<str>) needs { sql.Db } fails { sql.Error, Refused } {
+fn settle_all(run: str, caller: Caller, answers: Vec<Answer>, jobs: std.sync.Channel<str>) needs { Store } fails { sql.Error, Refused } {
     for o in left_open(run)? { if !answers.any({ a => a.approval == o.approval }) { fail Refused { why: "Answer everything that the agent waits for." } } }
     match answer_approvals(run, caller.id, answers)? {
         .NotOpen => fail NOT_OPEN
@@ -119,28 +119,24 @@ fn settle_all(run: str, caller: Caller, answers: Vec<Answer>, jobs: std.sync.Cha
 const NOT_OPEN: Refused = Refused { status: 409, code: "not_open", why: "That isn't waiting for an answer any more.", rpc: UNSUPPORTED }
 
 /// Adds the user's messages to a run. If it waited for approval, this is the answer.
-fn say_all(run: str, caller: Caller, messages: Vec<agent.Message>, jobs: std.sync.Channel<str>) needs { sql.Db } fails { sql.Error, Refused } {
+fn say_all(run: str, caller: Caller, messages: Vec<agent.Message>, jobs: std.sync.Channel<str>) needs { Store } fails { sql.Error, Refused } {
     for m in messages {
-        if !say_in_run(run, caller.id, std.json.encode(m))? { forget_files(m)?; fail NOT_OPEN }
+        if !Store.say_in_run(run, caller.id, std.json.encode(m))? { forget_files(m)?; fail NOT_OPEN }
     }
     let _ = jobs.try_send(run.clone())
 }
 
-fn has_waited(run: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql.scalar<i64>("SELECT count(*) FROM events WHERE run = ? AND kind = 'run.continued'", [sql.text(run)])? > 0
-}
-
-fn waiting_run(session: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    sql.scalar_opt<str>("SELECT id FROM runs WHERE session = ? AND status = 'waiting'", [sql.text(session)])?
+fn has_waited(run: str) -> bool needs { Store } fails { sql.Error } {
+    Store.went_on(run)? > 0
 }
 
 /// The listener as it is after all that has happened in a run that waits, to hear what comes next.
-fn Listener.caught_up(l: Listener, run: str) -> (Listener, i64) needs { sql.Db } fails { sql.Error } {
+fn Listener.caught_up(l: Listener, run: str) -> (Listener, i64) needs { Store } fails { sql.Error } {
     let theirs = l.clone()
     theirs.run = run.clone()
     theirs.began = true
     let seq: i64 = 0
-    for e in events_after(run, 0)? { seq = e.seq; let _ = theirs.frame(e.kind, e.body, false) }
+    for e in Store.events_after(run, 0)? { seq = e.seq; let _ = theirs.frame(e.kind, e.body, false) }
     theirs.went_on()
     theirs.began = false
     (theirs, seq)
@@ -158,7 +154,7 @@ fn approval_in(id: str, before: str) -> Option<i64> {
 /// Goes on with the thread's run: with what its user decided about each interrupt, or with what they
 /// wrote instead.
 fn ag_ui_go_on(viewer: u64, input: std.json.Value, waiting: str, place: Option<Place>, caller: Caller, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
-    needs { sql.Db, Hub } fails { sql.Error, Refused }
+    needs { Store, Hub } fails { sql.Error, Refused }
 {
     if waiting.is_empty() { fail NOT_OPEN }
     let (theirs, seq) = listener.caught_up(waiting)?
@@ -229,7 +225,7 @@ fn can_elicit(version: str, params: std.json.Value) -> bool {
 
 /// The user asks something else instead of answering.
 fn mcp_say(viewer: u64, run: str, message: agent.Message, caller: Caller, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
-    needs { sql.Db, Hub } fails { sql.Error, Refused }
+    needs { Store, Hub } fails { sql.Error, Refused }
 {
     let (theirs, seq) = listener.caught_up(run)?
     say_all(run, caller, [message.clone()], jobs)?
@@ -239,10 +235,10 @@ fn mcp_say(viewer: u64, run: str, message: agent.Message, caller: Caller, jobs: 
 
 /// The client sends its call again, with what its user answered.
 fn mcp_go_on(viewer: u64, params: std.json.Value, caller: Caller, jobs: std.sync.Channel<str>, listener: Listener) -> http.Outcome
-    needs { sql.Db, Hub } fails { sql.Error, Refused }
+    needs { Store, Hub } fails { sql.Error, Refused }
 {
     let run = text_at(params, "requestState")
-    if status_of(run, caller.id)? != .Some("waiting") { fail NOT_OPEN }
+    if Store.status_of(run, caller.id)? != .Some("waiting") { fail NOT_OPEN }
     let responses = if params.get_view("inputResponses") is .Some(r) { r.to_owned() } else { std.json.Value.Null }
     let answers: Vec<Answer> = []
     for o in left_open(run)? {
@@ -251,7 +247,7 @@ fn mcp_go_on(viewer: u64, params: std.json.Value, caller: Caller, jobs: std.sync
         answers.push(Answer { approval: o.approval, approved: text_at(r, "action") == "accept", note: if o.form.is_empty() { text_at(content, "note") } else { "" }, answer: elicited(o, content) })
     }
     let named = listener.clone()
-    named.thread = session_of(run, caller.id)? ?? ""
+    named.thread = Store.session_of(run, caller.id)? ?? ""
     let (theirs, seq) = named.caught_up(run)?
     settle_all(run, caller, answers, jobs)?
     let stream = watch(viewer, run, seq, theirs, "")?
@@ -265,8 +261,8 @@ fn run_and_part(name: str) -> (str, str) {
     (whole[0..dot].clone(), whole[dot..whole.len()].clone())
 }
 
-fn latest_part(run: str) -> str needs { sql.Db } fails { sql.Error } {
-    let seq = sql.scalar<i64>("SELECT coalesce(max(seq), 0) FROM events WHERE run = ? AND kind = 'run.continued'", [sql.text(run)])?
+fn latest_part(run: str) -> str needs { Store } fails { sql.Error } {
+    let seq = Store.went_on(run)?
     if seq == 0 { "" } else { ".$seq" }
 }
 
@@ -293,10 +289,10 @@ fn approvals_sent(input: Vec<std.json.Value>) -> (str, Vec<Answer>) fails { Refu
 
 /// Goes on with a run that waited, in a new response. What the user wrote besides is read after that.
 fn responses_go_on(viewer: u64, run: str, answers: Vec<Answer>, said: Option<Place>, caller: Caller, jobs: std.sync.Channel<str>, listener: Listener, later: bool) -> http.Outcome
-    needs { sql.Db, Hub } fails { sql.Error, Refused }
+    needs { Store, Hub } fails { sql.Error, Refused }
 {
-    if status_of(run, caller.id)? != .Some("waiting") { fail NOT_OPEN }
-    let seq = last_seq(run)?
+    if Store.status_of(run, caller.id)? != .Some("waiting") { fail NOT_OPEN }
+    let seq = Store.last_seq(run)?
     let theirs = listener.clone()
     theirs.run = run.clone()
     theirs.part = ".$seq"

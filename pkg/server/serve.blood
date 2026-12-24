@@ -123,9 +123,9 @@ const STARTUP_ATTEMPTS: u64 = 30
 
 /// Creates missing tables. The database proxy starts at the same time as this server, so the first
 /// attempts may come too early.
-fn prepare() needs { sql.Db, Log, std.sys.Clock } fails { Misconfigured } {
+fn prepare() needs { Store, Log, std.sys.Clock } fails { Misconfigured } {
     for attempt in 1..=STARTUP_ATTEMPTS {
-        let made = try set_up_tables()
+        let made = try Store.set_up_tables()
         if made is .Ok(_) { return }
         if made is .Err(e) { Log.write(LogEntry { severity: .Warning, message: "database not ready (attempt $attempt): $e" }) }
         std.sys.Clock.sleep(std.time.millis(1000))
@@ -147,7 +147,7 @@ pub fn serve(move config: Config) needs { Agents, Log, SignIn, Traces, agent.mod
             let pool_config = sql.pg.PoolConfig { pg: database, max_size: connections, acquire_timeout_ms: 10000, test_on_checkout: true }
             let pool = sql.pg.Pool.open(pool_config) catch { e => fail Misconfigured { why: "database settings: $e" } }
             defer pool.close()
-            provide { sql.pg.Pooled(pool) } { serve_with(config.port, config.limits)? }
+            provide { sql.pg.Pooled(pool) } { serve_with_sql(config.port, config.limits)? }
         }
     }
 }
@@ -158,7 +158,7 @@ const FILE_READERS: u64 = 4
 /// backup, or by the server that this one replaces.
 fn serve_from_file(path: str, port: u16, limits: Limits) -> bool needs { Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     try {
-        provide { sql.sqlite.Open(path, readers: FILE_READERS) } { serve_with(port, limits)? }
+        provide { sql.sqlite.Open(path, readers: FILE_READERS) } { serve_with_sql(port, limits)? }
         true
     } catch {
         Misconfigured { why } => fail Misconfigured { why }
@@ -167,7 +167,22 @@ fn serve_from_file(path: str, port: u16, limits: Limits) -> bool needs { Agents,
     }
 }
 
-fn serve_with(port: u16, limits: Limits) needs { sql.Db, Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+fn serve_with_sql(port: u16, limits: Limits) needs { sql.Db, Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+    let errands: std.sync.Channel<Errand> = std.sync.Channel.new(API_WORKERS)
+    defer errands.close_drain({ move e => e.end() })
+    provide { Store.InSql } {
+        scope {
+            let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..API_WORKERS { crew.push_linear(fork { run_errands(errands) }) }
+            let served = try serve_with(port, limits, errands, sql.Db.dialect())
+            std.sync.Channel.close(errands)
+            std.Vec.drain_with(move crew, { move t => std.tasks.Task.join_ok(move t) })
+            served?
+        }
+    }
+}
+
+fn serve_with(port: u16, limits: Limits, errands: std.sync.Channel<Errand>, speaks: sql.Dialect) needs { Store, Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     let program = std.sys.Process.self_path() catch { _ => fail Misconfigured { why: "the program can't find itself" } }
     let telegram = telegram_from_env(Agents.list())?
     prepare()?
@@ -181,11 +196,9 @@ fn serve_with(port: u16, limits: Limits) needs { sql.Db, Agents, Log, SignIn, Tr
     let (server, handle) = http.BoundServer.bind(address) catch { e => fail Misconfigured { why: "port $port can't be used: ${e.kind.message()}" } }
     let desk = Desk { program, limits, handle: move handle, jobs: std.sync.Channel.new(1024), memory: std.sync.Semaphore.new(BYTES_IN_RUNS), traces_content: setting("TRACES_CONTENT", "no") == "yes" }
     defer desk.release()
-    let errands: std.sync.Channel<Errand> = std.sync.Channel.new(API_WORKERS)
-    defer errands.close_drain({ move e => e.end() })
     Log.write(LogEntry { message: "listening on port $port" })
     provide { Hub.Memory } {
-        provide { Api(desk.jobs, errands, sql.Db.dialect(), Agents.list()), http.SseHub.None } {
+        provide { Api(desk.jobs, errands, speaks, Agents.list()), http.SseHub.None } {
             scope {
                 let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
                 crew.push_linear(fork { keep_house(desk) })
@@ -194,7 +207,7 @@ fn serve_with(port: u16, limits: Limits) needs { sql.Db, Agents, Log, SignIn, Tr
                 crew.push_linear(fork { api.run() })
                 crew.push_linear(fork { if telegram is .Some(t) { hear_telegram(t, desk.jobs) } })
                 crew.push_linear(fork { if telegram is .Some(t) { tell_telegram(t, desk.jobs) } })
-                for i in 0..desk.limits.active_runs + API_WORKERS { crew.push_linear(fork { if i < API_WORKERS { run_errands(errands) } else { run_queued(desk) } }) }
+                for _ in 0..desk.limits.active_runs { crew.push_linear(fork { run_queued(desk) }) }
                 provide { http.WorkerLane.FromPool(api) } {
                     provide { Front(if SignIn.host().foundry is .Some(f) { f.session } else { "" }), http.Ticker.None, http.PipeLane.None } {
                         let ran: Option<()> = try { server.run_on_signals(term)? }
@@ -203,7 +216,6 @@ fn serve_with(port: u16, limits: Limits) needs { sql.Db, Agents, Log, SignIn, Tr
                 }
                 std.sync.Channel.close(desk.jobs)
                 api.close()
-                std.sync.Channel.close(errands)
                 std.Vec.drain_with(move crew, { move t => std.tasks.Task.join_ok(move t) })
                 Traces.send()
             }

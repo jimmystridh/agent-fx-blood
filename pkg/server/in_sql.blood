@@ -1,0 +1,671 @@
+namespace agent.server
+
+// Where Postgres keeps everything, and most of what a file does too. What a file does otherwise is in
+// `in_file.blood`.
+
+const SCHEMA: str = """
+SELECT pg_advisory_xact_lock(7203942);
+CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, owner TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, agent TEXT NOT NULL, owner_email TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued', epoch BIGINT NOT NULL DEFAULT 0, lease_until TIMESTAMPTZ NOT NULL DEFAULT now(), takeovers BIGINT NOT NULL DEFAULT 0,
+  cancel BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS outside TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS session_by_outside_name ON sessions(owner, outside);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS unread BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS brought TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS answers BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS wake_at BIGINT NOT NULL DEFAULT 0;
+DROP INDEX IF EXISTS one_active_run;
+CREATE UNIQUE INDEX IF NOT EXISTS one_unfinished_run ON runs(session) WHERE status IN ('queued', 'running', 'waiting');
+CREATE TABLE IF NOT EXISTS decisions(run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, about BIGINT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run, about));
+CREATE TABLE IF NOT EXISTS allowed(session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, agent TEXT NOT NULL, tool TEXT NOT NULL, PRIMARY KEY(session, agent, tool));
+CREATE INDEX IF NOT EXISTS runs_of_session ON runs(session, created_at);
+CREATE INDEX IF NOT EXISTS waiting_runs ON runs(lease_until) WHERE status IN ('queued', 'running');
+CREATE TABLE IF NOT EXISTS events(run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, seq BIGINT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(run, seq));
+CREATE TABLE IF NOT EXISTS said(n BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, body TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS said_in_run ON said(run, n);
+CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, name TEXT NOT NULL, media_type TEXT NOT NULL, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS files_of_session ON files(session);
+ALTER TABLE files ADD COLUMN IF NOT EXISTS drawn BOOLEAN NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS facts(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, owner TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(owner, body));
+CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'reading', created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS documents_of_owner ON documents(owner);
+CREATE TABLE IF NOT EXISTS passages(document TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, n BIGINT NOT NULL, body TEXT NOT NULL, words TSVECTOR NOT NULL, PRIMARY KEY(document, n));
+CREATE INDEX IF NOT EXISTS words_of_passages ON passages USING GIN(words);
+ALTER TABLE passages ADD COLUMN IF NOT EXISTS meaning BIT(768);
+CREATE INDEX IF NOT EXISTS passages_to_learn ON passages(document, n) WHERE meaning IS NULL;
+CREATE TABLE IF NOT EXISTS response_names(name TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, part TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS telegram(job TEXT PRIMARY KEY, next BIGINT NOT NULL DEFAULT 0, holder TEXT NOT NULL DEFAULT '', until BIGINT NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS telegram_chats(chat TEXT PRIMARY KEY, owner TEXT NOT NULL, agent TEXT NOT NULL, talk BIGINT NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS telegram_runs(run TEXT PRIMARY KEY, chat TEXT NOT NULL, owner TEXT NOT NULL, asked_at BIGINT NOT NULL, told TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS schema_is(version TEXT NOT NULL);
+"""
+
+/// Creates or changes the tables if this program's schema isn't the last one used. The changes lock
+/// whole tables, also when there is nothing to change, and that can stop the runs of an instance
+/// that is still working.
+fn set_up_tables() needs { sql.Db } fails { sql.Error } {
+    if in_file() { sql.exec_script(FILE_SCHEMA)?; return }
+    let known = try sql.scalar_opt<bool>("SELECT version = md5(?) FROM schema_is", [sql.text(SCHEMA)])
+    if known is .Ok(.Some(true)) { return }
+    sql.exec_script(SCHEMA)?
+    let _ = sql.exec("WITH old AS (DELETE FROM schema_is) INSERT INTO schema_is(version) VALUES(md5(?))", [sql.text(SCHEMA)])?
+}
+
+fn create_session(id: str, owner: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if in_file() { let _ = sql.exec("INSERT INTO sessions(id, owner, created_at) VALUES(?, ?, ?)", [sql.text(id), sql.text(owner), sql.int(wall_ms())])?; return }
+    let _ = sql.exec("INSERT INTO sessions(id, owner) VALUES(?, ?)", [sql.text(id), sql.text(owner)])?
+}
+
+/// Queues a run that begins with `messages`, if the session is the caller's and idle.
+fn create_run(id: str, session: str, caller: Caller, agent: str, messages: Vec<agent.Message>) -> Created needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if sql.scalar<i64>("SELECT count(*) FROM runs WHERE status = 'queued'", [])? >= MOST_QUEUED { return .Full }
+    if in_file() {
+        let made = try create_run_in_file(id, session, caller, agent, messages, wall_ms())
+        return match made { .Ok(true) => .Queued, .Ok(false) => .NoSession, .Err(.UniqueViolation) => .Busy, .Err(e) => fail e }
+    }
+    let added = try sql.exec(
+        "WITH r AS (INSERT INTO runs(id, session, agent, owner_email, brought) SELECT ?, id, ?, ?, ? FROM sessions WHERE id = ? AND owner = ? RETURNING id) INSERT INTO events(run, seq, kind, body) SELECT r.id, t.n, 'message', t.body FROM r, json_array_elements_text(?::json) WITH ORDINALITY AS t(body, n)",
+        [sql.text(id), sql.text(agent), sql.text(caller.email), sql.text(std.json.encode(caller.brought)), sql.text(session), sql.text(caller.id), sql.text(encoded(messages))],
+    )
+    match added {
+        .Ok(0) => .NoSession
+        .Ok(_) => .Queued
+        .Err(.UniqueViolation) => .Busy
+        .Err(e) => fail e
+    }
+}
+
+/// Takes a queued run, or one whose instance stopped renewing its lease.
+fn claim(run: str) -> Option<Claim> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if in_file() { return claim_in_file(run, wall_ms())? }
+    let rows = sql.query_as<Claim>(
+        "UPDATE runs r SET status = 'running', epoch = epoch + 1, takeovers = takeovers + CASE WHEN status = 'running' THEN 1 ELSE 0 END, lease_until = now() + ? * interval '1 second' FROM sessions s WHERE r.id = ? AND s.id = r.session AND (status = 'queued' OR (status = 'running' AND lease_until < now())) RETURNING epoch, takeovers, cancel, r.session, agent, s.owner, owner_email, brought",
+        [sql.int(LEASE_SECONDS), sql.text(run)],
+    )?
+    rows.get_cloned(0)
+}
+
+@derive(sql.Row)
+struct RunId { id: str }
+
+fn claimable(limit: u64) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = if in_file() { "${wall_ms()}" } else { "now()" }
+    let rows = sql.query_as<RunId>("SELECT id FROM runs WHERE status = 'queued' OR (status = 'running' AND lease_until < $now) ORDER BY created_at LIMIT ?", [sql.int(limit.to_i64())])?
+    let ids: Vec<str> = []
+    for r in rows { ids.push(r.id.clone()) }
+    ids
+}
+
+/// Whether the run was cancelled, or nothing if another instance has it now.
+fn renew(run: str, epoch: i64) -> Option<bool> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if in_file() { return renew_in_file(run, epoch, wall_ms())? }
+    sql.scalar_opt<bool>(
+        "UPDATE runs SET lease_until = now() + ? * interval '1 second' WHERE id = ? AND epoch = ? AND status = 'running' RETURNING cancel",
+        [sql.int(LEASE_SECONDS), sql.text(run), sql.int(epoch)],
+    )?
+}
+
+fn holds(run: str, epoch: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM runs WHERE id = ? AND epoch = ? AND status = 'running'", [sql.text(run), sql.int(epoch)])? == 1
+}
+
+/// False if another instance has the run now, in which case nothing is written. May be repeated if
+/// it isn't known whether it worked.
+fn append(run: str, epoch: i64, event: Saved) -> bool needs { sql.Db } fails { sql.Error } {
+    let locked = if in_file() { "" } else { "FOR SHARE" }
+    let added = sql.exec(
+        "INSERT INTO events(run, seq, kind, body) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND epoch = ? AND status = 'running' $locked ON CONFLICT (run, seq) DO NOTHING",
+        [sql.int(event.seq), sql.text(event.kind), sql.text(event.body), sql.text(run), sql.int(epoch)],
+    )? == 1
+    added || holds(run, epoch)?
+}
+
+/// What a run in `r` waited for doesn't matter any more.
+const WOKEN: str = "woken AS (UPDATE events SET kind = 'run.continued' WHERE run IN (SELECT id FROM r WHERE status = 'queued') AND kind = 'run.waiting')"
+
+/// Adds the user's message to a run, if it's theirs and still going. One that waits for approval goes on
+/// with that instead.
+fn say_in_run(run: str, owner: str, message: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if in_file() { return say_in_file(run, owner, message)? }
+    sql.exec(
+        "WITH r AS (UPDATE runs SET unread = unread + 1, status = CASE WHEN status = 'waiting' THEN 'queued' ELSE status END FROM sessions s WHERE runs.id = ? AND s.id = runs.session AND s.owner = ? AND status IN ('queued', 'running', 'waiting') AND unread < ? RETURNING runs.id, runs.status), $WOKEN INSERT INTO said(run, body) SELECT id, ? FROM r",
+        [sql.text(run), sql.text(owner), sql.int(MOST_UNREAD), sql.text(message)],
+    )? == 1
+}
+
+fn said_in(run: str) -> Vec<Said> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Said>("SELECT n, body FROM said WHERE run = ? ORDER BY n", [sql.text(run)])?
+}
+
+/// Like [[append]], for a message that was waiting as number `n`. It stops waiting in the same step.
+fn append_said(run: str, epoch: i64, n: i64, event: Saved) -> bool needs { sql.Db } fails { sql.Error } {
+    let added = if in_file() { append_said_in_file(run, epoch, n, event)? } else { sql.exec(
+        "WITH r AS (UPDATE runs SET unread = greatest(unread - 1, 0) WHERE id = ? AND epoch = ? AND status = 'running' AND EXISTS (SELECT 1 FROM said WHERE run = runs.id AND n = ?) RETURNING id), gone AS (DELETE FROM said WHERE n = ? AND run IN (SELECT id FROM r)) INSERT INTO events(run, seq, kind, body) SELECT id, ?, ?, ? FROM r",
+        [sql.text(run), sql.int(epoch), sql.int(n), sql.int(n), sql.int(event.seq), sql.text(event.kind), sql.text(event.body)],
+    )? == 1 }
+    added || (holds(run, epoch)? && last_seq(run)? == event.seq)
+}
+
+/// Forgets what was said in runs that are `done`, with its files.
+const DROPPED: str = "dropped AS (DELETE FROM said WHERE run IN (SELECT id FROM done)), left_over AS (DELETE FROM files f USING said s, runs r WHERE s.run IN (SELECT id FROM done) AND r.id = s.run AND f.session = r.session AND strpos(s.body, f.id) > 0)"
+
+/// Like [[append]], for the run's last event. If the run failed or was stopped, messages that were
+/// still waiting are dropped: the user has them back, to change or send again.
+fn close_run(run: str, epoch: i64, status: str, event: Saved) -> Closing needs { sql.Db } fails { sql.Error } {
+    let closed = if in_file() { close_in_file(run, epoch, status, event)? } else { sql.exec(
+        "WITH done AS (UPDATE runs SET status = ?, unread = 0 WHERE id = ? AND epoch = ? AND status = 'running' AND (unread = 0 OR ? <> 'completed') RETURNING id), $DROPPED INSERT INTO events(run, seq, kind, body) SELECT id, ?, ?, ? FROM done",
+        [sql.text(status), sql.text(run), sql.int(epoch), sql.text(status), sql.int(event.seq), sql.text(event.kind), sql.text(event.body)],
+    )? == 1 }
+    if closed || sql.scalar<i64>("SELECT count(*) FROM events e JOIN runs r ON r.id = e.run WHERE e.run = ? AND e.seq = ? AND e.kind = ? AND r.epoch = ?", [sql.text(run), sql.int(event.seq), sql.text(event.kind), sql.int(epoch)])? == 1 { return .Closed }
+    if holds(run, epoch)? { .Unread } else { .Lost }
+}
+
+fn give_back(run: str, epoch: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE runs SET status = 'queued' WHERE id = ? AND epoch = ? AND status = 'running'", [sql.text(run), sql.int(epoch)])?
+}
+
+fn try_cancel(run: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let last = std.json.encode(FinishedBody { status: "cancelled", error: "" })
+    if in_file() { return cancel_in_file(run, owner, last)? }
+    let ended = sql.exec(
+        "WITH done AS (UPDATE runs SET status = 'cancelled', unread = 0 FROM sessions s WHERE runs.id = ? AND s.id = runs.session AND s.owner = ? AND status IN ('queued', 'waiting') AND agent <> ? RETURNING runs.id), $DROPPED, woken AS (UPDATE events SET kind = 'run.continued' WHERE run IN (SELECT id FROM done) AND kind = 'run.waiting') INSERT INTO events(run, seq, kind, body) SELECT id, (SELECT coalesce(max(seq), 0) + 1 FROM events WHERE run = done.id), 'run.finished', ? FROM done",
+        [sql.text(run), sql.text(owner), sql.text(READER), sql.text(last)],
+    )? == 1
+    if ended { return true }
+    sql.exec("UPDATE runs SET cancel = true FROM sessions s WHERE runs.id = ? AND s.id = runs.session AND s.owner = ? AND status IN ('queued', 'running')", [sql.text(run), sql.text(owner)])? == 1
+}
+
+fn events_after(run: str, seq: i64) -> Vec<Saved> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Saved>("SELECT seq, coalesce(lag(seq) OVER (ORDER BY seq), ?) AS before, kind, body FROM events WHERE run = ? AND seq > ? ORDER BY seq", [sql.int(seq), sql.text(run), sql.int(seq)])?
+}
+
+/// The run's status, if it belongs to `owner`.
+fn status_of(run: str, owner: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT status FROM runs r JOIN sessions s ON s.id = r.session WHERE r.id = ? AND s.owner = ?", [sql.text(run), sql.text(owner)])?
+}
+
+/// The run's session, if it belongs to `owner`.
+fn session_of(run: str, owner: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT s.id FROM runs r JOIN sessions s ON s.id = r.session WHERE r.id = ? AND s.owner = ?", [sql.text(run), sql.text(owner)])?
+}
+
+/// The run's messages that came from a web search.
+fn searched_in(run: str) -> Vec<agent.Message> needs { sql.Db } fails { sql.Error } {
+    let found: Vec<agent.Message> = []
+    for b in sql.query_as<Body>("SELECT body FROM events WHERE run = ? AND kind = 'message' AND body LIKE '%{\"Sources\":{%' ORDER BY seq", [sql.text(run)])? { found.push(body_as<agent.Message>(b.body)?) }
+    found
+}
+
+/// The user's conversation with this ID, or else the one that clients of another protocol know by
+/// `outside`. If there is neither, it's created with the ID `fresh`.
+fn session_known_as(name: str, outside: str, owner: str, fresh: str) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if session_exists(name, owner)? { return name.clone() }
+    let at = if in_file() { "${wall_ms()}" } else { "now()" }
+    let _ = sql.exec("INSERT INTO sessions(id, owner, outside, created_at) VALUES(?, ?, ?, $at) ON CONFLICT (owner, outside) DO NOTHING", [sql.text(fresh), sql.text(owner), sql.text(outside)])?
+    sql.scalar<str>("SELECT id FROM sessions WHERE owner = ? AND outside = ?", [sql.text(owner), sql.text(outside)])?
+}
+
+/// The user's conversation with this ID, or else the one that clients of another protocol know by
+/// `outside`, if there is one.
+fn session_called(name: str, outside: str, owner: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT id FROM sessions WHERE owner = ? AND (id = ? OR outside = ?) LIMIT 1", [sql.text(owner), sql.text(name), sql.text(outside)])?
+}
+
+/// Begins a conversation that clients know by `outside`, with what was said elsewhere as a run that is
+/// over, and with the files of those messages and of `now`. All of it or nothing is saved. Returns the
+/// conversation's ID, which isn't `fresh` if there is one by that name already.
+fn begin_session(fresh: str, outside: str, caller: Caller, agent: str, past_run: str, past: Vec<agent.Message>, now: Vec<agent.Message>) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let files: Vec<KeptFile> = []
+    let short: Vec<agent.Message> = []
+    for m in past { short.push(without_contents(m)) }
+    for m in past { add_files(m, mut files) }
+    for m in now { add_files(m, mut files) }
+    if in_file() { begin_session_in_file(fresh, outside, caller, agent, past_run, past, files, wall_ms())? } else { let _ = sql.exec(
+        "WITH s AS (INSERT INTO sessions(id, owner, outside) VALUES(?, ?, ?) ON CONFLICT (owner, outside) DO NOTHING RETURNING id), r AS (INSERT INTO runs(id, session, agent, owner_email, status) SELECT ?, id, ?, ?, 'completed' FROM s WHERE ? RETURNING id), e AS (INSERT INTO events(run, seq, kind, body) SELECT r.id, t.n, 'message', t.body FROM r, json_array_elements_text(?::json) WITH ORDINALITY AS t(body, n)) INSERT INTO files(id, session, name, media_type, data) SELECT f.id, s.id, f.name, f.media_type, f.data FROM s, json_to_recordset(?::json) AS f(id TEXT, name TEXT, media_type TEXT, data TEXT)",
+        [sql.text(fresh), sql.text(caller.id), sql.text(outside), sql.text(past_run), sql.text(agent), sql.text(caller.email), sql.bool(!past.is_empty()), sql.text(encoded(short)), sql.text(std.json.encode(files))],
+    )? }
+    sql.scalar<str>("SELECT id FROM sessions WHERE owner = ? AND outside = ?", [sql.text(caller.id), sql.text(outside)])?
+}
+
+/// What clients of another protocol call the conversation.
+fn outside_name(session: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT coalesce(outside, '') FROM sessions WHERE id = ?", [sql.text(session)])? ?? ""
+}
+
+/// The calls that the session's latest run left to the program that asked, unless it went on without them.
+fn calls_left(session: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<str> = []
+    for e in sql.query_as<Body>("SELECT ${field_of("e.body", "id")} AS body FROM events e WHERE e.kind = 'tool.left' AND e.run = (SELECT id FROM runs WHERE session = ? AND status = 'completed' ORDER BY created_at DESC, id DESC LIMIT 1) AND e.seq > (SELECT max(m.seq) FROM events m WHERE m.run = e.run AND m.kind = 'message')", [sql.text(session)])? { ids.push(e.body.clone()) }
+    ids
+}
+
+/// The session's latest run, apart from those that came to nothing, since their questions are sent again.
+fn latest_run(session: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT id FROM runs WHERE session = ? AND status NOT IN ('failed', 'cancelled') ORDER BY created_at DESC, id DESC LIMIT 1", [sql.text(session)])?
+}
+
+fn about_run(run: str, owner: str) -> Option<AboutRun> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<AboutRun>("SELECT r.agent AS agent, r.status AS status, ${ms_of("r.created_at")} / 1000 AS at FROM runs r JOIN sessions s ON s.id = r.session WHERE r.id = ? AND s.owner = ?", [sql.text(run), sql.text(owner)])?.get_cloned(0)
+}
+
+fn session_exists(session: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM sessions WHERE id = ? AND owner = ?", [sql.text(session), sql.text(owner)])? == 1
+}
+
+fn active_run(session: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT id FROM runs WHERE session = ? AND status IN ('queued', 'running', 'waiting')", [sql.text(session)])?
+}
+
+/// `drawn` is for pictures that the agent made with code. Models never get those back.
+fn add_file(session: str, file: agent.Part, drawn: bool = false) needs { sql.Db } fails { sql.Error } {
+    if file is .File { id, name, media_type, data } {
+        let _ = sql.exec("INSERT INTO files(id, session, name, media_type, data, drawn) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING", [sql.text(id), sql.text(session), sql.text(name), sql.text(media_type), sql.text(data), sql.bool(drawn)])?
+    }
+}
+
+fn delete_file(id: str) needs { sql.Db } fails { sql.Error } { let _ = sql.exec("DELETE FROM files WHERE id = ?", [sql.text(id)])? }
+
+/// How many bytes of files the session's next run will bring. Like in [[history]], those that never got
+/// an answer don't count.
+fn file_bytes_in(session: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>(
+        "SELECT CAST(coalesce(sum(octet_length(f.data)), 0) AS BIGINT) FROM files f WHERE f.session = ? AND NOT f.drawn AND f.id NOT IN (SELECT u.id FROM files u JOIN runs r ON r.session = u.session JOIN events e ON e.run = r.id WHERE u.session = ? AND r.status IN ('failed', 'cancelled') AND e.kind = 'message' AND e.body LIKE '%' || u.id || '%' AND r.id NOT IN (SELECT a.run FROM events a JOIN runs its ON its.id = a.run WHERE its.session = ? AND a.kind = 'message' AND a.body LIKE '{\"role\":\"assistant\"%'))",
+        [sql.text(session), sql.text(session), sql.text(session)],
+    )?
+}
+
+/// How many bytes of messages a run in the session will bring, and with what `run` itself has done.
+fn text_bytes_in(session: str, run: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT CAST(coalesce(sum(octet_length(e.body)), 0) AS BIGINT) FROM events e JOIN runs r ON r.id = e.run WHERE r.session = ? AND (e.kind = 'message' OR r.id = ?)", [sql.text(session), sql.text(run)])?
+}
+
+/// How many bytes the run's worker will be given.
+fn weight_of(run: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    let .Some(session) = sql.scalar_opt<str>("SELECT session FROM runs WHERE id = ?", [sql.text(run)])? else { return 0 }
+    (file_bytes_in(session)? + text_bytes_in(session, run)?).to_u64()
+}
+
+fn file_of(id: str, owner: str) -> Option<FileData> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<FileData>("SELECT f.name, f.media_type, f.data FROM files f JOIN sessions s ON s.id = f.session WHERE f.id = ? AND s.owner = ?", [sql.text(id), sql.text(owner)])?.get_cloned(0)
+}
+
+/// Queues a run that failed or was stopped once more, if nothing has been asked since. It goes on
+/// from where it was. Returns the ID of its last event.
+fn resume_run(run: str, owner: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if in_file() { return resume_in_file(run, owner)? }
+    sql.scalar_opt<i64>(
+        "WITH again AS (UPDATE runs r SET status = 'queued', cancel = false, takeovers = 0 FROM sessions s WHERE r.id = ? AND s.id = r.session AND s.owner = ? AND r.status IN ('failed', 'cancelled') AND NOT EXISTS (SELECT 1 FROM runs later WHERE later.session = r.session AND later.created_at > r.created_at) RETURNING r.id), undone AS (UPDATE events SET kind = 'run.stopped' WHERE run IN (SELECT id FROM again) AND kind = 'run.finished') SELECT (SELECT max(seq) FROM events WHERE run = again.id) FROM again",
+        [sql.text(run), sql.text(owner)],
+    )?
+}
+
+/// Queues the latest run of a conversation once more, from the beginning of one of its steps: that
+/// step and everything that began or was said after it are forgotten. Steps that had begun before and
+/// were still going on then go on from where they were. Returns the ID of its last event.
+///
+/// The events that follow get higher numbers than the forgotten ones had, for the sake of everyone
+/// who is still looking at the run.
+fn restart_run(run: str, owner: str, step: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if in_file() { return restart_in_file(run, owner, step)? }
+    sql.scalar_opt<i64>(
+        "WITH here AS (SELECT min(seq) FILTER (WHERE kind LIKE 'step.%' AND body::json->>'step' = ?) AS first, max(seq) AS last FROM events WHERE run = ?), again AS (UPDATE runs r SET status = 'queued', cancel = false, takeovers = 0 FROM sessions s, here WHERE here.first IS NOT NULL AND r.id = ? AND s.id = r.session AND s.owner = ? AND r.status IN ('failed', 'cancelled', 'completed') AND NOT EXISTS (SELECT 1 FROM runs later WHERE later.session = r.session AND later.created_at > r.created_at) RETURNING r.id), gone AS (DELETE FROM events e USING again, here WHERE e.run = again.id AND e.seq >= here.first), stopped AS (INSERT INTO events(run, seq, kind, body) SELECT again.id, here.last + 1, 'run.stopped', '{}' FROM again, here) SELECT here.last + 1 FROM again, here",
+        [sql.text(step), sql.text(run), sql.text(run), sql.text(owner)],
+    )?
+}
+
+/// The owner's latest conversations, newest first, each with the message it began with. Those from
+/// AG-UI are left out: its clients have a page of their own, and some begin a new thread each time.
+fn conversations(owner: str) -> Vec<Listed> needs { sql.Db } fails { sql.Error } {
+    if in_file() { return conversations_in_file(owner)? }
+    sql.query_as<Listed>(
+        "SELECT s.id, (extract(epoch FROM r.latest) * 1000)::bigint AS updated_ms, e.body AS question, EXISTS (SELECT 1 FROM runs WHERE session = s.id AND status = 'waiting') AS waiting FROM sessions s JOIN LATERAL (SELECT max(created_at) AS latest, (array_agg(id ORDER BY created_at))[1] AS first FROM runs WHERE session = s.id) r ON r.first IS NOT NULL JOIN events e ON e.run = r.first AND e.seq = 1 WHERE s.owner = ? AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = s.id) AND coalesce(s.outside, '') NOT LIKE 'ag-ui:%' AND coalesce(s.outside, '') NOT LIKE 'openai:%' ORDER BY r.latest DESC LIMIT 100",
+        [sql.text(owner)],
+    )?
+}
+
+fn delete_session(session: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM sessions WHERE id = ? AND owner = ?", [sql.text(session), sql.text(owner)])? == 1
+}
+
+/// Deletes conversations that nobody has written in for `days`, a few at a time: all, or only those
+/// known by a name that begins with `known_as`.
+fn forget_older_than(days: u64, known_as: str = "") -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if in_file() { return forget_older_in_file(wall_ms() - days.to_i64() * 86400000, known_as)? }
+    sql.exec(
+        "DELETE FROM sessions WHERE id IN (SELECT s.id FROM sessions s WHERE starts_with(coalesce(s.outside, ''), ?) AND s.created_at < now() - ? * interval '1 day' AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.session = s.id AND (r.created_at >= now() - ? * interval '1 day' OR r.status IN ('queued', 'running'))) LIMIT 500)",
+        [sql.text(known_as), sql.int(days.to_i64()), sql.int(days.to_i64())],
+    )?.to_u64()
+}
+
+/// The session's runs before the run `before`, or its latest if that is empty: as many as make up
+/// a page, and at least one. Oldest first.
+fn runs_of(session: str, before: str) -> Vec<PastRun> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<PastRun>(
+        "WITH sized AS (SELECT r.id AS id, r.agent AS agent, r.status AS status, r.created_at AS created_at, coalesce((SELECT sum(length(e.body)) FROM events e WHERE e.run = r.id), 0) AS size FROM runs r WHERE r.session = ? AND (CAST(? AS TEXT) = '' OR (r.created_at, r.id) < (SELECT b.created_at, b.id FROM runs b WHERE b.id = ? AND b.session = r.session))), placed AS (SELECT *, sum(size) OVER (ORDER BY created_at DESC, id DESC) - size AS newer, row_number() OVER (ORDER BY created_at, id) > 1 AS has_earlier FROM sized) SELECT id, agent, status, has_earlier FROM placed WHERE newer < ? ORDER BY created_at, id",
+        [sql.text(session), sql.text(before), sql.text(before), sql.int(PAGE_BYTES)],
+    )?
+}
+
+/// Saved events of those of `runs` that have ended. Pieces of text are left out where the whole
+/// message is there, and tools' results where they are repeated for the model.
+fn past_events(runs: Vec<PastRun>) -> Vec<PastEvent> needs { sql.Db } fails { sql.Error } {
+    let all: Vec<PastEvent> = []
+    for r in runs {
+        if !r.is_quiet() { continue }
+        let events = sql.query_as<PastEvent>("SELECT run, seq, kind, body FROM events WHERE run = ? AND NOT (kind = 'text.delta' AND ? = 'completed') AND NOT (kind = 'message' AND body LIKE '{\"role\":\"tool\"%') AND NOT (kind = 'step.message' AND body LIKE '{\"step\":%,\"data\":{\"role\":\"tool\"%') ORDER BY seq", [sql.text(r.id), sql.text(r.status)])?
+        for e in events { all.push(e.clone()) }
+    }
+    all
+}
+
+fn last_seq(run: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT coalesce(max(seq), 0) FROM events WHERE run = ?", [sql.text(run)])?
+}
+
+fn run_exists(run: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM runs WHERE id = ?", [sql.text(run)])? == 1
+}
+
+fn facts_of(owner: str) -> Vec<Fact> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Fact>("SELECT id, body AS text FROM facts WHERE owner = ? ORDER BY id", [sql.text(owner)])?
+}
+
+/// Whether it's kept now. A fact that is there already stays as it is.
+fn keep_fact(owner: str, fact: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO facts(owner, body) SELECT ?, ? WHERE (SELECT count(*) FROM facts WHERE owner = ?) < ? ON CONFLICT (owner, body) DO NOTHING", [sql.text(owner), sql.text(fact), sql.text(owner), sql.int(MOST_FACTS)])?
+    sql.scalar<i64>("SELECT count(*) FROM facts WHERE owner = ? AND body = ?", [sql.text(owner), sql.text(fact)])? == 1
+}
+
+/// Forgets the user's fact number `id` if those are its words: that is what they approved.
+fn forget_said_fact(owner: str, id: i64, words: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM facts WHERE owner = ? AND id = ? AND lower(trim(body)) = lower(trim(?))", [sql.text(owner), sql.int(id), sql.text(words)])? == 1
+}
+
+fn forget_fact(owner: str, id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM facts WHERE owner = ? AND id = ?", [sql.text(owner), sql.int(id)])? == 1
+}
+
+fn documents_of(owner: str) -> Vec<Document> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Document>("SELECT id, name, status, ${ms_of("created_at")} AS added_ms FROM documents WHERE owner = ? ORDER BY created_at DESC, id", [sql.text(owner)])?
+}
+
+/// Adds an empty document, unless the user has too many. One with the same name stays until this one
+/// can be searched. See [[mark_document]].
+fn add_document(id: str, owner: str, name: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = if in_file() { "${wall_ms()}" } else { "now()" }
+    sql.exec("INSERT INTO documents(id, owner, name, created_at) SELECT ?, ?, ?, $at WHERE (SELECT count(*) FROM documents WHERE owner = ? AND name <> ?) < ?", [sql.text(id), sql.text(owner), sql.text(name), sql.text(owner), sql.text(name), sql.int(MOST_DOCUMENTS)])? == 1
+}
+
+fn delete_document(id: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let there = sql.exec("DELETE FROM documents WHERE id = ? AND owner = ?", [sql.text(id), sql.text(owner)])? == 1
+    if there { let _ = delete_session(id, owner)? }
+    there
+}
+
+/// Of documents with the same name, only the latest that can be searched is kept, and the latest that failed.
+fn mark_document(id: str, status: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE documents SET status = ? WHERE id = ?", [sql.text(status), sql.text(id)])?
+    if in_file() { drop_old_copies_in_file(id)?; return }
+    let _ = sql.exec(
+        "WITH old AS (DELETE FROM documents o USING documents me, documents n WHERE me.id = ? AND o.owner = me.owner AND o.name = me.name AND n.owner = me.owner AND n.name = me.name AND (o.created_at, o.id) < (n.created_at, n.id) AND (n.status IN ('ready', 'partly') OR (n.status = 'failed' AND o.status = 'failed')) RETURNING o.id) DELETE FROM sessions WHERE id IN (SELECT id FROM old)",
+        [sql.text(id)],
+    )?
+}
+
+/// Replaces the document's passages. Words are indexed by their Swedish and their English stems.
+fn index_document(id: str, text: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    let found = passages(text)
+    let _ = sql.exec("DELETE FROM passages WHERE document = ?", [sql.text(id)])?
+    let at: u64 = 0
+    while at < found.len() {
+        let next = std.num.min(at + if in_file() { INDEXED_AT_ONCE_IN_FILE } else { INDEXED_AT_ONCE }, found.len())
+        if in_file() { index_in_file(id, at.to_i64(), found.slice(at, next))?; at = next; continue }
+        let _ = sql.exec(
+            "INSERT INTO passages(document, n, body, words) SELECT d.id, t.n + ?, t.body, to_tsvector('swedish', d.name || ' ' || t.body) || to_tsvector('english', d.name || ' ' || t.body) FROM documents d, json_array_elements_text(?::json) WITH ORDINALITY AS t(body, n) WHERE d.id = ?",
+            [sql.int(at.to_i64()), sql.text(std.json.encode(found.slice(at, next))), sql.text(id)],
+        )?
+        at = next
+    }
+    found.len()
+}
+
+fn keep_meaning(p: Unlearned, bits: str) needs { sql.Db } fails { sql.Error } {
+    let as_bits = if in_file() { "?" } else { "?::text::bit(768)" }
+    let _ = sql.exec("UPDATE passages SET meaning = $as_bits WHERE document = ? AND n = ? AND body = ?", [sql.text(bits), sql.text(p.document), sql.int(p.n), sql.text(p.body)])?
+}
+
+/// The passages that match most of the words or come closest to the meaning, best first. A place in
+/// either order counts the same, since the two measures can't be compared.
+///
+/// Words that say nothing are left out. Long words also match by their beginning, since stemming
+/// misses many Swedish forms: `hotell` and `hotellet` have different stems.
+fn search_passages(owner: str, words: str, meaning: str) -> Vec<Passage> needs { sql.Db } fails { sql.Error } {
+    if in_file() { return search_in_file(owner, words, meaning)? }
+    sql.query_as<Passage>(
+        "WITH w AS (SELECT DISTINCT word FROM regexp_split_to_table(lower(?), '[^[:alnum:]]+') AS word WHERE word <> '' AND to_tsvector('swedish', word) <> '' AND to_tsvector('english', word) <> ''), q AS (SELECT to_tsquery('simple', string_agg(term, ' | ')) AS any_word FROM (SELECT quote_literal(unnest(tsvector_to_array(to_tsvector('swedish', word) || to_tsvector('english', word)))) AS term FROM w UNION SELECT quote_literal(left(word, greatest(5, length(word) - 3))) || ':*' FROM w WHERE length(word) > 5) terms), by_words AS (SELECT p.document, p.n, row_number() OVER (ORDER BY ts_rank(p.words, q.any_word, 1) DESC, p.document, p.n) AS place FROM q, documents d JOIN passages p ON p.document = d.id WHERE d.owner = ? AND p.words @@ q.any_word ORDER BY place LIMIT 40), by_meaning AS (SELECT document, n, row_number() OVER (ORDER BY apart, document, n) AS place FROM (SELECT p.document, p.n, bit_count(p.meaning # NULLIF(?, '')::text::bit(768)) AS apart FROM documents d JOIN passages p ON p.document = d.id WHERE d.owner = ? AND ? <> '') theirs WHERE apart <= ? ORDER BY place LIMIT 40) SELECT d.name, p.n, p.body, (SELECT max(n) FROM passages WHERE document = d.id) AS last FROM by_words w FULL JOIN by_meaning m USING (document, n) JOIN passages p USING (document, n) JOIN documents d ON d.id = p.document ORDER BY coalesce(1.0 / (60 + w.place), 0) + coalesce(1.0 / (60 + m.place), 0) DESC, d.name, p.n LIMIT ?",
+        [sql.text(words), sql.text(owner), sql.text(meaning), sql.text(owner), sql.text(meaning), sql.int(MOST_DIFFERENT), sql.int(MOST_FOUND)],
+    )?
+}
+
+fn read_passages(owner: str, name: str, from: i64) -> Vec<Passage> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Passage>(
+        "SELECT d.name, p.n, p.body, (SELECT max(a.n) FROM passages a WHERE a.document = d.id) AS last FROM documents d JOIN passages p ON p.document = d.id WHERE d.owner = ? AND d.name = ? AND p.n >= ? ORDER BY p.n LIMIT ?",
+        [sql.text(owner), sql.text(name), sql.int(from), sql.int(PASSAGES_AT_ONCE)],
+    )?
+}
+
+fn answers_to(run: str) -> Vec<Answer> needs { sql.Db } fails { sql.Error } {
+    let all: Vec<Answer> = []
+    for b in sql.query_as<Body>("SELECT body FROM decisions WHERE run = ? ORDER BY about", [sql.text(run)])? { all.push(body_as<Answer>(b.body)?) }
+    all
+}
+
+/// The tools that the agent may use in this conversation without asking again.
+fn allowed_in(session: str, agent: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let tools: Vec<str> = []
+    for b in sql.query_as<Body>("SELECT tool AS body FROM allowed WHERE session = ? AND agent = ?", [sql.text(session), sql.text(agent)])? { tools.push(b.body.clone()) }
+    tools
+}
+
+fn unread_in(run: str) -> Unread needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Unread>("SELECT count(*) AS count, coalesce(max(n), 0) AS latest FROM said WHERE run = ?", [sql.text(run)])?.get_cloned(0) ?? Unread {}
+}
+
+/// Puts the run aside until `open` more answers have come. False if something has come already.
+/// `seen` is how many answers the supervisor knows of, and `unread` how many messages.
+fn park(run: str, epoch: i64, seen: u64, unread: i64, open: u64, event: Saved) -> bool needs { sql.Db } fails { sql.Error } {
+    let parked = if in_file() { park_in_file(run, epoch, seen, unread, open, event)? } else { sql.exec(
+        "WITH r AS (UPDATE runs SET status = 'waiting', wake_at = answers + ? WHERE id = ? AND epoch = ? AND status = 'running' AND unread = ? AND NOT cancel AND answers = ? RETURNING id) INSERT INTO events(run, seq, kind, body) SELECT id, ?, ?, ? FROM r",
+        [sql.int(open.to_i64()), sql.text(run), sql.int(epoch), sql.int(unread), sql.int(seen.to_i64()), sql.int(event.seq), sql.text(event.kind), sql.text(event.body)],
+    )? == 1 }
+    parked || sql.scalar<i64>("SELECT count(*) FROM events WHERE run = ? AND seq = ? AND kind IN ('run.waiting', 'run.continued')", [sql.text(run), sql.int(event.seq)])? == 1
+}
+
+/// Before a run that waited goes on. An answer that came in the same moment as the run was put aside
+/// can't see the event that says so, which would then send everyone away who looks at the run.
+fn woke_up(run: str, epoch: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE events SET kind = 'run.continued' WHERE run = ? AND kind = 'run.waiting' AND EXISTS (SELECT 1 FROM runs WHERE id = ? AND epoch = ? AND status = 'running')", [sql.text(run), sql.text(run), sql.int(epoch)])?
+}
+
+fn waiting_run(session: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT id FROM runs WHERE session = ? AND status = 'waiting'", [sql.text(session)])?
+}
+
+fn saved_messages(session: str, except: str) -> Vec<SavedMessage> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<SavedMessage>(
+        "SELECT e.run, e.kind, e.body, EXISTS (SELECT 1 FROM events a WHERE a.run = r.id AND a.kind = 'message' AND a.body LIKE '{\"role\":\"assistant\"%') AS answered, r.status = 'completed' AS completed FROM events e JOIN runs r ON r.id = e.run WHERE r.session = ? AND ((e.kind = 'message' AND r.id <> ?) OR e.kind = 'history.shortened') ORDER BY r.created_at, r.id, (e.kind = 'message'), e.seq",
+        [sql.text(session), sql.text(except)],
+    )?
+}
+
+fn file_data(id: str) -> Option<str> needs { sql.Db } fails { sql.Error } { sql.scalar_opt<str>("SELECT data FROM files WHERE id = ?", [sql.text(id)])? }
+
+/// The next passages of one document that don't have a meaning yet.
+fn unlearned() -> Vec<Unlearned> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Unlearned>("SELECT p.document, p.n, d.name, p.body FROM passages p JOIN documents d ON d.id = p.document WHERE p.meaning IS NULL AND p.document = (SELECT document FROM passages WHERE meaning IS NULL LIMIT 1) ORDER BY p.n LIMIT ?", [sql.int(LEARNED_AT_ONCE)])?
+}
+
+fn keep_meanings(learned: Vec<(Unlearned, str)>) needs { sql.Db } fails { sql.Error } { for (p, bits) in learned { keep_meaning(p, bits)? } }
+
+/// A run in `r` goes on once everything it waits for has been answered. Until then, the event says what is left.
+const ANSWERED: str = "answered AS (UPDATE events SET kind = CASE WHEN r.status = 'queued' THEN 'run.continued' ELSE kind END, body = CASE WHEN r.status = 'queued' THEN events.body ELSE json_build_object('approvals', (SELECT coalesce(json_agg(a), '[]'::json) FROM json_array_elements(events.body::json->'approvals') AS a WHERE a->>'approval' NOT IN (SELECT d->>'approval' FROM json_array_elements(?::json) AS d)))::text END FROM r WHERE run = r.id AND kind = 'run.waiting')"
+
+/// Takes all these answers to what the run asked, and lets it go on if that was the last. False if it's over, or
+/// somebody else's. It fails with `UniqueViolation` if one of them has been answered.
+fn take_answers(run: str, owner: str, all: Vec<Answer>, tools: Vec<str>) -> bool needs { sql.Db } fails { sql.Error } {
+    if in_file() { return answer_in_file(run, owner, all, tools)?.is_some() }
+    let n = sql.int(all.len().to_i64())
+    sql.scalar_opt<str>(
+        "WITH r AS (UPDATE runs SET answers = answers + ?, status = CASE WHEN status = 'waiting' AND answers + ? >= wake_at THEN 'queued' ELSE status END FROM sessions s WHERE runs.id = ? AND s.id = runs.session AND s.owner = ? AND status IN ('queued', 'running', 'waiting') RETURNING runs.id, runs.status, runs.session, runs.agent), added AS (INSERT INTO decisions(run, about, body) SELECT r.id, (d->>'approval')::bigint, d::text FROM r, json_array_elements(?::json) AS d), known AS (INSERT INTO allowed(session, agent, tool) SELECT DISTINCT r.session, r.agent, t FROM r, json_array_elements_text(?::json) AS t ON CONFLICT DO NOTHING), $ANSWERED SELECT status FROM r",
+        [n.clone(), n, sql.text(run), sql.text(owner), sql.text(std.json.encode(all)), sql.text(std.json.encode(tools)), sql.text(std.json.encode(all))],
+    )?.is_some()
+}
+
+/// The number of the event with which the run last went on after it had waited, or 0.
+fn went_on(run: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT coalesce(max(seq), 0) FROM events WHERE run = ? AND kind = 'run.continued'", [sql.text(run)])?
+}
+
+fn keep_name(name: str, run: str, part: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO response_names(name, run, part) VALUES(?, ?, ?) ON CONFLICT (name) DO NOTHING", [sql.text(name), sql.text(run), sql.text(part)])?
+}
+
+fn named(name: str) -> Option<NamedPart> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<NamedPart>("SELECT run, part FROM response_names WHERE name = ?", [sql.text(name)])?.get_cloned(0)
+}
+
+fn went_on_at(run: str, seq: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM events WHERE run = ? AND seq = ? AND kind = 'run.continued'", [sql.text(run), sql.int(seq)])? > 0
+}
+
+/// Whether this instance does `job` now: `hears` or `tells`. It keeps the job until it says nothing for a while.
+fn take_turn(job: str, me: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO telegram(job) VALUES(?) ON CONFLICT (job) DO NOTHING", [sql.text(job)])?
+    sql.exec("UPDATE telegram SET holder = ?, until = ? WHERE job = ? AND (holder = ? OR until < ?)", [sql.text(me), sql.int(now + TURN_MS), sql.text(job), sql.text(me), sql.int(now)])? > 0
+}
+
+fn give_up_turn(job: str, me: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE telegram SET until = 0 WHERE job = ? AND holder = ?", [sql.text(job), sql.text(me)])?
+}
+
+fn chat_of(chat: str) -> Chat needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Chat>("SELECT owner, agent, talk FROM telegram_chats WHERE chat = ?", [sql.text(chat)])?.get_cloned(0) ?? Chat { owner: "", agent: "", talk: 0 }
+}
+
+fn next_update() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT next FROM telegram WHERE job = 'hears'", [])?
+}
+
+fn heard_until(next: i64, me: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE telegram SET next = ? WHERE job = 'hears' AND holder = ?", [sql.int(next), sql.text(me)])?
+}
+
+fn know_chat(chat: str, owner: str, agent: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO telegram_chats(chat, owner, agent) VALUES(?, ?, ?) ON CONFLICT (chat) DO NOTHING", [sql.text(chat), sql.text(owner), sql.text(agent)])?
+}
+
+fn begin_talk(chat: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE telegram_chats SET talk = talk + 1 WHERE chat = ?", [sql.text(chat)])?
+}
+
+fn pick_agent(chat: str, agent: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE telegram_chats SET agent = ? WHERE chat = ?", [sql.text(agent), sql.text(chat)])?
+}
+
+fn tell_of(run: str, chat: str, owner: str, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO telegram_runs(run, chat, owner, asked_at) VALUES(?, ?, ?, ?) ON CONFLICT (run) DO NOTHING", [sql.text(run), sql.text(chat), sql.text(owner), sql.int(at)])?
+}
+
+fn told_all(run: str) needs { sql.Db } fails { sql.Error } { let _ = sql.exec("DELETE FROM telegram_runs WHERE run = ?", [sql.text(run)])? }
+
+fn to_tell() -> Vec<ToTell> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<ToTell>("SELECT chat, owner, run, told, asked_at FROM telegram_runs ORDER BY asked_at, run", [])?
+}
+
+fn keep_told(run: str, told: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE telegram_runs SET told = ? WHERE run = ?", [sql.text(told), sql.text(run)])?
+}
+
+/// Keeps everything in Postgres, or in a file with SQLite.
+layer Store.InSql: Store needs { sql.Db, std.sys.Clock } {
+    fn set_up_tables() fails { sql.Error } { set_up_tables()? }
+    fn create_session(id: str, owner: str) fails { sql.Error } { create_session(id, owner)? }
+    fn create_run(id: str, session: str, caller: Caller, agent: str, messages: Vec<agent.Message>) -> Created fails { sql.Error } { create_run(id, session, caller, agent, messages)? }
+    fn claim(run: str) -> Option<Taken> fails { sql.Error } { if claim(run)? is .Some(c) { .Some(Taken { claim: c.clone() }) } else { .None } }
+    fn claimable(limit: u64) -> Vec<str> fails { sql.Error } { claimable(limit)? }
+    fn renew(run: str, epoch: i64) -> Option<bool> fails { sql.Error } { renew(run, epoch)? }
+    fn append(run: str, epoch: i64, event: Saved) -> bool fails { sql.Error } { append(run, epoch, event)? }
+    fn say_in_run(run: str, owner: str, message: str) -> bool fails { sql.Error } { say_in_run(run, owner, message)? }
+    fn said_in(run: str) -> Vec<Said> fails { sql.Error } { said_in(run)? }
+    fn append_said(run: str, epoch: i64, n: i64, event: Saved) -> bool fails { sql.Error } { append_said(run, epoch, n, event)? }
+    fn close_run(run: str, epoch: i64, status: str, event: Saved) -> Closing fails { sql.Error } { close_run(run, epoch, status, event)? }
+    fn give_back(run: str, epoch: i64) fails { sql.Error } { give_back(run, epoch)? }
+    fn try_cancel(run: str, owner: str) -> bool fails { sql.Error } { try_cancel(run, owner)? }
+    fn events_after(run: str, seq: i64) -> Vec<Saved> fails { sql.Error } { events_after(run, seq)? }
+    fn status_of(run: str, owner: str) -> Option<str> fails { sql.Error } { status_of(run, owner)? }
+    fn session_of(run: str, owner: str) -> Option<str> fails { sql.Error } { session_of(run, owner)? }
+    fn searched_in(run: str) -> Vec<agent.Message> fails { sql.Error } { searched_in(run)? }
+    fn session_known_as(name: str, outside: str, owner: str, fresh: str) -> str fails { sql.Error } { session_known_as(name, outside, owner, fresh)? }
+    fn session_called(name: str, outside: str, owner: str) -> Option<str> fails { sql.Error } { session_called(name, outside, owner)? }
+    fn begin_session(fresh: str, outside: str, caller: Caller, agent: str, past_run: str, past: Vec<agent.Message>, now: Vec<agent.Message>) -> str fails { sql.Error } { begin_session(fresh, outside, caller, agent, past_run, past, now)? }
+    fn outside_name(session: str) -> str fails { sql.Error } { outside_name(session)? }
+    fn calls_left(session: str) -> Vec<str> fails { sql.Error } { calls_left(session)? }
+    fn latest_run(session: str) -> Option<str> fails { sql.Error } { latest_run(session)? }
+    fn about_run(run: str, owner: str) -> Option<AboutRun> fails { sql.Error } { about_run(run, owner)? }
+    fn session_exists(session: str, owner: str) -> bool fails { sql.Error } { session_exists(session, owner)? }
+    fn active_run(session: str) -> Option<str> fails { sql.Error } { active_run(session)? }
+    fn add_file(session: str, file: agent.Part, drawn: bool) fails { sql.Error } { add_file(session, file, drawn)? }
+    fn delete_file(id: str) fails { sql.Error } { delete_file(id)? }
+    fn file_bytes_in(session: str) -> i64 fails { sql.Error } { file_bytes_in(session)? }
+    fn text_bytes_in(session: str, run: str) -> i64 fails { sql.Error } { text_bytes_in(session, run)? }
+    fn weight_of(run: str) -> u64 fails { sql.Error } { weight_of(run)? }
+    fn file_of(id: str, owner: str) -> Option<FileData> fails { sql.Error } { file_of(id, owner)? }
+    fn resume_run(run: str, owner: str) -> Option<i64> fails { sql.Error } { resume_run(run, owner)? }
+    fn restart_run(run: str, owner: str, step: str) -> Option<i64> fails { sql.Error } { restart_run(run, owner, step)? }
+    fn conversations(owner: str) -> Vec<Listed> fails { sql.Error } { conversations(owner)? }
+    fn delete_session(session: str, owner: str) -> bool fails { sql.Error } { delete_session(session, owner)? }
+    fn forget_older_than(days: u64, known_as: str) -> u64 fails { sql.Error } { forget_older_than(days, known_as)? }
+    fn runs_of(session: str, before: str) -> Vec<PastRun> fails { sql.Error } { runs_of(session, before)? }
+    fn past_events(runs: Vec<PastRun>) -> Vec<PastEvent> fails { sql.Error } { past_events(runs)? }
+    fn last_seq(run: str) -> i64 fails { sql.Error } { last_seq(run)? }
+    fn run_exists(run: str) -> bool fails { sql.Error } { run_exists(run)? }
+    fn facts_of(owner: str) -> Vec<Fact> fails { sql.Error } { facts_of(owner)? }
+    fn keep_fact(owner: str, fact: str) -> bool fails { sql.Error } { keep_fact(owner, fact)? }
+    fn forget_said_fact(owner: str, id: i64, words: str) -> bool fails { sql.Error } { forget_said_fact(owner, id, words)? }
+    fn forget_fact(owner: str, id: i64) -> bool fails { sql.Error } { forget_fact(owner, id)? }
+    fn documents_of(owner: str) -> Vec<Document> fails { sql.Error } { documents_of(owner)? }
+    fn add_document(id: str, owner: str, name: str) -> bool fails { sql.Error } { add_document(id, owner, name)? }
+    fn delete_document(id: str, owner: str) -> bool fails { sql.Error } { delete_document(id, owner)? }
+    fn mark_document(id: str, status: str) fails { sql.Error } { mark_document(id, status)? }
+    fn index_document(id: str, text: str) -> u64 fails { sql.Error } { index_document(id, text)? }
+    fn search_passages(owner: str, words: str, meaning: str) -> Vec<Passage> fails { sql.Error } { search_passages(owner, words, meaning)? }
+    fn read_passages(owner: str, name: str, from: i64) -> Vec<Passage> fails { sql.Error } { read_passages(owner, name, from)? }
+    fn answers_to(run: str) -> Vec<Answer> fails { sql.Error } { answers_to(run)? }
+    fn allowed_in(session: str, agent: str) -> Vec<str> fails { sql.Error } { allowed_in(session, agent)? }
+    fn unread_in(run: str) -> Unread fails { sql.Error } { unread_in(run)? }
+    fn park(run: str, epoch: i64, seen: u64, unread: i64, open: u64, event: Saved) -> bool fails { sql.Error } { park(run, epoch, seen, unread, open, event)? }
+    fn woke_up(run: str, epoch: i64) fails { sql.Error } { woke_up(run, epoch)? }
+    fn waiting_run(session: str) -> Option<str> fails { sql.Error } { waiting_run(session)? }
+    fn saved_messages(session: str, except: str) -> Vec<SavedMessage> fails { sql.Error } { saved_messages(session, except)? }
+    fn file_data(id: str) -> Option<str> fails { sql.Error } { file_data(id)? }
+    fn unlearned() -> Vec<Unlearned> fails { sql.Error } { unlearned()? }
+    fn keep_meanings(learned: Vec<(Unlearned, str)>) fails { sql.Error } { keep_meanings(learned)? }
+    fn take_answers(run: str, owner: str, all: Vec<Answer>, tools: Vec<str>) -> bool fails { sql.Error } { take_answers(run, owner, all, tools)? }
+    fn went_on(run: str) -> i64 fails { sql.Error } { went_on(run)? }
+    fn keep_name(name: str, run: str, part: str) fails { sql.Error } { keep_name(name, run, part)? }
+    fn named(name: str) -> Option<NamedPart> fails { sql.Error } { named(name)? }
+    fn went_on_at(run: str, seq: i64) -> bool fails { sql.Error } { went_on_at(run, seq)? }
+    fn take_turn(job: str, me: str, now: i64) -> bool fails { sql.Error } { take_turn(job, me, now)? }
+    fn give_up_turn(job: str, me: str) fails { sql.Error } { give_up_turn(job, me)? }
+    fn chat_of(chat: str) -> Chat fails { sql.Error } { chat_of(chat)? }
+    fn next_update() -> i64 fails { sql.Error } { next_update()? }
+    fn heard_until(next: i64, me: str) fails { sql.Error } { heard_until(next, me)? }
+    fn know_chat(chat: str, owner: str, agent: str) fails { sql.Error } { know_chat(chat, owner, agent)? }
+    fn begin_talk(chat: str) fails { sql.Error } { begin_talk(chat)? }
+    fn pick_agent(chat: str, agent: str) fails { sql.Error } { pick_agent(chat, agent)? }
+    fn tell_of(run: str, chat: str, owner: str, at: i64) fails { sql.Error } { tell_of(run, chat, owner, at)? }
+    fn told_all(run: str) fails { sql.Error } { told_all(run)? }
+    fn to_tell() -> Vec<ToTell> fails { sql.Error } { to_tell()? }
+    fn keep_told(run: str, told: str) fails { sql.Error } { keep_told(run, told)? }
+}

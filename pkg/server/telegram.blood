@@ -94,28 +94,16 @@ fn Telegram.fetch(t: Telegram, id: str) -> Vec<u8> needs { std.sys.Net, std.sys.
 const TURN_MS: i64 = 30000
 
 /// Whether this instance does `job` now: `hears` or `tells`. It keeps the job until it says nothing for a while.
-fn has_turn(job: str, me: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let now = wall_ms()
-    let _ = sql.exec("INSERT INTO telegram(job) VALUES(?) ON CONFLICT (job) DO NOTHING", [sql.text(job)])?
-    sql.exec("UPDATE telegram SET holder = ?, until = ? WHERE job = ? AND (holder = ? OR until < ?)", [sql.text(me), sql.int(now + TURN_MS), sql.text(job), sql.text(me), sql.int(now)])? > 0
-}
-
-fn give_up_turn(job: str, me: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("UPDATE telegram SET until = 0 WHERE job = ? AND holder = ?", [sql.text(job), sql.text(me)])?
-}
+fn has_turn(job: str, me: str) -> bool needs { Store, std.sys.Clock } fails { sql.Error } { Store.take_turn(job, me, wall_ms())? }
 
 // ---- What people write
 
 /// `talk` counts the conversations of a chat, so that a new one can begin.
-@derive(sql.Row)
+@derive(sql.Row, std.Json)
 struct Chat { owner: str, agent: str, talk: i64 }
 
-fn chat_of(chat: str) -> Chat needs { sql.Db } fails { sql.Error } {
-    sql.query_as<Chat>("SELECT owner, agent, talk FROM telegram_chats WHERE chat = ?", [sql.text(chat)])?.get_cloned(0) ?? Chat { owner: "", agent: "", talk: 0 }
-}
-
 /// Takes what people write until the job channel closes.
-fn hear_telegram(t: Telegram, jobs: std.sync.Channel<str>) needs { sql.Db, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } {
+fn hear_telegram(t: Telegram, jobs: std.sync.Channel<str>) needs { Store, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } {
     let me: str = new_id() ?? "hears"
     while !jobs.is_closed() {
         let done: Result<u64, sql.Error> = try t.hear_once(me, jobs)
@@ -126,15 +114,15 @@ fn hear_telegram(t: Telegram, jobs: std.sync.Channel<str>) needs { sql.Db, Log, 
         }
         std.sys.Clock.sleep(std.time.millis(std.num.min(wait_ms, 10000).to_i64()))
     }
-    let _: Option<()> = try give_up_turn("hears", me)
+    let _: Option<()> = try Store.give_up_turn("hears", me)
 }
 
 /// Returns how long to wait before the next time.
 fn Telegram.hear_once(t: Telegram, me: str, jobs: std.sync.Channel<str>) -> u64
-    needs { sql.Db, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error }
+    needs { Store, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error }
 {
     if !has_turn("hears", me)? { return 2000 }
-    let next = sql.scalar<i64>("SELECT next FROM telegram WHERE job = 'hears'", [])?
+    let next = Store.next_update()?
     let heard = try t.ask("getUpdates", "{\"offset\":$next,\"timeout\":$POLL_SECONDS,\"allowed_updates\":[\"message\",\"callback_query\"]}")
     let updates = match heard {
         .Ok(v) => v.clone()
@@ -147,13 +135,13 @@ fn Telegram.hear_once(t: Telegram, me: str, jobs: std.sync.Channel<str>) -> u64
         let id = field_at(u, "update_id").as_i64() ?? 0
         if !has_turn("hears", me)? { return 2000 }
         t.take(u, id, jobs)?
-        let _ = sql.exec("UPDATE telegram SET next = ? WHERE job = 'hears' AND holder = ?", [sql.int(id + 1), sql.text(me)])?
+        Store.heard_until(id + 1, me)?
     }
     0
 }
 
 fn Telegram.take(t: Telegram, u: std.json.Value, id: i64, jobs: std.sync.Channel<str>)
-    needs { sql.Db, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error }
+    needs { Store, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error }
 {
     let pressed = field_at(u, "callback_query")
     let message = if pressed.is_null() { field_at(u, "message") } else { field_at(pressed, "message") }
@@ -180,7 +168,7 @@ fn Telegram.take(t: Telegram, u: std.json.Value, id: i64, jobs: std.sync.Channel
 enum NotTaken { First { error: sql.Error }, Second { why: str } }
 
 fn Telegram.answer_to(t: Telegram, u: std.json.Value, id: i64, message: std.json.Value, pressed: std.json.Value, chat: str, caller: Caller, jobs: std.sync.Channel<str>)
-    needs { sql.Db, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } fails { NotTaken }
+    needs { Store, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } fails { NotTaken }
 {
     try {
         if pressed.is_null() { t.take_message(id, message, chat, caller, jobs)? } else { t.take_press(pressed, message, chat, caller, jobs)? }
@@ -194,18 +182,18 @@ fn Telegram.answer_to(t: Telegram, u: std.json.Value, id: i64, message: std.json
 const TELEGRAM_HELP: str = "Write to me, or send a picture, PDF, recording or text file.\n\n/new begins a new conversation\n/stop stops the answer\n/agents shows who can answer, and /agent NAME picks one"
 
 fn Telegram.take_message(t: Telegram, id: i64, message: std.json.Value, chat: str, caller: Caller, jobs: std.sync.Channel<str>)
-    needs { sql.Db, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error, Refused, TelegramTrouble }
+    needs { Store, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error, Refused, TelegramTrouble }
 {
     let run = std.enc.hex_str(std.hash.blake3(std.bytes.of_str("telegram $chat $id")))[0..RUN_LENGTH].clone()
     // Taken before this instance, or the one before it, was interrupted.
-    if run_exists(run)? { return }
+    if Store.run_exists(run)? { return }
     let text = if text_at(message, "text").is_empty() { text_at(message, "caption") } else { text_at(message, "text") }
-    let known = chat_of(chat)?
+    let known = Store.chat_of(chat)?
     let who = if t.agents.any({ a => a.name == known.agent }) { known.agent.clone() } else { t.agent.clone() }
-    if known.owner.is_empty() { let _ = sql.exec("INSERT INTO telegram_chats(chat, owner, agent) VALUES(?, ?, ?) ON CONFLICT (chat) DO NOTHING", [sql.text(chat), sql.text(caller.id), sql.text(who)])? }
+    if known.owner.is_empty() { Store.know_chat(chat, caller.id, who)? }
     let outside = "telegram:$chat:${known.talk}"
-    let session = session_called("", outside, caller.id)? ?? ""
-    let active = if session.is_empty() { "" } else { active_run(session)? ?? "" }
+    let session = Store.session_called("", outside, caller.id)? ?? ""
+    let active = if session.is_empty() { "" } else { Store.active_run(session)? ?? "" }
     if text.starts_with("/") {
         let words = text.trim().split(" ")
         // In a group, commands may name the bot that they are for.
@@ -214,14 +202,14 @@ fn Telegram.take_message(t: Telegram, id: i64, message: std.json.Value, chat: st
         match command {
             "/start" | "/help" => { t.mention(chat, TELEGRAM_HELP); return }
             "/new" => {
-                if !active.is_empty() { let _ = try_cancel(active, caller.id)? || request_cancel(active, caller.id)? }
-                let _ = sql.exec("UPDATE telegram_chats SET talk = talk + 1 WHERE chat = ?", [sql.text(chat)])?
+                if !active.is_empty() { let _ = Store.try_cancel(active, caller.id)? || request_cancel(active, caller.id)? }
+                Store.begin_talk(chat)?
                 t.mention(chat, "This is a new conversation.")
                 return
             }
             "/stop" => {
                 if active.is_empty() { t.mention(chat, "There is nothing to stop."); return }
-                let _ = try_cancel(active, caller.id)? || request_cancel(active, caller.id)?
+                let _ = Store.try_cancel(active, caller.id)? || request_cancel(active, caller.id)?
                 return
             }
             "/agents" => {
@@ -232,7 +220,7 @@ fn Telegram.take_message(t: Telegram, id: i64, message: std.json.Value, chat: st
             }
             "/agent" => {
                 let .Some(at) = t.agents.find_index({ a => std.text.lower(a.name) == std.text.lower(rest) }) else { fail Refused { why: "There is no agent called \"$rest\". /agents shows who there is." } }
-                let _ = sql.exec("UPDATE telegram_chats SET agent = ? WHERE chat = ?", [sql.text(t.agents[at].name), sql.text(chat)])?
+                Store.pick_agent(chat, t.agents[at].name)?
                 t.mention(chat, "${t.agents[at].name} answers from now on.")
                 return
             }
@@ -252,19 +240,19 @@ fn Telegram.take_message(t: Telegram, id: i64, message: std.json.Value, chat: st
             return
         }
         let m = acceptable(session, said)?
-        if say_in_run(active, caller.id, std.json.encode(m))? { let _ = jobs.try_send(active.clone()); return }
+        if Store.say_in_run(active, caller.id, std.json.encode(m))? { let _ = jobs.try_send(active.clone()); return }
         // The answer ended a moment ago, so this begins a new one.
         forget_files(m)?
     }
     let place = place_for([Turn { role: .user, words: said }], session, caller, who, new_id()?, outside)?
     // Saved first, so that the chat hears of the run even if this instance is interrupted in between.
-    let _ = sql.exec("INSERT INTO telegram_runs(run, chat, owner, asked_at) VALUES(?, ?, ?, ?) ON CONFLICT (run) DO NOTHING", [sql.text(run), sql.text(chat), sql.text(caller.id), sql.int(wall_ms())])?
-    let made = create_run(run, place.session, caller, who, place.messages)?
+    Store.tell_of(run, chat, caller.id, wall_ms())?
+    let made = Store.create_run(run, place.session, caller, who, place.messages)?
     if made is .Queued { let _ = jobs.try_send(run.clone()); return }
     for m in place.messages { forget_files(m)? }
     // Another instance took the same message meanwhile.
-    if run_exists(run)? { return }
-    told_all(run)?
+    if Store.run_exists(run)? { return }
+    Store.told_all(run)?
     fail Refused { why: if made is .Full { "Too many conversations are waiting. Try again in a minute." } else { "That came at a bad moment. Send it again." } }
 }
 
@@ -291,7 +279,7 @@ fn Telegram.file_in(t: Telegram, f: std.json.Value, name: str, media_type: str) 
 
 /// Takes the answer that someone gave with a button.
 fn Telegram.take_press(t: Telegram, pressed: std.json.Value, message: std.json.Value, chat: str, caller: Caller, jobs: std.sync.Channel<str>)
-    needs { sql.Db, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error, TelegramTrouble }
+    needs { Store, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error, TelegramTrouble }
 {
     let parts = text_at(pressed, "data").split(":")
     let told = "That isn't waiting for an answer any more."
@@ -332,7 +320,7 @@ fn choices_of(o: OpenApproval) -> Vec<(str, str)> {
 @derive(std.Json)
 struct Posted { texts: Vec<i64> = [], pictures: Vec<str> = [], asked: Vec<i64> = [] }
 
-@derive(sql.Row)
+@derive(sql.Row, std.Json)
 struct ToTell { chat: str, owner: str, run: str, told: str, asked_at: i64 }
 
 /// A run that a chat is told about. `sent` is the text of each message, as far as it's known.
@@ -347,10 +335,8 @@ const TYPING_LASTS_MS: u64 = 4500
 /// A run is saved a moment after what is to be told of it.
 const RUN_APPEARS_IN_MS: i64 = 60000
 
-fn told_all(run: str) needs { sql.Db } fails { sql.Error } { let _ = sql.exec("DELETE FROM telegram_runs WHERE run = ?", [sql.text(run)])? }
-
 /// Sends chats what happens in their runs until the job channel closes. In each chat, one run after the other.
-fn tell_telegram(t: Telegram, jobs: std.sync.Channel<str>) needs { sql.Db, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } {
+fn tell_telegram(t: Telegram, jobs: std.sync.Channel<str>) needs { Store, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup } {
     let me: str = new_id() ?? "tells"
     let all: Vec<Followed> = []
     while !jobs.is_closed() {
@@ -358,12 +344,12 @@ fn tell_telegram(t: Telegram, jobs: std.sync.Channel<str>) needs { sql.Db, Log, 
         if done is .Err(e) { Log.write(LogEntry { severity: .Error, message: "Telegram: database error: $e" }) }
         std.sys.Clock.sleep(std.time.millis(if done == .Ok(true) { TELL_EVERY_MS } else { 2000 }))
     }
-    let _: Option<()> = try give_up_turn("tells", me)
+    let _: Option<()> = try Store.give_up_turn("tells", me)
 }
 
-fn Telegram.tell_once(t: Telegram, me: str, mut all: Vec<Followed>) -> bool needs { sql.Db, Log, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error } {
+fn Telegram.tell_once(t: Telegram, me: str, mut all: Vec<Followed>) -> bool needs { Store, Log, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error } {
     if !has_turn("tells", me)? { all.clear(); return false }
-    let rows = sql.query_as<ToTell>("SELECT chat, owner, run, told, asked_at FROM telegram_runs ORDER BY asked_at, run", [])?
+    let rows = Store.to_tell()?
     let busy: Vec<str> = []
     all.retain({ f => rows.any({ r => r.run == f.run }) })
     for r in rows {
@@ -376,7 +362,7 @@ fn Telegram.tell_once(t: Telegram, me: str, mut all: Vec<Followed>) -> bool need
             if !has_turn("tells", me)? { all.clear(); return false }
             let told = try t.tell(r, me, mut f)
             match told {
-                .Ok(true) => { told_all(r.run)?; continue }
+                .Ok(true) => { Store.told_all(r.run)?; continue }
                 .Ok(false) => {}
                 .Err(.First { error }) => fail error
                 .Err(.Second { why }) => { Log.write(LogEntry { severity: .Warning, message: "Telegram: $why", run: r.run.clone() }); f.not_before = std.num.max(f.not_before, now_ms() + 3000) }
@@ -390,7 +376,7 @@ fn Telegram.tell_once(t: Telegram, me: str, mut all: Vec<Followed>) -> bool need
 fn new_follower(run: str) -> Followed { Followed { run: run.clone(), listener: Listener { style: .ChatWhole, run: run.clone() } } }
 
 /// Sends what is new. True once there is nothing more to say.
-fn Telegram.tell(t: Telegram, r: ToTell, me: str, mut f: Followed) -> bool needs { sql.Db, Log, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { NotTaken } {
+fn Telegram.tell(t: Telegram, r: ToTell, me: str, mut f: Followed) -> bool needs { Store, Log, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { NotTaken } {
     try { t.tell_news(r, me, mut f)? } catch {
         TelegramTrouble { why, wait_ms, is_rejected } => {
             // Trying again can't help, and would keep the chat from hearing of later runs. Someone who blocked
@@ -406,9 +392,9 @@ fn Telegram.tell(t: Telegram, r: ToTell, me: str, mut f: Followed) -> bool needs
     }
 }
 
-fn Telegram.tell_news(t: Telegram, r: ToTell, me: str, mut f: Followed) -> bool needs { sql.Db, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error, TelegramTrouble } {
-    let news = events_after(f.run, f.cursor)?
-    if news.is_empty() && !f.ended && !run_exists(f.run)? { return wall_ms() > r.asked_at + RUN_APPEARS_IN_MS }
+fn Telegram.tell_news(t: Telegram, r: ToTell, me: str, mut f: Followed) -> bool needs { Store, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { sql.Error, TelegramTrouble } {
+    let news = Store.events_after(f.run, f.cursor)?
+    if news.is_empty() && !f.ended && !Store.run_exists(f.run)? { return wall_ms() > r.asked_at + RUN_APPEARS_IN_MS }
     for e in news { f.saw(e); f.is_behind = true }
     let posted = std.json.decode<Posted>(r.told) ?? Posted {}
     if !f.ended && f.listener.asks.is_empty() && now_ms() >= f.typed_at + TYPING_LASTS_MS {
@@ -438,7 +424,7 @@ fn Telegram.tell_news(t: Telegram, r: ToTell, me: str, mut f: Followed) -> bool 
     for id in f.pictures {
         if posted.pictures.contains(id) { continue }
         if !has_turn("tells", me)? { return false }
-        if file_of(id, r.owner)? is .Some(picture) && !is_taken(try t.post_picture(r.chat, picture))? { t.mention(r.chat, "(There is a picture here that Telegram doesn't show. You can see it on the chat page.)") }
+        if Store.file_of(id, r.owner)? is .Some(picture) && !is_taken(try t.post_picture(r.chat, picture))? { t.mention(r.chat, "(There is a picture here that Telegram doesn't show. You can see it on the chat page.)") }
         posted.pictures.push(id.clone())
         save_posted(r, posted)?
     }
@@ -467,8 +453,8 @@ fn Telegram.changed(t: Telegram, chat: str, message: i64, html: str, plain: str)
     is_taken(try { let _ = t.post("editMessageText", "\"chat_id\":$chat,\"message_id\":$message", html, plain)? })?
 }
 
-fn save_posted(r: ToTell, posted: Posted) needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("UPDATE telegram_runs SET told = ? WHERE run = ?", [sql.text(std.json.encode(posted)), sql.text(r.run)])?
+fn save_posted(r: ToTell, posted: Posted) needs { Store } fails { sql.Error } {
+    Store.keep_told(r.run, std.json.encode(posted))?
 }
 
 fn Followed.saw(mut f: Followed, e: Saved) {

@@ -50,7 +50,7 @@ struct Place { session: str, messages: Vec<agent.Message> }
 
 /// `known` is the conversation to go on with. If it is empty, the program has sent all of it, and the
 /// new one here gets the ID `fresh`, and is known by the name `outside`.
-fn place_for(turns: Vec<Turn>, known: str, caller: Caller, who: str, fresh: str, outside: str) -> Place needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+fn place_for(turns: Vec<Turn>, known: str, caller: Caller, who: str, fresh: str, outside: str) -> Place needs { Store, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
     if caller.brought.problem() is .Some(why) { fail Refused { why } }
     let start = after_last_answer(turns)
     let said = said_since(turns)
@@ -62,11 +62,11 @@ fn place_for(turns: Vec<Turn>, known: str, caller: Caller, who: str, fresh: str,
     // back to themselves.
     let waiting = ""
     for d in done { let (run, _) = run_and_call(d.id); if !run.is_empty() { waiting = run } }
-    if session.is_empty() && !waiting.is_empty() { session = session_of(waiting, caller.id)? ?? "" }
+    if session.is_empty() && !waiting.is_empty() { session = Store.session_of(waiting, caller.id)? ?? "" }
     if !session.is_empty() && !done.is_empty() {
         let own: Vec<Done> = []
         for d in done { let (_, id) = run_and_call(d.id); own.push(Done { id, content: d.content.clone(), is_error: d.is_error }) }
-        let parts = if latest_run(session)? == .Some(waiting) { results_for(calls_left(session)?, own) } else { [] }
+        let parts = if Store.latest_run(session)? == .Some(waiting) { results_for(Store.calls_left(session)?, own) } else { [] }
         if !parts.is_empty() {
             let messages: Vec<agent.Message> = [agent.Message { role: .tool, parts }]
             if says_something { messages.push(acceptable(session, said)?) }
@@ -82,7 +82,7 @@ fn place_for(turns: Vec<Turn>, known: str, caller: Caller, who: str, fresh: str,
     for m in past { bytes += file_bytes_of(m) }
     for m in now { bytes += file_bytes_of(m) }
     if bytes > MOST_FILE_BYTES { fail Refused { status: 413, code: "too_much", why: "A conversation has no room for that many files. Send fewer or smaller ones." } }
-    let session = begin_session(fresh, outside, caller, who, new_id()?, past, now)?
+    let session = Store.begin_session(fresh, outside, caller, who, new_id()?, past, now)?
     // Another request began it a moment ago, with the same past.
     if session != fresh { return Place { session, messages: [acceptable(session, said)?] } }
     let short: Vec<agent.Message> = []

@@ -59,18 +59,18 @@ fn response_name(given: str, after: str) -> str needs { std.sys.Random } fails {
     "caresp_${if key.is_empty() { "${fresh[0..KEY_LENGTH - 2]}00" } else { key }}${rest[0..REST_LENGTH]}"
 }
 
-fn keep_response_name(name: str, run: str, part: str) needs { sql.Db } fails { sql.Error } {
+fn keep_response_name(name: str, run: str, part: str) needs { Store } fails { sql.Error } {
     if name.is_empty() { return }
-    let _ = sql.exec("INSERT INTO response_names(name, run, part) VALUES(?, ?, ?) ON CONFLICT (name) DO NOTHING", [sql.text(name), sql.text(run), sql.text(part)])?
+    Store.keep_name(name, run, part)?
 }
 
-@derive(sql.Row)
+@derive(sql.Row, std.Json)
 struct NamedPart { run: str, part: str }
 
 /// The run that a response is of, and which of its responses it is. See [[run_and_part]].
-fn run_of_response(name: str) -> (str, str) needs { sql.Db } fails { sql.Error } {
+fn run_of_response(name: str) -> (str, str) needs { Store } fails { sql.Error } {
     if name.starts_with("resp_") { return run_and_part(name) }
-    let found = sql.query_as<NamedPart>("SELECT run, part FROM response_names WHERE name = ?", [sql.text(name)])?.get_cloned(0)
+    let found = Store.named(name)?
     if found is .Some(n) { (n.run.clone(), n.part.clone()) } else { run_and_part(name) }
 }
 
@@ -132,7 +132,7 @@ fn OpenApproval.request_info(o: OpenApproval, run: str) -> str {
 /// One turn of the session's conversation: `{"messages": …}` or, if the agent waits for its user,
 /// `{"responses": {ID: {"approved": true}}}`. The answer is JSON, or a stream with `"stream": true`.
 fn invocations(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>, host: Host) -> http.Outcome
-    needs { std.sys.Clock, sql.Db, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { std.sys.Clock, Store, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     let request = json_body(req)?
     if yes_at(request, "background") { fail Refused { why: "Invocations can't be answered in the background." } }
@@ -142,8 +142,8 @@ fn invocations(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: 
     let session = if !here.is_empty() { here } else if !wanted.is_empty() { wanted } else { new_id()? }
     let outside = "invocations:$session"
     let who = hosted_agent(agents, host, text_at(request, "agent"))?
-    let known = session_called("", outside, caller.id)? ?? ""
-    let waiting = if known.is_empty() { "" } else { waiting_run(known)? ?? "" }
+    let known = Store.session_called("", outside, caller.id)? ?? ""
+    let waiting = if known.is_empty() { "" } else { Store.waiting_run(known)? ?? "" }
     let listener = Listener { style: if yes_at(request, "stream") { .Invoked } else { .InvokedWhole }, thread: session }
     let said = field_at(request, "responses")
     if !said.is_null() {
@@ -169,7 +169,7 @@ fn invocations(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: 
 }
 
 /// A listener that has heard of all that a waiting run did, and tells only what comes next.
-fn Listener.from_here(l: Listener, run: str) -> (Listener, i64) needs { sql.Db } fails { sql.Error } {
+fn Listener.from_here(l: Listener, run: str) -> (Listener, i64) needs { Store } fails { sql.Error } {
     let (theirs, seq) = l.caught_up(run)?
     theirs.texts.clear()
     (theirs, seq)
