@@ -1,0 +1,22 @@
+namespace assistant.shelf_tests
+
+fn from_file(provider: str, model: str) -> agent.files.AgentFile {
+    agent.files.AgentFile { name: "Writer", config: agent.Config { model: model.clone() }, provider: provider.clone() }
+}
+
+test "an agent from a file has stand-ins unless it names its model" {
+    let at = assistant.Providers {
+        google: ""
+        gemini: "gemini"
+        claude: ["opus", "older opus"]
+        sonnet: ["sonnet", "older sonnet"]
+        openai: ""
+        openai_model: ""
+        azure: ""
+        azure_model: ""
+        entra: agent.models.EntraApp { login_url: "", tenant: "", client: "" }
+    }
+    assert at.models_for(from_file("Anthropic", "")) == ["sonnet", "older sonnet"]
+    assert at.models_for(from_file("Anthropic", "haiku")) == ["haiku"]
+    assert at.models_for(from_file("", "")) == ["gemini"]
+}

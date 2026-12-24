@@ -124,6 +124,12 @@ fn claude(d: Desk, models: Vec<str>, progress: agent.Progress, colleagues: Vec<a
     }
 }
 
+/// The model that an agent from a file uses, and those that stand in for it. One that the file names has no stand-in.
+fn Providers.models_for(at: Providers, file: agent.files.AgentFile) -> Vec<str> {
+    if !file.config.model.is_empty() { return [file.config.model.clone()] }
+    if file.provider == "Anthropic" { at.sonnet.clone() } else { [at.gemini.clone()] }
+}
+
 /// An agent that is described in a file. It gets only the tools that its file names.
 fn described(file: agent.files.AgentFile, d: Desk, work: Work) -> agent.Outcome
     needs { agent.Events, agent.Steps, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup } fails { agent.RunError }
@@ -133,7 +139,8 @@ fn described(file: agent.files.AgentFile, d: Desk, work: Work) -> agent.Outcome
     config.system.push(d.caller.introduction())
     config.note_after_files = LANGUAGE_NOTE.clone()
     let is_claude = file.provider == "Anthropic"
-    if config.model.is_empty() { config.model = if is_claude { d.at.sonnet[0].clone() } else { d.at.gemini.clone() } }
+    let models = d.at.models_for(file)
+    config.model = models[0].clone()
     provide {
         agent.models.Credentials.Google(d.local_token),
         Calendar.Live,
@@ -151,7 +158,7 @@ fn described(file: agent.files.AgentFile, d: Desk, work: Work) -> agent.Outcome
         agent.Toolbox.Brought(d.caller),
     } {
         if is_claude {
-            provide { agent.Model.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}) } { work.done(config, d.history)? }
+            provide { agent.Model.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(models.slice(1, models.len())) } { work.done(config, d.history)? }
         } else {
             provide { agent.Model.Gemini(d.at.gemini_url()), agent.Model.Retry(agent.RetryPolicy {}) } { work.done(config, d.history)? }
         }
