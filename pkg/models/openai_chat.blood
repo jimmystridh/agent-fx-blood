@@ -23,7 +23,7 @@ fn ask_chat(request: agent.Request, call: Call) -> agent.Reply
             if !text.is_empty() { agent.Events.emit(request.step, .TextDelta { text }) }
             Step.More
         })?
-        so_far.finish()?
+        so_far.finish(calls_in(request.messages))?
     }
     match outcome { .Ok(reply) => reply.clone(), .Err(error) => fail failure(error, !so_far.text.is_empty()) }
 }

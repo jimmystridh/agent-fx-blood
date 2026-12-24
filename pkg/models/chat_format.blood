@@ -85,10 +85,28 @@ fn choice_field(r: agent.Request, only: (str) -> str) -> str {
     }
 }
 
+/// Azure takes at most this many characters about a tool.
+const LONGEST_ABOUT_TOOL: u64 = 1024
+
+/// What a tool's own place has room for. The rest is in the instructions.
+fn short_about(t: agent.ToolSpec) -> str {
+    if t.description.len() <= LONGEST_ABOUT_TOOL { return t.description.clone() }
+    let start = t.description[0..t.description.floor_char_boundary(LONGEST_ABOUT_TOOL - 100)].clone()
+    let end = start.find("\n\n") ?? start.len()
+    "${start[0..end]}${if end == start.len() { "…" } else { "" }}\n\nYour instructions say more about this tool."
+}
+
+/// The instructions, with what the tools' own places have no room for.
+fn full_instructions(r: agent.Request) -> str {
+    let all = r.system.clone()
+    for t in r.tools { if t.description.len() > LONGEST_ABOUT_TOOL { all.push("\n\nAbout the tool ${t.name}:\n${t.description}") } }
+    all
+}
+
 fn chat_tools(r: agent.Request) -> str {
     let tools: Vec<str> = []
     for t in r.tools {
-        tools.push("{\"type\":\"function\",\"function\":{\"name\":${quoted(t.name)},\"description\":${quoted(t.description)},\"parameters\":${t.schema}}}")
+        tools.push("{\"type\":\"function\",\"function\":{\"name\":${quoted(t.name)},\"description\":${quoted(short_about(t))},\"parameters\":${t.schema}}}")
     }
     if tools.is_empty() { "" } else { ",\"tools\":[${std.text.join(tools, ",")}]" }
 }
@@ -99,7 +117,8 @@ fn chat_format(r: agent.Request) -> str {
 
 fn chat_body(r: agent.Request) -> str {
     let messages: Vec<str> = []
-    if !r.system.is_empty() { messages.push("{\"role\":\"system\",\"content\":${quoted(r.system)}}") }
+    let system = full_instructions(r)
+    if !system.is_empty() { messages.push("{\"role\":\"system\",\"content\":${quoted(system)}}") }
     for m in r.messages { push_message(mut messages, m) }
     let effort = if r.effort is .Some(e) { ",\"reasoning_effort\":\"${e.name()}\"" } else { "" }
     "{\"model\":${quoted(r.model)},\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":${r.max_output_tokens},\"messages\":[${std.text.join(messages, ",")}]${chat_tools(r)}${choice_field(r, { t => "{\"type\":\"function\",\"function\":{\"name\":${quoted(t)}}}" })}${sampling_fields(r)}$effort${chat_format(r)}}"
@@ -170,7 +189,8 @@ fn attach(mut parts: Vec<agent.Part>, call: str, extra: Option<str>) {
     if extra is .Some(e) { parts.push(.Opaque { provider: GOOGLE.clone(), json: std.json.encode(Attachment { call: call.clone(), extra_content: e.clone() }) }) }
 }
 
-fn ChatReply.finish(a: ChatReply) -> agent.Reply fails { agent.ModelError } {
+/// `calls_before` keeps the calls apart from earlier ones, if the server gives them no IDs.
+fn ChatReply.finish(a: ChatReply, calls_before: u64 = 0) -> agent.Reply fails { agent.ModelError } {
     let stop: agent.Stop = match a.finish {
         .None => fail .Transport { why: "the stream ended early" }
         .Some(reason) => match reason {
@@ -186,8 +206,7 @@ fn ChatReply.finish(a: ChatReply) -> agent.Reply fails { agent.ModelError } {
     let calls = a.calls.clone()
     calls.sort_by { x, y => x.index.cmp(y.index) }
     for c in mut calls {
-        // Some servers give calls no ID, but two calls can't be told apart without one.
-        if c.id.is_empty() { c.id = "call_${c.index + 1}" }
+        if c.id.is_empty() { c.id = "call_${calls_before + c.index + 1}" }
         attach(mut parts, c.id, c.extra)
         parts.push(.ToolCall { id: c.id.clone(), name: c.name.clone(), args: if c.args.is_empty() { "{}" } else { c.args.clone() } })
     }

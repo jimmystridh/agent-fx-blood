@@ -101,7 +101,7 @@ fn responses_input(r: agent.Request) -> str {
 fn responses_body(r: agent.Request) -> str {
     let tools: Vec<str> = []
     for t in r.tools {
-        tools.push(if is_computer(t) { "{\"type\":\"computer\"}" } else { "{\"type\":\"function\",\"name\":${quoted(t.name)},\"description\":${quoted(t.description)},\"parameters\":${t.schema},\"strict\":false}" })
+        tools.push(if is_computer(t) { "{\"type\":\"computer\"}" } else { "{\"type\":\"function\",\"name\":${quoted(t.name)},\"description\":${quoted(short_about(t))},\"parameters\":${t.schema},\"strict\":false}" })
     }
     if r.web_search { tools.push("{\"type\":\"web_search\"}") }
     if r.run_code { tools.push("{\"type\":\"code_interpreter\",\"container\":{\"type\":\"auto\"}}") }
@@ -110,7 +110,8 @@ fn responses_body(r: agent.Request) -> str {
         tools.push(openai_tool(t))
         if t is .FileSearch { .. } { more.push(",\"file_search_call.results\"") }
     }
-    let system = if r.system.is_empty() { "" } else { ",\"instructions\":${quoted(r.system)}" }
+    let told = full_instructions(r)
+    let system = if told.is_empty() { "" } else { ",\"instructions\":${quoted(told)}" }
     let tool_list = if tools.is_empty() { "" } else { ",\"tools\":[${std.text.join(tools, ",")}]" }
     let reasoning: Vec<str> = []
     if r.effort is .Some(e) { reasoning.push("\"effort\":\"${e.name()}\"") }

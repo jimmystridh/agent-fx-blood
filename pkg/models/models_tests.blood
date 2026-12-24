@@ -33,6 +33,25 @@ test "parallel tool calls are read from a Gemini stream" {
     assert calls[1] is .ToolCall { id, name, args } && id == "call_8391915427322516175" && name == "current" && args.contains("Bergen")
 }
 
+test "what doesn't fit into a tool's description is in the instructions" {
+    let long = agent.ToolSpec { name: "look", description: "Looks.\n\n${"å".repeat(600)}", schema: "{}" }
+    let exact = agent.ToolSpec { name: "see", description: "x".repeat(1024), schema: "{}" }
+    let r = request([agent.Message.user("hi")], [long.clone(), exact.clone()])
+    let sent = std.json.Value.parse(agent.models.chat_body(r))?
+    assert sent.get("tools")?.at(0)?.get("function")?.get("description")?.as_str() == .Some("Looks.\n\nYour instructions say more about this tool.")
+    assert sent.get("tools")?.at(1)?.get("function")?.get("description")?.as_str() == .Some(exact.description)
+    let told = sent.get("messages")?.at(0)?.get("content")?.as_str() ?? ""
+    assert told == "Be \"brief\".\n\nAbout the tool look:\n${long.description}"
+    let other = std.json.Value.parse(agent.models.responses_body(r))?
+    assert other.get("instructions")?.as_str() == .Some(told) && (other.get("tools")?.at(0)?.get("description")?.as_str() ?? "").len() < 100
+}
+
+test "calls without an ID get one that no earlier call has" {
+    let chunk = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"a","arguments":"{}"}},{"index":1,"function":{"name":"b","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#
+    let reply = assembled([chunk])?.finish(3)?
+    assert reply.parts[0] is .ToolCall { id: "call_4", .. } && reply.parts[1] is .ToolCall { id: "call_5", .. }
+}
+
 test "reasoning tokens count as output" {
     let usage = assembled(answer())?.finish()?.usage
     assert usage.input_tokens == 142 && usage.output_tokens == 30
