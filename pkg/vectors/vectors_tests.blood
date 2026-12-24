@@ -186,14 +186,16 @@ test "Cosmos DB finds the same as memory does" {
 }
 
 test "Firestore finds the same as memory does" {
-    provide { std.sys.Host, http.LiteralLookup, agent.models.Credentials.Fixed("owner"), agent.items.Wire.Http } {
+    provide { std.sys.Host, http.LiteralLookup, agent.items.Wire.Http } {
         let url = emulator("FIRESTORE_URL")
         if url.is_empty() { return }
         let expected = provide { agent.vectors.Vectors.InMemory } { tried()? }
-        provide { agent.vectors.Vectors.InFirestore(agent.items.Firestore { url, project: "demo-vectors", collection: "vectors" }) } {
-            for _ in 0..2 {
-                let got = tried()?
-                for i in 0..expected.len() { assert "$i ${got[i]}" == "$i ${expected[i]}" }
+        provide { agent.models.Credentials.Fixed(agent.items.firestore_token()) } {
+            provide { agent.vectors.Vectors.InFirestore(agent.items.some_firestore(url, "vectors")) } {
+                for _ in 0..2 {
+                    let got = tried()?
+                    for i in 0..expected.len() { assert "$i ${got[i]}" == "$i ${expected[i]}" }
+                }
             }
         }
     }

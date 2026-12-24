@@ -1,19 +1,26 @@
 """What the servers keep in the emulators of Cosmos DB or Firestore, shown as the tables that Postgres would have.
 
 So the suites can ask the same questions in SQL whatever the servers use. Needs COSMOS_URL or FIRESTORE_URL.
+With FIRESTORE_PROJECT, FIRESTORE_DATABASE and GOOGLE_TOKEN, it's a real Firestore database behind a proxy.
 """
 import base64, datetime, hashlib, hmac, json, os, sqlite3, time, urllib.error, urllib.parse, urllib.request
 
 STORAGE = os.environ.get("STORAGE", "")
+PROJECT, FIRESTORE_DATABASE, TOKEN = os.environ.get("FIRESTORE_PROJECT"), os.environ.get("FIRESTORE_DATABASE", "(default)"), os.environ.get("GOOGLE_TOKEN", "owner")
 COSMOS_URL, FIRESTORE_URL = os.environ.get("COSMOS_URL"), os.environ.get("FIRESTORE_URL")
 # Everybody who has the emulator has this key.
 KEY = "C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw=="
 
 def settings(database):
     if STORAGE == "cosmos": return {"COSMOS_URL": COSMOS_URL, "COSMOS_KEY": KEY, "COSMOS_DATABASE": database}
-    return {"FIRESTORE_URL": FIRESTORE_URL, "FIRESTORE_PROJECT": project(database), "GOOGLE_TOKEN": "owner"}
+    return {"FIRESTORE_URL": FIRESTORE_URL, "FIRESTORE_PROJECT": project(database), "FIRESTORE_DATABASE": FIRESTORE_DATABASE, "FIRESTORE_COLLECTION": collection(database), "GOOGLE_TOKEN": TOKEN}
 
-def project(database): return database.replace("_", "-")
+# The emulator has as many projects as one likes. In a real one, each server gets a collection instead.
+def project(database): return PROJECT or database.replace("_", "-")
+def collection(database): return database if PROJECT else "agent_items"
+def documents(database): return f"projects/{project(database)}/databases/{FIRESTORE_DATABASE}/documents"
+
+def firestore(method, path, body=None): return ask(method, f"{FIRESTORE_URL}/v1/{path}", body, {"Authorization": f"Bearer {TOKEN}"})[0]
 
 def ask(method, url, body=None, headers={}):
     request = urllib.request.Request(url, None if body is None else json.dumps(body).encode(), {"Content-Type": "application/json"} | headers, method=method)
@@ -31,7 +38,10 @@ def cosmos(method, kind, link, path, body=None, **headers):
 
 def drop(database):
     if STORAGE == "cosmos": cosmos("DELETE", "dbs", f"dbs/{database}", f"dbs/{database}")
-    else: ask("DELETE", f"{FIRESTORE_URL}/emulator/v1/projects/{project(database)}/databases/(default)/documents")
+    elif not PROJECT: ask("DELETE", f"{FIRESTORE_URL}/emulator/v1/{documents(database)}")
+    else:
+        while names := [d["name"] for d in (firestore("GET", f"{documents(database)}/{collection(database)}?pageSize=300&mask.fieldPaths=kind") or {}).get("documents", [])]:
+            firestore("POST", f"{documents(database)}:commit", {"writes": [{"delete": n} for n in names]})
 
 def items(database, whole=True):
     """Every item. If `whole`, those that were cut into pieces are put together again."""
@@ -45,9 +55,13 @@ def items(database, whole=True):
             if not headers.get("x-ms-continuation"): break
             more = {"x_ms_continuation": headers["x-ms-continuation"]}
     else:
-        here, page = f"{FIRESTORE_URL}/v1/projects/{project(database)}/databases/(default)/documents/agent_items", ""
+        here, page = f"{documents(database)}/{collection(database)}", ""
         while True:
-            reply, _ = ask("GET", f"{here}?pageSize=300&pageToken={urllib.parse.quote(page)}", headers={"Authorization": "Bearer owner"})
+            if whole: reply = firestore("GET", f"{here}?pageSize=300&pageToken={urllib.parse.quote(page)}")
+            else:
+                no_pieces = {"fieldFilter": {"field": {"fieldPath": "kind"}, "op": "NOT_EQUAL", "value": {"stringValue": "piece"}}}
+                found_now = firestore("POST", f"{documents(database)}:runQuery", {"structuredQuery": {"from": [{"collectionId": collection(database)}], "where": no_pieces}})
+                reply = {"documents": [r["document"] for r in found_now or [] if "document" in r]}
             for d in (reply or {}).get("documents", []):
                 part, id = d["name"].rsplit("/", 1)[1].split("~", 1); fields = d.get("fields", {})
                 text = lambda name: fields.get(name, {}).get("stringValue", "")
@@ -68,8 +82,7 @@ def put(database, item):
         return
     text = lambda v: {"stringValue": v}
     fields = {"part": text(item["part"]), "kind": text(item["kind"]), "body": text(item["body"]), "size": {"integerValue": str(len(item["body"].encode()))}, "tags": {"mapValue": {"fields": {k: text(v) for k, v in item["tags"].items()}}}}
-    root = f"projects/{project(database)}/databases/(default)/documents"
-    ask("POST", f"{FIRESTORE_URL}/v1/{root}:commit", {"writes": [{"update": {"name": f"{root}/agent_items/{item['part']}~{item['id']}", "fields": fields}}]}, {"Authorization": "Bearer owner"})
+    firestore("POST", f"{documents(database)}:commit", {"writes": [{"update": {"name": f"{documents(database)}/{collection(database)}/{item['part']}~{item['id']}", "fields": fields}}]})
 
 def tables(database, whole):
     db = sqlite3.connect(":memory:")

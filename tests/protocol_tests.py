@@ -23,7 +23,7 @@ from mcp.client.client import Client as McpClient
 import openai
 from openai.types.chat import ChatCompletion
 from openai.types.responses import Response
-from server_tests import FOLDER, IN_ITEMS, MODEL_PORT, PNG, Server, asked, conversation, free_port, mock_model, psql, system_of
+from server_tests import FOLDER, IN_ITEMS, IS_FAR, MODEL_PORT, PNG, Server, asked, conversation, free_port, mock_model, psql, system_of
 
 url = lambda s: f"http://127.0.0.1:{s.port}"
 
@@ -303,7 +303,10 @@ class Hook(http.server.BaseHTTPRequestHandler):
 HOOK_PORT = free_port()
 PUSH_ALLOWED = f"https://hooks.example.com=http://127.0.0.1:{HOOK_PORT}"
 def hook(path, **more): return a2a.TaskPushNotificationConfig(url=f"https://hooks.example.com{path}", **more)
-def states(path): return [t.status.state for t, _ in Hook.heard[path]]
+def states(path):
+    all = [t.status.state for t, _ in Hook.heard[path]]
+    # One that wasn't acknowledged in time comes again.
+    return [s for i, s in enumerate(all) if not (IS_FAR and i and s == all[i - 1])]
 
 async def begun(client, order, config, **more):
     """A task that tells the hook about itself, and that nobody waits for."""
@@ -574,7 +577,7 @@ async def agent_framework_can_use_it_as_openai(s, http):
         order = "tools " + json.dumps([["paint", {"color": Client.__name__}]])
         assert (await agent.run(order, session=session)).text == "done" and painted == [Client.__name__]
         stream = agent.run(f"say streamed {Client.__name__}", session=session, stream=True); pieces = [u.text async for u in stream if u.text]
-        assert len(pieces) > 1 and (await stream.get_final_response()).text.strip() == f"streamed {Client.__name__}", (Client, pieces)
+        assert len(pieces) > (0 if IS_FAR else 1) and (await stream.get_final_response()).text.strip() == f"streamed {Client.__name__}", (Client, pieces)
         assert talk(f"say streamed {Client.__name__}")[0]["content"] == f"say hello {Client.__name__}"
 
 TESTS = [a2a_news_survive_an_instance, a2a_news_dont_wait_for_slow_addresses, a2a_tasks_push_their_news, a2a_only_pushes_where_it_may, a2a_tasks_ask_for_approval, ag_ui_runs_stop_for_approval, openai_responses_ask_for_approval, mcp_clients_can_be_asked, agent_framework_can_approve, ag_ui_pages_have_tools_and_a_state, openai_chat_completions_work, openai_responses_work, results_and_questions_can_come_together, a_thread_that_was_refused_can_be_sent_again, other_programs_are_kept_within_limits, agent_framework_can_use_it_as_openai, a2a_streams_an_answer, a2a_goes_on_with_a_conversation, a2a_adds_to_cancels_and_follows_a_task, a2a_files_and_failures_get_through, ag_ui_events_are_valid, mcp_offers_the_agents_as_tools,
@@ -583,7 +586,7 @@ TESTS = [a2a_news_survive_an_instance, a2a_news_dont_wait_for_slow_addresses, a2
 async def attempt(test, s):
     began = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=30) as http: await asyncio.wait_for(test(s, http), 80)
+        async with httpx.AsyncClient(timeout=30) as http: await asyncio.wait_for(test(s, http), 200 if IS_FAR else 80)
         print(f"ok   {test.__name__.replace('_', ' ')} ({time.monotonic() - began:.1f} s)", flush=True); return True
     except BaseException as problem:
         print(f"FAIL {test.__name__.replace('_', ' ')}: {type(problem).__name__}: {str(problem)[:700]}\n{''.join(traceback.format_exception(problem)[-4:])[:2500]}", flush=True); return False
@@ -596,6 +599,7 @@ async def main():
     server = await asyncio.to_thread(lambda: Server(database, PUSH_ALLOWED=PUSH_ALLOWED).ready())
     try: passed = await asyncio.gather(*(attempt(t, server) for t in chosen))
     finally: server.kill(); psql(f"DROP DATABASE {database} WITH (FORCE)")
+    if not all(passed): print("--- shared server log\n" + "\n".join(l for l in server.output().splitlines() if not l.startswith("run completed"))[-4000:])
     print(f"{sum(passed)} passed, {len(passed) - sum(passed)} failed"); return not all(passed)
 
 if __name__ == "__main__": sys.exit(asyncio.run(main()))

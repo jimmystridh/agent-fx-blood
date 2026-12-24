@@ -103,6 +103,14 @@ test "items in memory are changed together or not at all" {
 /// The databases' own emulators, or nothing if they aren't running.
 fn emulator(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
 
+/// The token of a real database, or the one that the emulator takes.
+pub fn firestore_token() -> str needs { std.sys.Env } { std.sys.Env.var("GOOGLE_TOKEN") ?? "owner" }
+
+/// The emulator, or a real database if there are FIRESTORE_PROJECT, FIRESTORE_DATABASE and GOOGLE_TOKEN, too.
+pub fn some_firestore(url: str, collection: str) -> Firestore needs { std.sys.Env } {
+    Firestore { url: url.clone(), project: std.sys.Env.var("FIRESTORE_PROJECT") ?? "demo", database: std.sys.Env.var("FIRESTORE_DATABASE") ?? "(default)", collection: collection.clone() }
+}
+
 /// Everybody who has the emulator has this key.
 const EMULATOR_KEY: str = "C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw=="
 
@@ -136,11 +144,11 @@ test "Cosmos DB does with items what memory does" {
 }
 
 test "Firestore does with items what memory does" {
-    provide { std.sys.Host, http.LiteralLookup, agent.models.Credentials.Fixed("owner"), Wire.Http } {
+    provide { std.sys.Host, http.LiteralLookup, Wire.Http } {
         let url = emulator("FIRESTORE_URL")
         if url.is_empty() { return }
         let part = fresh_part()?
-        let all = provide { Items.InFirestore(Firestore { url, project: "demo", collection: "items_tests" }) } { told(part) }
+        let all = provide { agent.models.Credentials.Fixed(firestore_token()) } { provide { Items.InFirestore(some_firestore(url, "items_tests")) } { told(part) } }
         let same = as_first(all, part)
         let wanted = expected()?
         for i in 0..same.len() { assert "$i: ${same[i]}" == "$i: ${wanted[i]}" }
