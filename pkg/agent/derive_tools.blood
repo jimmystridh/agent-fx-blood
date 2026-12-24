@@ -2,6 +2,8 @@ namespace agent
 
 /// Marks one operation of a `@derive(agent.Tools)` service with `safe_to_retry: true`, `most_calls: 3`
 /// or `needs_approval: true`, or several of them: `@agent.tool(needs_approval: true)`. See [[ToolSpec]].
+/// For a [[Guard]], there are also the fields of [[Trust]]: `results: .trusted`, `secrecy: .private`,
+/// `takes_untrusted: true` and `takes_up_to: .public`.
 pub trait tool {}
 
 /// Turns every operation of a service into a tool, as `layer {T}.Tools: agent.Toolbox`.
@@ -58,9 +60,26 @@ pub fn agent.internal.encoded<T: std.Json>(value: T) -> str { std.json.encode(va
 pub fn agent.internal.text(value: str) -> str { value.clone() }
 pub fn agent.internal.done(_value: ()) -> str { "done" }
 
-pub fn agent.internal.with_spec(move specs: Vec<ToolSpec>, name: str, description: str, schema: str, safe_to_retry: bool, most_calls: u64, needs_approval: bool) -> Vec<ToolSpec> {
-    specs.push(ToolSpec { name: name.clone(), description: description.clone(), schema: schema.clone(), safe_to_retry, most_calls, needs_approval })
+pub fn agent.internal.with_spec(move specs: Vec<ToolSpec>, name: str, description: str, schema: str, safe_to_retry: bool, most_calls: u64, needs_approval: bool, results: str, secrecy: str, takes_untrusted: bool, takes_up_to: str) -> Vec<ToolSpec> {
+    let trust = Trust {
+        results: if results.is_empty() { .None } else if results == "trusted" { .Some(.trusted) } else { .Some(.untrusted) }
+        secrecy: secrecy_named(secrecy, .public)
+        takes_untrusted
+        takes_up_to: secrecy_named(takes_up_to, .user_only)
+    }
+    specs.push(ToolSpec { name: name.clone(), description: description.clone(), schema: schema.clone(), safe_to_retry, most_calls, needs_approval, trust })
     specs
+}
+
+fn is_secrecy(name: str) -> bool { name.is_empty() || name == "public" || name == "private" || name == "user_only" }
+
+fn secrecy_named(name: str, otherwise: Secrecy) -> Secrecy {
+    match name {
+        "public" => .public
+        "private" => .private
+        "user_only" => .user_only
+        _ => otherwise
+    }
 }
 
 fn refuse(op: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: op.clone(), reason: reason.clone() } }
@@ -100,14 +119,24 @@ pub fn derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         let safe_to_retry = false
         let most_calls: i64 = 0
         let needs_approval = false
+        let results = ""
+        let secrecy = ""
+        let takes_untrusted = false
+        let takes_up_to = ""
         for a in op.attrs {
             if a.by.id == marker.id {
                 safe_to_retry = std.meta.attr_bool(a.args, "safe_to_retry")?
                 most_calls = std.meta.attr_int(a.args, "most_calls", 0)?
                 needs_approval = std.meta.attr_bool(a.args, "needs_approval")?
+                results = std.meta.attr_variant(a.args, "results")? ?? ""
+                secrecy = std.meta.attr_variant(a.args, "secrecy")? ?? ""
+                takes_untrusted = std.meta.attr_bool(a.args, "takes_untrusted")?
+                takes_up_to = std.meta.attr_variant(a.args, "takes_up_to")? ?? ""
             }
         }
         if most_calls < 0 { fail refuse(name, "most_calls can't be negative") }
+        if !results.is_empty() && results != "trusted" && results != "untrusted" { fail refuse(name, "results are .trusted or .untrusted") }
+        if !is_secrecy(secrecy) || !is_secrecy(takes_up_to) { fail refuse(name, "a secrecy is .public, .private or .user_only") }
         let params: std.meta.Expr = quote { $no_params() }
         let no_doc = std.meta.str_lit(mut b, "")
         let values: Vec<std.meta.CallArg> = []
@@ -128,7 +157,11 @@ pub fn derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         let safe = std.meta.bool_lit(mut b, safe_to_retry)
         let most = std.meta.u64_lit(mut b, most_calls.to_u64())
         let asks = std.meta.bool_lit(mut b, needs_approval)
-        specs = quote { $with_spec(move $specs, $op_name, $doc, $object_schema(move $params), $safe, $most, $asks) }
+        let from = std.meta.str_lit(mut b, results)
+        let secret = std.meta.str_lit(mut b, secrecy)
+        let takes = std.meta.bool_lit(mut b, takes_untrusted)
+        let up_to = std.meta.str_lit(mut b, takes_up_to)
+        specs = quote { $with_spec(move $specs, $op_name, $doc, $object_schema(move $params), $safe, $most, $asks, $from, $secret, $takes, $up_to) }
         let raw = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: target, type_args: [], has_member: true, member: name.clone(), args: values })
         let invoke: std.meta.Expr = if op.sig.fails.len() > 0 { quote { $raw? } } else { raw }
         let shown: std.meta.Expr = match s.types[op.sig.return_type.id] {

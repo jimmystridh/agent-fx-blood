@@ -6,12 +6,14 @@ pub enum Event {
     /// More of what the model is thinking, if [[Config]] asks for that.
     ThoughtDelta { text: str }
     ToolStarted { id: str, name: str, args: str }
-    ToolFinished { id: str, content: str, is_error: bool }
+    /// See `Part.ToolResult`.
+    ToolFinished { id: str, content: str, is_error: bool, label: Option<Label> = .None, note: str = "" }
     /// The program that asked has to use this tool itself.
     ToolLeft { id: str, name: str, args: str }
     MessageAdded { message: Message }
     /// The model's turn has begun. `provider` and `model` are the names in the run's [[Config]].
-    ModelAsked { provider: str, model: str }
+    /// `system` holds its instructions and `tools` the names of what it can use.
+    ModelAsked { provider: str, model: str, system: str = "", tools: Vec<str> = [] }
     /// The model's turn has ended with an answer.
     TokensUsed { usage: Usage }
     StepStarted { step: str }
@@ -25,16 +27,22 @@ pub enum Event {
 }
 
 /// What a person has to approve before it's done: a tool call, or in a workflow whatever `what` says.
+/// With a tool call, `what` says why this one is asked about although the tool can be used freely
+/// otherwise, so approving the tool once and for all doesn't cover it.
+///
+/// If there is a `form`, it's a question instead, and `what` is the question. The form is the JSON Schema
+/// of the object that they have to fill in.
 @derive(std.Json, Eq, Show)
-pub struct Proposal { id: str, name: str = "", args: str = "", what: str = "" }
+pub struct Proposal { id: str, name: str = "", args: str = "", what: str = "", form: str = "" }
 
 /// `unanswered` means that the person wrote something else instead of deciding.
 @derive(std.Json, Eq, Show, Copy)
 pub enum Verdict { approved, declined, unanswered, nobody_to_ask }
 
 /// The answer to the [[Proposal]] with the same `id`. `note` is what the person said about it, if anything.
+/// `answer` is the form as they filled it in, as JSON.
 @derive(std.Json, Eq, Show)
-pub struct Decision { id: str, verdict: Verdict, note: str = "" }
+pub struct Decision { id: str, verdict: Verdict, note: str = "", answer: str = "" }
 
 pub fn Decision.is_approved(d: Decision) -> bool { d.verdict is .approved }
 
@@ -64,7 +72,7 @@ pub shareable service Events {
 pub layer Events.ApproveAll: Events needs { Events } {
     fn decide(_step: str, proposals: Vec<Proposal>) -> Vec<Decision> {
         let all: Vec<Decision> = []
-        for p in proposals { all.push(Decision { id: p.id.clone(), verdict: .approved }) }
+        for p in proposals { all.push(Decision { id: p.id.clone(), verdict: if p.form.is_empty() { .approved } else { .nobody_to_ask } }) }
         all
     }
     ..

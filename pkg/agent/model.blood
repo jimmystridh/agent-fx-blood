@@ -34,6 +34,8 @@ pub struct Request {
     /// Whether the provider may search the web. A layer that can't offer it fails the request.
     web_search: bool = false
     run_code: bool = false
+    remote: Vec<RemoteTool> = []
+    cites_files: bool = false
     show_thoughts: bool = false
     /// The step in which text is reported. See [[Events]].
     step: str = ""
@@ -44,6 +46,8 @@ pub enum Stop {
     EndTurn
     ToolUse
     MaxTokens
+    /// The provider has to be asked again with its unfinished message, to go on with that.
+    Paused
     /// The agent passed the conversation on. See [[team]].
     HandedOver
     /// The model wants a tool that only the program that asked can use. See [[Toolbox.OfCaller]].
@@ -111,6 +115,13 @@ pub layer Model.Retry(policy: RetryPolicy): Model needs { Model, std.sys.Clock }
     }
 }
 
+/// Says that the model is asked now.
+fn Request.announced(r: Request) -> Event {
+    let tools: Vec<str> = []
+    for t in r.tools { tools.push(t.name.clone()) }
+    .ModelAsked { provider: r.provider.clone(), model: r.model.clone(), system: r.system.clone(), tools }
+}
+
 /// Asks the next of `others` when a model is missing, blocked or overloaded, or refuses, unless the
 /// user has already seen part of its answer. The models must share one API. Later requests start
 /// with the model that answered, so a run doesn't go back and forth.
@@ -123,7 +134,7 @@ pub layer Model.Fallback(others: Vec<str>): Model needs { Model, Events } {
             let asked = request.clone()
             if at > 0 {
                 asked.model = others[at - 1].clone()
-                Events.emit(request.step, .ModelAsked { provider: request.provider.clone(), model: asked.model.clone() })
+                Events.emit(request.step, asked.announced())
             }
             let outcome = try Model.reply(asked)
             match outcome {

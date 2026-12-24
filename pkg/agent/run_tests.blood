@@ -264,8 +264,9 @@ test "the stored form of a message stays the same" {
         .Opaque { provider: "anthropic", json: "{}" }
     ] }
     let stored = r#"{"role":"assistant","parts":[{"Text":{"text":"Hi"}},{"ToolCall":{"id":"1","name":"add","args":"{}"}},{"ToolResult":{"id":"1","content":"3","is_error":false}},{"Opaque":{"provider":"anthropic","json":"{}"}}]}"#
-    assert std.json.encode(m) == stored
     assert std.json.decode<agent.Message>(stored)? == m
+    // What is written now has more fields, which versions from before there were labels pass over.
+    assert std.json.encode(m) == stored.replace("\"is_error\":false", "\"is_error\":false,\"label\":null,\"note\":\"\"")
 }
 
 @derive(agent.Tools)
@@ -370,6 +371,17 @@ test "a model gets the user's files back, but not the pictures it made" {
         let asked = agent.Script.requests()[0].messages
         assert asked[0].parts.len() == 2 && asked[1].parts == [code, .Text { text: "Done" }]
         assert asked[2].text() == "[Note from the application: the user was shown a picture with the answer above, drawn with this code:\nplt.show()\n]\n\nThanks"
+    }
+}
+
+test "a model is shown its own drawings again" {
+    let picture: agent.Part = .File { id: "1", name: "a.png", media_type: "image/png", data: "AAAA" }
+    let gone: agent.Part = .File { id: "2", name: "b.png", media_type: "image/png", data: "" }
+    let history = [agent.Message.user("Draw a cat"), agent.Message { role: .assistant, parts: [picture.clone(), gone, .Text { text: "Here" }] }]
+    provide { Tools, agent.Events.Ignore, agent.Model.Script([.say("ok")]) } {
+        let _ = agent.run(config(), history, "Make it blue")?
+        let asked = agent.Script.requests()[0].messages
+        assert asked[1].parts == [.Text { text: "Here" }] && asked[2].parts.len() == 3 && asked[2].parts[1] == picture
     }
 }
 

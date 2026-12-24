@@ -1,0 +1,148 @@
+namespace agent.own_tools_tests
+
+@derive(agent.Tools)
+shareable service Desk {
+    /// Reads a file.
+    @agent.tool(safe_to_retry: true)
+    fn look(name: str) -> str
+
+    /// Changes a file.
+    fn change(name: str) -> str
+}
+
+layer Desk.Live: Desk {
+    fn look(name: str) -> str { "$name is empty" }
+    fn change(name: str) -> str { "$name changed" }
+}
+
+bundle Room = { std.tasks.PoolTasks, Desk.Live, agent.Toolbox.Empty, Desk.Tools, agent.Events.Record }
+
+fn result(m: agent.Message) -> str {
+    let out = ""
+    for p in m.parts { if p is .ToolResult { content, is_error, .. } { out.push(if is_error { "!$content" } else { content }) } }
+    out
+}
+
+fn offered(turn: u64) -> str needs { agent.Script } {
+    let names: Vec<str> = []
+    for t in agent.Script.requests()[turn].tools { names.push(t.name.clone()) }
+    std.text.join(names, " ")
+}
+
+fn todos(args: str) -> agent.ScriptStep { agent.ScriptStep.use_tool("t", "update_todos", args) }
+
+test "a to-do list is kept in the conversation" {
+    let config = agent.Config { model: "m", keeps_todos: true }
+    let steps: Vec<agent.ScriptStep> = [todos(r#"{"add":["Read","Write"]}"#), todos(r#"{"done":[{"id":1,"how":"read all"}],"add":["Check"]}"#), todos(r#"{"done":[{"id":9}]}"#), .say("More later.")]
+    provide { Room, agent.Model.Script(steps) } {
+        let out = agent.run(config, [], "Do it")?
+        assert result(out.added[6]) == "!there is no step 9"
+        let list = agent.todos_in(out.added)
+        assert list == [agent.Todo { id: 1, title: "Read", is_done: true, how: "read all" }, agent.Todo { id: 2, title: "Write" }, agent.Todo { id: 3, title: "Check" }]
+        // The next question finds it as it was, even after a summary.
+        assert agent.todos_in(agent.with_summary(out.added, "They work.", 0)) == list
+        assert agent.with_summary(out.added, "They work.", 0)[0].text().contains("Check")
+    }
+}
+
+test "changes in one message build on each other" {
+    let both = agent.ScriptStep.Reply { reply: agent.Reply { parts: [.ToolCall { id: "1", name: "update_todos", args: r#"{"add":["A"]}"# }, .ToolCall { id: "2", name: "update_todos", args: r#"{"add":["B"]}"# }], stop: .ToolUse } }
+    provide { Room, agent.Model.Script([both, .say("Ok.")]) } {
+        assert agent.todos_in(agent.run(agent.Config { model: "m", keeps_todos: true }, [], "Do it")?.added).len() == 2
+    }
+}
+
+test "an agent goes on until its list is done" {
+    let config = agent.Config { model: "m", keeps_todos: true, until: .TodosDone {} }
+    provide { Room, agent.Model.Script([todos(r#"{"add":["A"]}"#), .say("I stop here."), todos(r#"{"done":[{"id":1}]}"#), .say("All done.")]) } {
+        let out = agent.run(config, [], "Do it")?
+        assert out.text == "All done." && out.added[4].is_from_application() && out.added[4].text().contains("- 1: A")
+        assert !out.added[0].is_from_application()
+    }
+    let brief = agent.Config { model: "m", keeps_todos: true, until: .TodosDone { most_rounds: 1 } }
+    provide { Room, agent.Model.Script([todos(r#"{"add":["A"]}"#), .say("I stop here."), .say("I really do.")]) } { assert agent.run(brief, [], "Do it")?.text == "I really do." }
+    let poor = agent.Config { model: "m", keeps_todos: true, until: .TodosDone {}, most_tokens: 20 }
+    provide { Room, agent.Model.Script([todos(r#"{"add":["A"]}"#), .say("I stop here.")]) } { assert agent.run(poor, [], "Do it")?.text == "I stop here." }
+}
+
+test "another look decides whether the aim is met" {
+    let config = agent.Config { model: "m", until: .Judged { aim: "Two examples" } }
+    provide { Room, agent.Model.Script([.say("One."), .say(r#"{"is_finished":false,"missing":"The second example."}"#), .say("Two."), .say(r#"{"is_finished":true,"missing":""}"#)]) } {
+        let out = agent.run(config, [], "Give examples")?
+        let asked = agent.Script.requests()
+        assert out.text == "Two." && out.added.len() == 4 && out.added[2].text().contains("The second example.")
+        assert asked[1].step == "check" && asked[1].answer.is_some() && asked[1].messages[0].text().contains("The aim: Two examples")
+        assert out.usage.input_tokens == 20
+    }
+}
+
+fn plan_first() -> agent.Config {
+    agent.Config { model: "m", modes: [
+        agent.Mode { name: "plan", about: "To find out what to do", instructions: "Change nothing.", tools: ["look"] }
+        agent.Mode { name: "act", about: "To do it", instructions: "Do what was planned.", needs_approval: true }
+    ] }
+}
+
+test "an agent plans first, and acts once the user agrees" {
+    let steps: Vec<agent.ScriptStep> = [.use_tool("1", "change", r#"{"name":"a"}"#), .use_tool("2", "change_mode", r#"{"mode":"act"}"#), .use_tool("3", "change", r#"{"name":"a"}"#), .say("Done.")]
+    provide { Room, agent.Events.Decided([agent.Decision { id: "2", verdict: .approved }]), agent.Model.Script(steps.clone()) } {
+        let out = agent.run(plan_first(), [], "Change a")?
+        assert result(out.added[2]) == "!There is no tool named change." && result(out.added[4]) == "You are in the mode act now. Do what was planned." && result(out.added[6]) == "a changed"
+        assert offered(0) == "look change_mode" && offered(2) == "look change change_mode"
+        assert agent.mode_in(plan_first().modes, agent.with_summary(out.added, "Short", 0)) is .Some(m) && m.name == "act"
+    }
+    provide { Room, agent.Model.Script(steps) } {
+        let out = agent.run(plan_first(), [], "Change a")?
+        assert result(out.added[6]).starts_with("!There is no tool")
+    }
+}
+
+test "the user can change the mode too" {
+    provide { Room, agent.Model.Script([.say("Ok.")]) } {
+        let _ = agent.run(plan_first(), [agent.mode_message(plan_first().modes[1])], "Go")?
+        assert offered(0) == "look change change_mode"
+    }
+}
+
+test "an agent asks its user and waits for the answer" {
+    let config = agent.Config { model: "m", asks_user: true }
+    let asks = agent.ScriptStep.use_tool("1", "ask_user", r#"{"question":"Which one?","choices":["Red","Blue"]}"#)
+    provide { Room, agent.Events.Decided([agent.Decision { id: "1", verdict: .approved, answer: r#"{"answer":"Blue"}"# }]), agent.Model.Script([asks.clone(), .say("Blue it is.")]) } {
+        assert result(agent.run(config, [], "Paint")?.added[2]) == "Blue"
+    }
+    provide { Room, agent.Model.Script([asks, .say("Red then.")]) } { assert result(agent.run(config, [], "Paint")?.added[2]).starts_with("!Nobody can answer") }
+}
+
+/// What to book.
+@derive(std.Json, agent.Schema, Eq, Show)
+struct Trip {
+    /// The city to go to
+    to: str
+    nights: u64
+}
+
+/// Answers every question with the same form.
+layer agent.Events.Fills(answer: str): agent.Events needs { agent.Events } {
+    fn decide(_step: str, proposals: Vec<agent.Proposal>) -> Vec<agent.Decision> {
+        let all: Vec<agent.Decision> = []
+        for p in proposals { all.push(agent.Decision { id: p.id.clone(), verdict: if p.form.contains("answer") || p.form.contains("nights") { .approved } else { .declined }, answer: answer.clone() }) }
+        all
+    }
+    ..
+}
+
+test "a workflow asks a person to fill in a form" {
+    provide { Room, agent.Steps.Of(agent.Progress { added: [] }), agent.Events.Fills(r#"{"to":"Rome","nights":2}"#) } {
+        let trip = agent.ask_person<Trip>("trip", "Where to?")?
+        assert trip.value == .Some(Trip { to: "Rome", nights: 2 }) && trip.verdict is .approved
+    }
+    provide { Room, agent.Steps.Of(agent.Progress { added: [] }), agent.Events.Fills(r#"{"answer":3}"#) } { assert agent.ask_person<u64>("n", "How many?")?.value == .Some(3) }
+    provide { Room, agent.Steps.Of(agent.Progress { added: [] }) } { assert agent.ask_person<bool>("sure", "Sure?")? == agent.FromPerson { value: .None, verdict: .nobody_to_ask } }
+}
+
+test "a question that can't be read is an error for the model" {
+    provide { std.tasks.PoolTasks, agent.Toolbox.Empty, agent.Events.Record, agent.Model.Script([.use_tool("1", "ask_user", r#"{"question":5}"#), .say("Never mind.")]) } {
+        let out = agent.run(agent.Config { model: "m", asks_user: true }, [], "Hi")?
+        assert out.added[2].parts[0] is .ToolResult { is_error, .. } && is_error && out.text == "Never mind."
+    }
+}

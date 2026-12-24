@@ -128,3 +128,14 @@ test "every step needs its own name" {
         assert (try agent.ask("", config(), "hi")) == .Err(.RepeatedStep { step: "" })
     }
 }
+
+test "work that mustn't be done twice is only done again if a person says so" {
+    let open = agent.Progress { added: [], steps: [agent.StepProgress { step: "pay", begun: 1, is_open: true }] }
+    provide { agent.Events.Record, agent.Steps.Of(agent.Progress { added: [] }) } { assert agent.step_once<str>("pay", "pay 5 kr", { => "paid" })? == .Some("paid") }
+    provide { agent.Events.Record, agent.Steps.Of(open) } { assert agent.step_once<str>("pay", "pay 5 kr", { => "paid" })? == .None }
+    for (verdict, paid) in [(agent.Verdict.approved, Option<str>.Some("paid")), (.declined, .None)] {
+        provide { agent.Events.Record, agent.Events.Decided([agent.Decision { id: "pay/again 1", verdict }]), agent.Steps.Of(open) } {
+            assert agent.step_once<str>("pay", "pay 5 kr", { => "paid" })? == paid
+        }
+    }
+}

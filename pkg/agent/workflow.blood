@@ -1,9 +1,10 @@
 namespace agent
 
 /// What an interrupted attempt had done in one step: its result as JSON if it finished, and
-/// otherwise how far the agent in it got.
+/// otherwise how far the agent in it got. `begun` is how often it was begun, and `is_open` whether the last
+/// time was interrupted.
 @derive(std.Json, Eq, Show)
-pub struct StepProgress { step: str, result: Option<str> = .None, added: Vec<Message> = [], started: Vec<str> = [], results: Vec<Part> = [], asked: Vec<str> = [], decisions: Vec<Decision> = [], turns_forgiven: u64 = 0 }
+pub struct StepProgress { step: str, result: Option<str> = .None, added: Vec<Message> = [], started: Vec<str> = [], results: Vec<Part> = [], asked: Vec<str> = [], decisions: Vec<Decision> = [], turns_forgiven: u64 = 0, begun: u64 = 0, is_open: bool = false }
 
 /// Knows which steps of this run are done.
 pub shareable service Steps {
@@ -47,16 +48,56 @@ pub fn step<T: std.Json>(name: str, work: () -> T fails E) -> T needs { Steps, E
     value
 }
 
+/// Like [[step]], but for work that mustn't be done twice, such as a payment. If it was interrupted, nobody
+/// knows whether it was done, so a person decides whether to do it now. None if they don't want that, or
+/// can't be asked. `what` says what the work is.
+pub fn step_once<T: std.Json>(name: str, what: str, work: () -> T fails E) -> Option<T> needs { Steps, Events } fails { RunError, E } {
+    let before = Steps.begin(name)?
+    if before.result is .Some(saved) { return .Some(decoded<T>(name, saved)?) }
+    if before.is_open && !approve("$name/again ${before.begun}", "This was interrupted, and it may have been done already: $what. Do it now?")?.is_approved() { return .None }
+    Events.emit("", .StepStarted { step: name.clone() })
+    Events.commit()
+    errdefer Events.emit("", .StepFailed { step: name.clone() })
+    let value = work()?
+    finish_step(name, value)
+    .Some(value)
+}
+
 /// Has a person approve something in a step of its own, such as a plan before the work begins, and
 /// waits for the answer. `what` is all they get to see, so it has to say everything that matters. The
 /// answer is only for that text: if it's another one when the run goes on, they are asked again. So
 /// put it together from the results of saved steps.
-pub fn approve(name: str, what: str) -> Decision needs { Steps, Events } fails { RunError } {
+pub fn approve(name: str, what: str) -> Decision needs { Steps, Events } fails { RunError } { ask_in_form(name, what, "")? }
+
+/// What a person filled in. Without a `value`, `verdict` says why.
+@derive(Eq, Show)
+pub struct FromPerson<T> { value: Option<T>, verdict: Verdict, note: str = "" }
+
+/// Has a person answer `question` in a step of its own, and waits for that. They fill in a form with the
+/// fields of `T`, whose comments they see, or just one field if `T` is a text, a number, a yes or no or a
+/// choice. As in [[approve]], the answer is only for that question.
+pub fn ask_person<T: std.Json + Schema>(name: str, question: str) -> FromPerson<T> needs { Steps, Events } fails { RunError } {
+    let schema = agent.internal.schema<T>()
+    let is_form = schema.starts_with("{\"type\":\"object\"")
+    let d = ask_in_form(name, question, if is_form { schema } else { "{\"type\":\"object\",\"properties\":{\"answer\":$schema},\"required\":[\"answer\"],\"additionalProperties\":false}" })?
+    if !d.is_approved() { return FromPerson { value: .None, verdict: d.verdict, note: d.note.clone() } }
+    let answer = if is_form { d.answer.clone() } else { only_field(d.answer) }
+    FromPerson { value: .Some(decoded<T>(name, answer)?), verdict: d.verdict, note: d.note.clone() }
+}
+
+fn only_field(answer: str) -> str {
+    let read = try std.json.Value.parse(answer)
+    if read is .Ok(v) && v.get_view("answer") is .Some(a) { a.encode() } else { "null" }
+}
+
+/// Like [[ask_person]], with the form as a JSON Schema of an object, for programs that only know at run time
+/// what they need. The answer is JSON that fits it. An empty `form` only asks for a yes or a no.
+pub fn ask_in_form(name: str, what: str, form: str) -> Decision needs { Steps, Events } fails { RunError } {
     let before = Steps.begin(name)?
     if before.result is .Some(saved) { return decoded<Decision>(name, saved)? }
     Events.emit("", .StepStarted { step: name.clone() })
-    let id = std.enc.hex_str(std.hash.blake3(std.bytes.of_str(what)))
-    let proposals: Vec<Proposal> = [Proposal { id: id.clone(), what: what.clone() }]
+    let id = std.enc.hex_str(std.hash.blake3(std.bytes.of_str("$what$form")))
+    let proposals: Vec<Proposal> = [Proposal { id: id.clone(), what: what.clone(), form: form.clone() }]
     let decision = decision_on(id, before.decisions) ?? decision_on(id, Events.decide(name, proposals)) ?? nobody_approves(proposals)[0].clone()
     finish_step(name, decision)
     decision
@@ -64,11 +105,14 @@ pub fn approve(name: str, what: str) -> Decision needs { Steps, Events } fails {
 
 /// Lets an agent work on `input` in a step of its own, outside the conversation. If it is
 /// interrupted, it goes on from its last message or tool call, like any other run.
-pub fn ask(step: str, config: Config, input: str) -> str needs { Model, Toolbox, Events, Steps, std.tasks.Tasks } fails { RunError } {
+pub fn ask(step: str, config: Config, input: str) -> str needs { Model, Toolbox, Events, Steps, std.tasks.Tasks } fails { RunError } { ask_after(step, config, [], input)? }
+
+/// Like [[ask]], in a conversation that the workflow keeps itself. `said` is what was said in it before.
+pub fn ask_after(step: str, config: Config, said: [Message], input: str) -> str needs { Model, Toolbox, Events, Steps, std.tasks.Tasks } fails { RunError } {
     let before = Steps.begin(step)?
     if before.result is .Some(saved) { return decoded<str>(step, saved)? }
     errdefer Events.emit("", .StepFailed { step: step.clone() })
-    let text = work_in(step, config, input, before, .None)?.text
+    let text = work_in(step, config, input, before, .None, said)?.text
     finish_step(step, text)
     text
 }
@@ -81,7 +125,7 @@ pub fn ask_for<T: std.Json + Schema>(step: str, config: Config, input: str) -> T
     errdefer Events.emit("", .StepFailed { step: step.clone() })
     let schema = agent.internal.answer_schema<T>()
     while before.added.len() > 1 && is_unusable<T>(before.added[before.added.len() - 1]) { let _ = before.added.pop() ?? Message.user("") }
-    let outcome = work_in(step, config, input, before, .Some(schema.clone()))?
+    let outcome = work_in(step, config, input, before, .Some(schema.clone()), [])?
     let value = decoded<T>(step, outcome.text) catch {
         RunError.Unusable { .. } => provide { Toolbox.WithoutCallers } { decoded<T>(step, work(step, config, [], Progress { added: without_answer(outcome.added) }, .Some(schema))?.text)? }
         _ => ?
@@ -110,7 +154,7 @@ pub fn ask_each(step: str, config: Config, inputs: [str]) -> Vec<Result<str, Run
 }
 
 /// The caller's own tools are left out, since a step can't end halfway and wait for the caller.
-fn work_in(step: str, config: Config, input: str, before: StepProgress, answer: Option<str>) -> Outcome needs { Model, Toolbox, Events, std.tasks.Tasks } fails { RunError } {
+fn work_in(step: str, config: Config, input: str, before: StepProgress, answer: Option<str>, said: [Message]) -> Outcome needs { Model, Toolbox, Events, std.tasks.Tasks } fails { RunError } {
     Events.emit("", .StepStarted { step: step.clone() })
     let progress = Progress { added: before.added.clone(), started: before.started.clone(), results: before.results.clone(), asked: before.asked.clone(), decisions: before.decisions.clone(), turns_forgiven: before.turns_forgiven }
     if progress.added.is_empty() {
@@ -118,5 +162,5 @@ fn work_in(step: str, config: Config, input: str, before: StepProgress, answer: 
         Events.emit(step, .MessageAdded { message: question.clone() })
         progress.added.push(question)
     }
-    provide { Toolbox.WithoutCallers } { work(step, config, [], progress, answer)? }
+    provide { Toolbox.WithoutCallers } { work(step, config, said, progress, answer)? }
 }

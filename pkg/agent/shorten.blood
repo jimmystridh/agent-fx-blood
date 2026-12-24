@@ -16,8 +16,8 @@ pub fn estimated_tokens(messages: [Message]) -> u64 {
             tokens += match p {
                 .Text { text } => text.len() / BYTES_PER_TOKEN
                 .ToolCall { args, .. } => args.len() / BYTES_PER_TOKEN
-                .ToolResult { content, .. } => content.len() / BYTES_PER_TOKEN
-                .File { .. } | .Opaque { .. } | .Sources { .. } | .Thought { .. } | .Code { .. } => 0
+                .ToolResult { content, .. } => if picture_in(content).is_some() { TOKENS_OF_PICTURE } else { content.len() / BYTES_PER_TOKEN }
+                .File { .. } | .Opaque { .. } | .Sources { .. } | .Thought { .. } | .Code { .. } | .Used { .. } => 0
             }
         }
     }
@@ -31,7 +31,11 @@ pub fn summary_messages(summary: str, replaced: [Message]) -> Vec<Message> {
     for m in replaced { if m.role is .user { for p in m.parts { if p is .File { .. } { files.push(p.clone()) } } } }
     let answer = Message { role: .assistant, parts: [.Text { text: "Thanks, I'll go on from there." }] }
     if last_hand_over(replaced) is .Some(to) { answer.parts.push(.Opaque { provider: HAND_OVER.clone(), json: std.json.encode(HandOver { to }) }) }
-    [Message.user_with(files, "The conversation so far, in short:\n\n$summary"), answer]
+    for p in kept_state(replaced) { answer.parts.push(p.clone()) }
+    let text = "The conversation so far, in short:\n\n$summary"
+    let todos = todos_in(replaced)
+    if !todos.is_empty() { text.push("\n\nThe assistant's to-do list:\n${std.json.encode(todos)}") }
+    [Message.user_with(files, text), answer]
 }
 
 /// Applies an `Event.HistoryShortened` to the messages it was about.
@@ -55,6 +59,8 @@ fn messages_to_keep(history: [Message], most_tokens: u64) -> u64 {
     kept
 }
 
+const TOKENS_OF_PICTURE: u64 = 1500
+
 fn cut_to(text: str, bytes: u64) -> str { if text.len() <= bytes { text.clone() } else { "${text[0..text.floor_char_boundary(bytes)]}…" } }
 
 /// A conversation as plain text, without what only matters to a provider.
@@ -63,10 +69,11 @@ pub fn transcript(messages: [Message]) -> str {
     for m in messages {
         for p in m.parts {
             match p {
-                .Text { text } => out.push("${if m.role is .assistant { "Assistant" } else { "User" }}: $text\n\n")
+                .Text { text } => out.push("${if m.role is .assistant { "Assistant" } else if m.is_from_application() { "Application" } else { "User" }}: $text\n\n")
                 .ToolCall { name, args, .. } => out.push("Assistant used $name: ${cut_to(args, LONGEST_RESULT_TO_SUMMARISE)}\n\n")
-                .ToolResult { content, .. } => out.push("Result: ${cut_to(content, LONGEST_RESULT_TO_SUMMARISE)}\n\n")
+                .ToolResult { content, .. } => out.push(if picture_in(content).is_some() { "Result: a picture\n\n" } else { "Result: ${cut_to(content, LONGEST_RESULT_TO_SUMMARISE)}\n\n" })
                 .File { name, .. } => out.push("${if m.role is .assistant { "Assistant made the picture" } else { "User sent the file" }} $name\n\n")
+                .Used { name, args, output, .. } => out.push("Assistant used $name: ${cut_to(args, LONGEST_RESULT_TO_SUMMARISE)}\nResult: ${cut_to(output, LONGEST_RESULT_TO_SUMMARISE)}\n\n")
                 .Code { code, output, .. } => out.push("Assistant ran this code:\n${cut_to(code, LONGEST_RESULT_TO_SUMMARISE)}\nResult: ${cut_to(output, LONGEST_RESULT_TO_SUMMARISE)}\n\n")
                 .Opaque { .. } | .Sources { .. } | .Thought { .. } => {}
             }
@@ -87,14 +94,14 @@ pub fn shortened(config: Config, history: [Message]) -> Vec<Message> needs { Mod
         model: config.model.clone()
         provider: config.provider.clone()
         system: SUMMARISING.clone()
-        messages: [Message.user(transcript(history[0..history.len - kept]))]
+        messages: [Message.user(transcript(seen_with(history[0..history.len - kept], config.guard)))]
         tools: []
         max_output_tokens: config.max_output_tokens
         effort: config.effort
         step: "summary"
     }
     Events.emit("", .StepStarted { step: "summary" })
-    Events.emit("summary", .ModelAsked { provider: config.provider.clone(), model: config.model.clone() })
+    Events.emit("summary", request.announced())
     let asked = try Model.reply(request)
     if asked is .Ok(reply) {
         Events.emit("summary", .TokensUsed { usage: reply.usage })

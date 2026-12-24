@@ -1,0 +1,147 @@
+namespace agent
+
+// Tools that somebody else runs: the model's provider, or a computer that the model is shown.
+
+/// A tool that the model's provider runs itself. Each layer for a model says which ones it can offer, and
+/// fails a request that asks for another.
+@derive(Eq, Show)
+pub enum RemoteTool {
+    /// Looks things up in documents that are kept at the provider. `stores` are its names for collections
+    /// of documents. Zero for `most_results` leaves that to the provider.
+    FileSearch { stores: Vec<str>, most_results: u64 = 0 }
+    /// Draws pictures. An empty `size` leaves it to the model.
+    DrawPictures { size: str = "" }
+    /// Uses the tools of an MCP server that the provider connects to, so it has to be on the internet. The
+    /// provider gets `token`, if there is one, and keeps it from the model.
+    ///
+    /// With a [[Guard]], a person approves each call. Without a provider that can wait for that, the server is
+    /// only offered if its `trust` says that nothing a stranger wrote can do harm with it.
+    Mcp { name: str, url: str, token: str = "", only: Vec<str> = [], approval: RemoteApproval = .EachCall, trust: Trust = Trust { takes_up_to: .public } }
+}
+
+/// Which calls to an MCP server a person has to approve first. Not every provider can wait for that, and
+/// those that can't fail the request unless it's `NoCall`.
+@derive(Eq, Show)
+pub enum RemoteApproval {
+    EachCall
+    AllBut { tools: Vec<str> }
+    NoCall
+}
+
+/// Joins the name of a remote server and that of its tool, in the names of calls that a provider wants to
+/// have approved. Tools can't have it in their names.
+const REMOTE_SEPARATOR: str = "/"
+
+/// The name of a call that the provider makes itself once it's approved.
+pub fn remote_name(server: str, tool: str) -> str { "$server$REMOTE_SEPARATOR$tool" }
+
+/// What the provider may run itself while a guard is on. It uses a server's tools without this library in
+/// between, so also after it has read what a stranger may have written.
+fn guarded(all: Vec<RemoteTool>, guard: Guard, context: Label) -> Vec<RemoteTool> {
+    let out: Vec<RemoteTool> = []
+    for t in all {
+        match t {
+            .Mcp { name, url, token, only, approval, trust } => {
+                let is_free = trust.takes_untrusted
+                if context.secrecy.rank() > trust.takes_up_to.rank() || (!is_free && (approval is .NoCall || !guard.asks)) { continue }
+                out.push(.Mcp { name: name.clone(), url: url.clone(), token: token.clone(), only: only.clone(), approval: if is_free { approval.clone() } else { .EachCall }, trust })
+            }
+            _ => out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// What the server is worth whose tool has the name `call`, as in [[remote_name]].
+fn trust_of_server(all: Vec<RemoteTool>, call: str) -> Trust {
+    for t in all { if t is .Mcp { name, trust, .. } && call.starts_with("$name$REMOTE_SEPARATOR") { return trust } }
+    Trust { takes_up_to: .public }
+}
+
+fn is_remote(name: str) -> bool { name.contains(REMOTE_SEPARATOR) }
+
+/// What the provider is told when a person approves its call.
+const APPROVED: str = "approved"
+
+// ---- Computers
+
+/// The tool that shows a model a computer. Its layer in [[Toolbox.OfComputer]] is offered in the form that
+/// the provider trained its models on, where it has one.
+pub const COMPUTER: str = "computer"
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct Point { x: i64, y: i64 }
+
+/// One thing to do on a computer. Positions are in the pixels of the pictures of its screen.
+@derive(std.Json, Eq, Show)
+pub enum Action {
+    /// `button` is left, right, middle, back or forward. `holding` are keys to hold down meanwhile.
+    Click { at: Point, button: str = "left", times: u64 = 1, holding: Vec<str> = [] }
+    /// Moves the pointer.
+    Point { at: Point }
+    Drag { path: Vec<Point> }
+    /// Turns the wheel, down and to the right if the numbers are above zero.
+    Scroll { at: Point, right: i64, down: i64 }
+    Write { text: str }
+    /// Presses keys together, such as CTRL and C.
+    Press { keys: Vec<str>, hold_ms: u64 = 0 }
+    Wait { ms: u64 }
+    /// Only looks at the screen.
+    Look
+}
+
+@derive(Eq, Show)
+pub struct Screen { media_type: str, data: Vec<u8> }
+
+/// A computer that a model may use. Give it one of its own, with nothing on it that it shouldn't see or do:
+/// what is on a screen can talk a model into things.
+pub shareable service Computer {
+    fn act(action: Action) fails { ToolError }
+    fn look() -> Screen fails { ToolError }
+}
+
+/// What a provider wants a person to agree to first, because something on the screen looks like a trick.
+@derive(std.Json, Eq, Show)
+pub struct Doubt { id: str, code: str = "", message: str = "" }
+
+@derive(std.Json, Eq, Show)
+pub struct ComputerUse { actions: Vec<Action>, doubts: Vec<Doubt> = [] }
+
+const COMPUTER_SCHEMA: str = r#"{"type":"object","properties":{"actions":{"type":"array","items":{"type":"object","description":"One of {\"Click\":{\"at\":{\"x\":1,\"y\":2},\"button\":\"left\",\"times\":1,\"holding\":[]}}, {\"Point\":{\"at\":{\"x\":1,\"y\":2}}}, {\"Drag\":{\"path\":[{\"x\":1,\"y\":2},{\"x\":3,\"y\":4}]}}, {\"Scroll\":{\"at\":{\"x\":1,\"y\":2},\"right\":0,\"down\":300}}, {\"Write\":{\"text\":\"hello\"}}, {\"Press\":{\"keys\":[\"CTRL\",\"C\"],\"hold_ms\":0}}, {\"Wait\":{\"ms\":500}}, {\"Look\":{}}"}}},"required":["actions"],"additionalProperties":false}"#
+
+/// Lets the model use a [[Computer]]. It does what the model asks for in order, and answers with a picture
+/// of the screen after that. With `needs_approval`, a person sees each step before it's taken.
+pub layer Toolbox.OfComputer(needs_approval: bool): Toolbox needs { Toolbox, Computer } {
+    fn specs() -> Vec<ToolSpec> {
+        let all = Toolbox.specs()
+        all.push(ToolSpec { name: COMPUTER.clone(), description: "Uses a computer: does the actions in order and returns a picture of its screen.", schema: COMPUTER_SCHEMA.clone(), needs_approval, trust: Trust { results: .Some(.untrusted) } })
+        all
+    }
+    fn call(name: str, args: str) -> str fails { ToolError } {
+        if name != COMPUTER { return Toolbox.call(name, args)? }
+        let wanted = std.json.decode<ComputerUse>(args) catch { std.json.Bad { expected, .. } => fail ToolError { why: "expected $expected" } }
+        for a in wanted.actions { if !(a is .Look) { Computer.act(a)? } }
+        let s = Computer.look()?
+        picture_result(s.media_type, s.data)
+    }
+}
+
+/// The doubts that a person has to know about before they approve a call, in words.
+fn doubts_in(name: str, args: str) -> str {
+    if name != COMPUTER { return "" }
+    let read = try std.json.decode<ComputerUse>(args)
+    let all: Vec<str> = []
+    if read is .Ok(u) { for d in u.doubts { all.push(if d.message.is_empty() { d.code.clone() } else { d.message.clone() }) } }
+    std.text.join(all, " ")
+}
+
+/// A tool's result that is a picture. Models that can see it get it as one.
+pub fn picture_result(media_type: str, data: Vec<u8>) -> str { "data:$media_type;base64,${std.enc.base64_str(data, .Standard)}" }
+
+/// The media type and the base64 data of a result that is a picture.
+pub fn picture_in(content: str) -> Option<(str, str)> {
+    if !content.starts_with("data:image/") { return .None }
+    let at = content.find(";base64,") catch { NotFound { .. } => return .None }
+    if at > 40 || content.contains("\n") { return .None }
+    .Some((content[5..at].clone(), content[at + 8..content.len()].clone()))
+}

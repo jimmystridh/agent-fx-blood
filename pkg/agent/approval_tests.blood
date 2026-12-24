@@ -195,7 +195,10 @@ test "a decision holds even if the tool doesn't need approval any more" {
 test "what a person says with an approval reaches the model" {
     let yes_but = agent.Decision { id: "1", verdict: .approved, note: "Only this once" }
     provide { Office, agent.Events.Decided([yes_but]), agent.Model.Script([calls([send("1", "Ada")]), .say("Done.")]) } {
-        assert results(agent.run(config(), [], "Write")?.added[2]) == ["sent to Ada\n\n[The user approved this call and said: Only this once]"]
+        let out = agent.run(config(), [], "Write")?
+        assert results(out.added[2]) == ["sent to Ada"]
+        let read = agent.Script.requests()[1].messages.clone()
+        assert results(read[read.len() - 1]) == ["sent to Ada\n\n[The user approved this call and said: Only this once]"]
     }
 }
 

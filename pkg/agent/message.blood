@@ -7,13 +7,16 @@ pub enum Role { user, assistant, tool }
 pub enum Part {
     Text { text: str }
     ToolCall { id: str, name: str, args: str }
-    ToolResult { id: str, content: str, is_error: bool }
+    /// `note` is what a person said when they approved the call. `label` is there if a [[Guard]] was.
+    ToolResult { id: str, content: str, is_error: bool, label: Option<Label> = .None, note: str = "" }
     /// Provider data that must be sent back unchanged, such as signed reasoning.
     Opaque { provider: str, json: str }
     /// A picture, PDF, recording or text from the user, or a picture that the model made. `data` is
-    /// base64, or empty where it is kept elsewhere under `id`.
+    /// base64, or empty where it is kept elsewhere under `id`. It can also say where the provider finds
+    /// it: `https://…`, `gs://…`, or `openai:ID` and `anthropic:ID` for a file that is kept there.
     File { id: str, name: str, media_type: str, data: str }
-    /// What the provider's own web search found. Models don't get it back.
+    /// What the answer is based on: pages that the provider's web search found, and documents. Models
+    /// don't get it back.
     ///
     /// `suggestions` is HTML that Google requires to be shown with the answer, exactly as it is. It
     /// isn't safe to put into a page, so give it a frame of its own.
@@ -22,10 +25,13 @@ pub enum Part {
     Thought { text: str }
     /// Code that the provider ran for the model, and what it printed. Models don't get it back.
     Code { language: str, code: str, output: str, failed: bool }
+    /// A tool that the provider used itself, such as one of an MCP server. Models don't get it back.
+    Used { name: str, args: str, output: str, failed: bool }
 }
 
+/// A page, or a place in a document. `page` counts from 1, and `quote` is the passage in question.
 @derive(std.Json, Eq, Show)
-pub struct Link { title: str, url: str }
+pub struct Link { title: str, url: str = "", file: str = "", page: u64 = 0, quote: str = "" }
 
 /// The message's text up to byte `end` relies on the link number `link`.
 @derive(std.Json, Eq, Show, Copy)
