@@ -132,6 +132,40 @@ test "Postgres finds the same as memory does" {
     }
 }
 
+/// Needs the databases' own emulators, at COSMOS_URL and FIRESTORE_URL. Without them, these say nothing.
+fn emulator(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+/// Everybody who has the emulator has this key.
+const EMULATOR_KEY: str = "C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw=="
+
+test "Cosmos DB finds the same as memory does" {
+    provide { std.sys.Host, http.LiteralLookup, agent.models.Credentials.AddedByProxy, agent.items.Wire.Http } {
+        let url = emulator("COSMOS_URL")
+        if url.is_empty() { return }
+        let at = agent.items.Cosmos { url, database: "tests", container: "vectors", key: EMULATOR_KEY }
+        for _ in 0..2 { agent.vectors.set_up_cosmos(at, 16, "diskANN")? }
+        let expected = provide { agent.vectors.Vectors.InMemory } { tried()? }
+        provide { agent.vectors.Vectors.InCosmos(at, 16) } {
+            let got = tried()?
+            for i in 0..expected.len() { assert "$i ${got[i]}" == "$i ${expected[i]}" }
+        }
+    }
+}
+
+test "Firestore finds the same as memory does" {
+    provide { std.sys.Host, http.LiteralLookup, agent.models.Credentials.Fixed("owner"), agent.items.Wire.Http } {
+        let url = emulator("FIRESTORE_URL")
+        if url.is_empty() { return }
+        let expected = provide { agent.vectors.Vectors.InMemory } { tried()? }
+        provide { agent.vectors.Vectors.InFirestore(agent.items.Firestore { url, project: "demo-vectors", collection: "vectors" }) } {
+            for _ in 0..2 {
+                let got = tried()?
+                for i in 0..expected.len() { assert "$i ${got[i]}" == "$i ${expected[i]}" }
+            }
+        }
+    }
+}
+
 /// Texts mean the same if they are about the same animal.
 layer agent.models.Embeddings.OfAnimals: agent.models.Embeddings {
     fn embed(texts: Vec<str>, purpose: agent.models.TextUse, dimensions: u64) -> Vec<Vec<f64>> fails { agent.ModelError } {

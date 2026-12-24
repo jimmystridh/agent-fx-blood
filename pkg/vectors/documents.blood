@@ -1,0 +1,45 @@
+namespace agent.vectors
+
+// What Cosmos DB and Firestore have in common here: a collection is a part of one container, and what it's
+// called is kept in a part for names.
+
+const NAMES: str = "names"
+
+/// IDs can be anything, and names in these databases can't.
+fn hashed(name: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(name)))[0..40].clone() }
+
+fn part_of(collection: str) -> str { "c:${hashed(collection)}" }
+
+fn not_there(e: agent.items.Error) -> VectorError {
+    match e {
+        .Unreachable { why } | .Refused { why } | .TooLarge { why } => .Store { why: why.clone() }
+        .Busy => .Store { why: "the database has too much to do" }
+        .Clash => .Store { why: "somebody else changed the same at the same time" }
+    }
+}
+
+/// How many changes go together, and how many bytes.
+const MOST_CHANGES: u64 = 100
+const MOST_CHANGED_BYTES: u64 = 1500000
+
+/// The numbers of the first and of the last change of each group, with those as large as `sizes`.
+fn in_groups(sizes: Vec<u64>) -> Vec<(u64, u64)> {
+    let groups: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..sizes.len() {
+        if i > from && (i - from == MOST_CHANGES || bytes + sizes[i] > MOST_CHANGED_BYTES) { groups.push((from, i)); from = i; bytes = 0 }
+        bytes += sizes[i]
+    }
+    if from < sizes.len() { groups.push((from, sizes.len())) }
+    groups
+}
+
+/// How many of the nearest records to rank, and of those with the most words.
+fn enough(q: Query) -> u64 { std.num.max(q.top + q.skip, 200) }
+
+fn json(s: str) -> str { std.json.encode(s) }
+
+fn text_in(d: std.json.Value, name: str) -> str { if d.get_view(name) is .Some(v) { (v.as_str() ?? "").clone() } else { "" } }
+
+fn count_in(d: std.json.Value, name: str) -> u64 { if d.get_view(name) is .Some(v) { v.as_u64() ?? 0 } else { 0 } }

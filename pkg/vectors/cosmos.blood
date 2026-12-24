@@ -1,0 +1,162 @@
+namespace agent.vectors
+
+/// Makes the container for [[Vectors.InCosmos]], in an account whose features include vector search for NoSQL. All
+/// its vectors have `length` numbers. `index` is `diskANN`, `quantizedFlat` or `flat`. Without a key, it only looks
+/// whether the container is there.
+pub fn set_up_cosmos(at: agent.items.Cosmos, length: u64, index: str) needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+    let vectors = "\"vectorEmbeddingPolicy\":{\"vectorEmbeddings\":[{\"path\":\"/vector\",\"dataType\":\"float32\",\"distanceFunction\":\"cosine\",\"dimensions\":$length}]}"
+    let indexes = "\"indexingPolicy\":{\"indexingMode\":\"consistent\",\"automatic\":true,\"includedPaths\":[{\"path\":\"/*\"}],\"excludedPaths\":[{\"path\":\"/vector/*\"},{\"path\":\"/text/?\"},{\"path\":\"/\\\"_etag\\\"/?\"}],\"vectorIndexes\":[{\"path\":\"/vector\",\"type\":${json(index)}}]}"
+    at.set_up(",$vectors,$indexes") catch { e => fail not_there(e) }
+}
+
+/// Keeps the records in Cosmos DB for NoSQL, in a container that [[set_up_cosmos]] made for vectors of `length`
+/// numbers. Up to a hundred records at a time are kept together, or none of them.
+pub layer Vectors.InCosmos(at: agent.items.Cosmos, length: u64): Vectors needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } {
+    fn put(collection: str, records: Vec<Record>) fails { VectorError } {
+        check(records, length)?
+        if records.is_empty() { return }
+        let part = part_of(collection)
+        let changes: Vec<str> = []
+        let sizes: Vec<u64> = []
+        for r in records {
+            let change = "{\"operationType\":\"Upsert\",\"resourceBody\":${cosmos_record(part, r)}}"
+            sizes.push(change.len())
+            changes.push(change)
+        }
+        try {
+            at.change(NAMES, ["{\"operationType\":\"Upsert\",\"resourceBody\":{\"id\":\"${hashed(collection)}\",\"part\":\"$NAMES\",\"name\":${json(collection)}}}"])?
+            for (from, to) in in_groups(sizes) { at.change(part, changes.slice(from, to))? }
+        } catch { e => fail not_there(e) }
+    }
+    fn get(collection: str, ids: Vec<str>) -> Vec<Record> fails { VectorError } {
+        those(records_in_cosmos(at, collection, "SELECT * FROM c WHERE ARRAY_CONTAINS(@ids, c.name)", [("@ids", std.json.encode(ids))], ids.len())?, ids)
+    }
+    fn list(collection: str, filter: Option<Filter>, order: Vec<Order>, top: u64, skip: u64) -> Vec<Record> fails { VectorError } {
+        let asked = CosmosAsked {}
+        // The order between values of different kinds is ours, so only the names and fields are fetched for it.
+        let all = records_in_cosmos(at, collection, "SELECT c.name, c.fields FROM c WHERE ${asked.fits(filter)}", asked.values, std.u64.MAX)?
+        let ids: Vec<str> = []
+        for r in page(all, order, top, skip) { ids.push(r.id.clone()) }
+        those(records_in_cosmos(at, collection, "SELECT * FROM c WHERE ARRAY_CONTAINS(@ids, c.name)", [("@ids", std.json.encode(ids))], ids.len())?, ids)
+    }
+    fn remove(collection: str, ids: Vec<str>) -> u64 fails { VectorError } {
+        let there = records_in_cosmos(at, collection, "SELECT c.name, c.fields FROM c WHERE ARRAY_CONTAINS(@ids, c.name)", [("@ids", std.json.encode(ids))], ids.len())?
+        remove_from_cosmos(at, collection, there)?
+        there.len()
+    }
+    fn search(collection: str, query: Query) -> Vec<Found> fails { VectorError } {
+        let near: Vec<Record> = []
+        // Nothing in the container has the length of another vector.
+        if query.vector.len() == length {
+            let asked = CosmosAsked { values: [("@vector", std.json.encode(query.vector))] }
+            near = records_in_cosmos(at, collection, "SELECT TOP ${enough(query)} * FROM c WHERE IS_DEFINED(c.vector) AND ${asked.fits(query.filter)} ORDER BY VectorDistance(c.vector, @vector)", asked.values, enough(query))?
+        }
+        let words = words_in(query.words)
+        if !words.is_empty() {
+            let asked = CosmosAsked { values: [("@words", std.json.encode(words))] }
+            let some = "SELECT c.name, (SELECT VALUE COUNT(1) FROM w IN c.words WHERE ARRAY_CONTAINS(@words, w)) AS there FROM c WHERE EXISTS(SELECT VALUE w FROM w IN c.words WHERE ARRAY_CONTAINS(@words, w)) AND ${asked.fits(query.filter)}"
+            let worded = (at.query(part_of(collection), some, asked.values, std.u64.MAX) catch { e => fail not_there(e) }).clone()
+            let ids = with_most_words(worded, enough(query), near)
+            for r in records_in_cosmos(at, collection, "SELECT * FROM c WHERE ARRAY_CONTAINS(@ids, c.name)", [("@ids", std.json.encode(ids))], ids.len())? { near.push(r.clone()) }
+        }
+        ranked(near, query)
+    }
+    fn collections() -> Vec<str> fails { VectorError } {
+        try {
+            let names: Vec<str> = []
+            for d in at.query(NAMES, "SELECT c.name FROM c ORDER BY c.name", [], std.u64.MAX)? {
+                let name = text_in(d, "name")
+                if !at.query(part_of(name), "SELECT TOP 1 c.id FROM c", [], 1)?.is_empty() { names.push(name) }
+            }
+            names
+        } catch { e => fail not_there(e) }
+    }
+    fn drop(collection: str) fails { VectorError } {
+        remove_from_cosmos(at, collection, records_in_cosmos(at, collection, "SELECT c.name, c.fields FROM c", [], std.u64.MAX)?)?
+    }
+}
+
+/// The IDs of those `worded` that have the most words, without those that are in `near`.
+fn with_most_words(worded: Vec<std.json.Value>, most: u64, near: Vec<Record>) -> Vec<str> {
+    let all: Vec<(u64, str)> = []
+    for d in worded { all.push((count_in(d, "there"), text_in(d, "name"))) }
+    all.sort_by({ a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { std.text.cmp(a.1, b.1) } })
+    let ids: Vec<str> = []
+    for (_, id) in all.slice(0, std.num.min(most, all.len())) { if !near.any({ r => r.id == id }) { ids.push(id.clone()) } }
+    ids
+}
+
+fn remove_from_cosmos(at: agent.items.Cosmos, collection: str, records: Vec<Record>) needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+    let changes: Vec<str> = []
+    for r in records { changes.push("{\"operationType\":\"Delete\",\"id\":\"${hashed(r.id)}\"}") }
+    loop (from: u64 = 0) {
+        if from >= changes.len() { return }
+        let to = std.num.min(from + MOST_CHANGES, changes.len())
+        at.change(part_of(collection), changes.slice(from, to)) catch { e => fail not_there(e) }
+        continue(to)
+    }
+}
+
+fn cosmos_record(part: str, r: Record) -> str {
+    let vector = if r.vector.is_empty() { "" } else { ",\"vector\":${std.json.encode(r.vector)}" }
+    "{\"id\":\"${hashed(r.id)}\",\"part\":\"$part\",\"name\":${json(r.id)},\"text\":${json(r.text)},\"fields\":${fields_of(r).encode()},\"words\":${std.json.encode(words_in(r.text))}$vector}"
+}
+
+fn records_in_cosmos(at: agent.items.Cosmos, collection: str, sql: str, values: Vec<(str, str)>, most: u64) -> Vec<Record> needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+    let all: Vec<Record> = []
+    if most == 0 { return all }
+    for d in at.query(part_of(collection), sql, values, most) catch { e => fail not_there(e) } {
+        let vector: Vec<f64> = if d.get_view("vector") is .Some(v) { std.json.decode<Vec<f64>>(v.encode()) ?? [] } else { [] }
+        all.push(Record { id: text_in(d, "name"), text: text_in(d, "text"), fields: if d.get_view("fields") is .Some(f) { f.encode() } else { "{}" }, vector })
+    }
+    all
+}
+
+struct CosmosAsked { values: Vec<(str, str)> = [] }
+
+fn CosmosAsked.given(mut a: CosmosAsked, value: str) -> str {
+    let name = "@v${a.values.len()}"
+    a.values.push((name.clone(), value.clone()))
+    name
+}
+
+fn CosmosAsked.compares(mut a: CosmosAsked, field: str, how: str, value: std.json.Value) -> str {
+    if value.is_number() { return "(IS_NUMBER($field) AND $field $how ${a.given(value.encode())})" }
+    if value.is_str() { return "(IS_STRING($field) AND $field $how ${a.given(value.encode())})" }
+    "false"
+}
+
+fn CosmosAsked.fits(mut a: CosmosAsked, filter: Option<Filter>) -> str { if filter is .Some(f) { a.condition(f) } else { "true" } }
+
+/// The same as [[Filter.fits]], for Cosmos DB. It's never undefined, so that it can be turned around.
+fn CosmosAsked.condition(mut a: CosmosAsked, f: Filter) -> str {
+    match f {
+        .Is { field, value } => if value.is_null() { "false" } else { "((c.fields[${json(field)}] = ${a.given(value.encode())}) ?? false)" }
+        .OneOf { field, values } => {
+            let all: Vec<str> = []
+            for v in values { if !v.is_null() { all.push(v.encode()) } }
+            "(ARRAY_CONTAINS(${a.given("[${std.text.join(all, ",")}]")}, c.fields[${json(field)}]) ?? false)"
+        }
+        .Above { field, value } => a.compares("c.fields[${json(field)}]", ">", value)
+        .AtLeast { field, value } => a.compares("c.fields[${json(field)}]", ">=", value)
+        .Below { field, value } => a.compares("c.fields[${json(field)}]", "<", value)
+        .AtMost { field, value } => a.compares("c.fields[${json(field)}]", "<=", value)
+        .Contains { field, text } => {
+            let at = "c.fields[${json(field)}]"
+            let what = a.given(json(text))
+            "((IS_STRING($at) AND CONTAINS($at, $what)) OR (IS_ARRAY($at) AND ARRAY_CONTAINS($at, $what)))"
+        }
+        .StartsWith { field, text } => "(IS_STRING(c.fields[${json(field)}]) AND STARTSWITH(c.fields[${json(field)}], ${a.given(json(text))}))"
+        .Missing { field } => "(NOT IS_DEFINED(c.fields[${json(field)}]) OR IS_NULL(c.fields[${json(field)}]))"
+        .All { of } => a.several(of, " AND ", "true")
+        .Any { of } => a.several(of, " OR ", "false")
+        .None { of } => "(NOT ${a.several(of, " OR ", "false")})"
+    }
+}
+
+fn CosmosAsked.several(mut a: CosmosAsked, all: Vec<Filter>, between: str, otherwise: str) -> str {
+    if all.is_empty() { return otherwise.clone() }
+    let some: Vec<str> = []
+    for f in all { some.push(a.condition(f)) }
+    "(${std.text.join(some, between)})"
+}

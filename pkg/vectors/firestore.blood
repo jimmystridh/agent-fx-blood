@@ -1,0 +1,200 @@
+namespace agent.vectors
+
+/// The most that Firestore gives of the nearest.
+const MOST_NEAREST: u64 = 1000
+/// How many words it looks for at once.
+const MOST_WORDS: u64 = 30
+
+/// Keeps the records in Firestore. Vectors have at most 2048 numbers, and to find the nearest it needs a vector index
+/// on `part` and `vector` in the collection that `at` names. Up to a hundred records at a time are kept together, or
+/// none of them. A search with a filter that few of the nearest records fit reads the whole collection.
+pub layer Vectors.InFirestore(at: agent.items.Firestore): Vectors needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } {
+    fn put(collection: str, records: Vec<Record>) fails { VectorError } {
+        check(records, 0)?
+        if records.is_empty() { return }
+        let part = part_of(collection)
+        let changes: Vec<str> = []
+        let sizes: Vec<u64> = []
+        for r in records {
+            let change = "{\"update\":{\"name\":${json(at.name(part, hashed(r.id)))},\"fields\":${firestore_record(part, r)}}}"
+            sizes.push(change.len())
+            changes.push(change)
+        }
+        for tries in 0..5 {
+            let agreed = agreed_length(at, collection, records)?
+            let groups = in_groups(sizes)
+            let first = changes.slice(groups[0].0, groups[0].1)
+            if !agreed.change.is_empty() { first.push(agreed.change.clone()) }
+            let done = try at.change(first)
+            if done is .Err(.Clash) && tries < 4 { continue }
+            if done is .Err(e) { fail not_there(e) }
+            for i in 1..groups.len() { at.change(changes.slice(groups[i].0, groups[i].1)) catch { e => fail not_there(e) } }
+            return
+        }
+    }
+    fn get(collection: str, ids: Vec<str>) -> Vec<Record> fails { VectorError } { those(records_by_id(at, collection, ids)?, ids) }
+    fn list(collection: str, filter: Option<Filter>, order: Vec<Order>, top: u64, skip: u64) -> Vec<Record> fails { VectorError } {
+        let ids: Vec<str> = []
+        for r in page(fitting(all_in_firestore(at, collection, true)?, filter), order, top, skip) { ids.push(r.id.clone()) }
+        those(records_by_id(at, collection, ids)?, ids)
+    }
+    fn remove(collection: str, ids: Vec<str>) -> u64 fails { VectorError } {
+        let there = records_by_id(at, collection, ids)?
+        remove_from_firestore(at, collection, there)?
+        there.len()
+    }
+    fn search(collection: str, query: Query) -> Vec<Found> fails { VectorError } {
+        let near: Vec<Record> = []
+        let part = "{\"stringValue\":\"${part_of(collection)}\"}"
+        if !query.vector.is_empty() && length_in_firestore(at, collection)?.length == query.vector.len() {
+            let most = std.num.min(enough(query), MOST_NEAREST)
+            let nearest = records_in_firestore(at, "\"where\":${agent.items.compare("part", "EQUAL", part)},\"findNearest\":{\"vectorField\":{\"fieldPath\":\"vector\"},\"queryVector\":${firestore_vector(query.vector)},\"distanceMeasure\":\"COSINE\",\"limit\":$most}")?
+            near = fitting(nearest, query.filter)
+            // There may be more that fit, further away.
+            if nearest.len() == most && near.len() < query.top + query.skip { return ranked(fitting(all_in_firestore(at, collection, false)?, query.filter), query) }
+        }
+        let words = words_in(query.words)
+        loop (from: u64 = 0) {
+            if from >= words.len() { break }
+            let some: Vec<str> = []
+            for w in words.slice(from, std.num.min(from + MOST_WORDS, words.len())) { some.push("{\"stringValue\":${json(w)}}") }
+            let filters = "${agent.items.compare("part", "EQUAL", part)},${agent.items.compare("words", "ARRAY_CONTAINS_ANY", "{\"arrayValue\":{\"values\":[${std.text.join(some, ",")}]}}")}"
+            for r in fitting(records_in_firestore(at, "\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[$filters]}}")?, query.filter) { if !near.any({ n => n.id == r.id }) { near.push(r.clone()) } }
+            continue(from + MOST_WORDS)
+        }
+        ranked(near, query)
+    }
+    fn collections() -> Vec<str> fails { VectorError } {
+        let names: Vec<str> = []
+        for n in records_in_firestore(at, in_part(at, NAMES))? { if !records_in_firestore(at, "${only_names()},${in_part(at, part_of(n.id))},\"limit\":1")?.is_empty() { names.push(n.id.clone()) } }
+        names.sort_by({ a, b => std.text.cmp(a, b) })
+        names
+    }
+    fn drop(collection: str) fails { VectorError } { remove_from_firestore(at, collection, all_in_firestore(at, collection, true)?)? }
+}
+
+/// What a collection says about its vectors: how long they are, and when that was said.
+struct Length { length: u64 = 0, since: str = "" }
+
+struct Agreed { change: str = "" }
+
+fn length_in_firestore(at: agent.items.Firestore, collection: str) -> Length needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+    let found = at.ask_all("batchGet", "{\"documents\":[${json(at.name(NAMES, hashed(collection)))}]}") catch { e => fail not_there(e) }
+    for a in found {
+        if a.get_view("found") is .Some(d) {
+            let length = if d.get_view("fields") is .Some(fields) { if fields.get_view("length") is .Some(v) { whole(text_in(v.to_owned(), "integerValue")) } else { 0 } } else { 0 }
+            return Length { length, since: text_in(d.to_owned(), "updateTime") }
+        }
+    }
+    Length {}
+}
+
+fn whole(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+/// Makes sure that the records' vectors are as long as those that are there. `change` says how long they are, if
+/// nobody has said so yet. It fails if somebody else does it first.
+fn agreed_length(at: agent.items.Firestore, collection: str, records: Vec<Record>) -> Agreed needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+    let known = length_in_firestore(at, collection)?
+    let ours: u64 = 0
+    for r in records { if !r.vector.is_empty() { ours = r.vector.len(); break } }
+    let checked = try check(records, known.length)
+    if checked is .Err(e) {
+        let part = agent.items.compare("part", "EQUAL", "{\"stringValue\":\"${part_of(collection)}\"}")
+        let filters = "$part,${agent.items.compare("has_vector", "EQUAL", "{\"booleanValue\":true}")}"
+        if !(e is .WrongLength { .. }) || !records_in_firestore(at, "${only_names()},\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[$filters]}},\"limit\":1")?.is_empty() { fail e.clone() }
+    }
+    if !known.since.is_empty() && (ours == 0 || ours == known.length) { return Agreed {} }
+    let only_if = if known.since.is_empty() { "\"exists\":false" } else { "\"updateTime\":${json(known.since)}" }
+    Agreed { change: "{\"update\":{\"name\":${json(at.name(NAMES, hashed(collection)))},\"fields\":{\"name\":{\"stringValue\":${json(collection)}},\"length\":{\"integerValue\":\"$ours\"}}},\"currentDocument\":{$only_if}}" }
+}
+
+fn firestore_vector(vector: Vec<f64>) -> str {
+    let all: Vec<str> = []
+    for x in vector { all.push("{\"doubleValue\":${std.json.encode(x)}}") }
+    "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[${std.text.join(all, ",")}]}}}}}"
+}
+
+fn firestore_record(part: str, r: Record) -> str {
+    let words: Vec<str> = []
+    for w in words_in(r.text) { words.push("{\"stringValue\":${json(w)}}") }
+    let vector = if r.vector.is_empty() { "" } else { ",\"has_vector\":{\"booleanValue\":true},\"vector\":${firestore_vector(r.vector)}" }
+    "{\"part\":{\"stringValue\":\"$part\"},\"name\":{\"stringValue\":${json(r.id)}},\"text\":{\"stringValue\":${json(r.text)}},\"fields\":{\"stringValue\":${json(r.fields)}},\"words\":{\"arrayValue\":{\"values\":[${std.text.join(words, ",")}]}}$vector}"
+}
+
+fn record_in_firestore(d: std.json.Value) -> Record {
+    let r = Record { id: "", text: "" }
+    let .Some(fields) = d.get_view("fields") else { return r }
+    let all = fields.to_owned()
+    r.id = text_in(value_at(all, "name"), "stringValue")
+    r.text = text_in(value_at(all, "text"), "stringValue")
+    let known = text_in(value_at(all, "fields"), "stringValue")
+    if !known.is_empty() { r.fields = known }
+    if fields.get_view("vector").is_some() { r.vector = numbers_in(value_at(all, "vector")) }
+    r
+}
+
+fn numbers_in(vector: std.json.Value) -> Vec<f64> {
+    let all: Vec<f64> = []
+    let values = vector.clone()
+    for name in ["mapValue", "fields", "value", "arrayValue", "values"] { values = value_at(values, name) }
+    for i in 0..values.len() {
+        let x = values.at(i) ?? std.json.Value.Null
+        let n = value_at(x, "doubleValue")
+        all.push(n.as_f64() ?? whole(text_in(x, "integerValue")).to_f64())
+    }
+    all
+}
+
+fn only_names() -> str { "\"select\":{\"fields\":[{\"fieldPath\":\"name\"},{\"fieldPath\":\"fields\"}]}" }
+
+/// The documents of one part, by their names.
+fn in_part(at: agent.items.Firestore, part: str) -> str { in_part_after(at, part, "") }
+
+fn in_part_after(at: agent.items.Firestore, part: str, last: str) -> str {
+    let from = agent.items.compare("__name__", if last.is_empty() { "GREATER_THAN_OR_EQUAL" } else { "GREATER_THAN" }, "{\"referenceValue\":${json(at.name(part, last))}}")
+    let to = agent.items.compare("__name__", "LESS_THAN", "{\"referenceValue\":${json(at.name(part, "~"))}}")
+    "\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[$from,$to]}},\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}]"
+}
+
+fn records_in_firestore(at: agent.items.Firestore, query: str) -> Vec<Record> needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+    let all: Vec<Record> = []
+    let found = at.ask_all("runQuery", "{\"structuredQuery\":{\"from\":[{\"collectionId\":${json(at.collection)}}],$query}}") catch { e => fail not_there(e) }
+    for a in found { if a.get_view("document") is .Some(d) { all.push(record_in_firestore(d.to_owned())) } }
+    all
+}
+
+/// Everything in the collection, without the texts and vectors if `is_light`.
+fn all_in_firestore(at: agent.items.Firestore, collection: str, is_light: bool) -> Vec<Record> needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+    let all: Vec<Record> = []
+    let last = ""
+    loop () {
+        let most: u64 = if is_light { 1000 } else { 100 }
+        let some = records_in_firestore(at, "${if is_light { "${only_names()}," } else { "" }}${in_part_after(at, part_of(collection), last)},\"limit\":$most")?
+        for r in some { all.push(r.clone()) }
+        if some.len() < most { return all }
+        last = hashed(some[some.len() - 1].id)
+        continue()
+    }
+}
+
+fn records_by_id(at: agent.items.Firestore, collection: str, ids: Vec<str>) -> Vec<Record> needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+    let all: Vec<Record> = []
+    loop (from: u64 = 0) {
+        if from >= ids.len() { return all }
+        let some: Vec<str> = []
+        for id in ids.slice(from, std.num.min(from + MOST_CHANGES, ids.len())) { some.push(json(at.name(part_of(collection), hashed(id)))) }
+        let found = at.ask_all("batchGet", "{\"documents\":[${std.text.join(some, ",")}]}") catch { e => fail not_there(e) }
+        for a in found { if a.get_view("found") is .Some(d) { all.push(record_in_firestore(d.to_owned())) } }
+        continue(from + MOST_CHANGES)
+    }
+}
+
+fn remove_from_firestore(at: agent.items.Firestore, collection: str, records: Vec<Record>) needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+    let changes: Vec<str> = []
+    for r in records { changes.push("{\"delete\":${json(at.name(part_of(collection), hashed(r.id)))}}") }
+    loop (from: u64 = 0) {
+        if from >= changes.len() { return }
+        at.change(changes.slice(from, std.num.min(from + MOST_CHANGES, changes.len()))) catch { e => fail not_there(e) }
+        continue(from + MOST_CHANGES)
+    }
+}

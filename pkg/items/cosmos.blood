@@ -167,15 +167,21 @@ fn Cosmos.find(c: Cosmos, by: Tagged) -> Vec<Item> needs { agent.models.Credenti
 fn Cosmos.commit(c: Cosmos, part: str, writes: Vec<Write>) needs { agent.models.Credentials, Wire, std.sys.Clock } fails { Error } {
     let operations: Vec<str> = []
     for w in writes { operations.push(cosmos_operation(part, w)) }
+    c.change(part, operations)?
+}
+
+/// Makes at most a hundred changes to one part, or none of them. They are operations of a transactional batch,
+/// as JSON that begins with the `operationType`.
+pub fn Cosmos.change(c: Cosmos, part: str, operations: Vec<str>) needs { agent.models.Credentials, Wire, std.sys.Clock } fails { Error } {
     let since = std.sys.Clock.now() / 1000000
     loop (tries: u64 = 0) {
         let reply = c.call(.Post, "docs", c.here(), "${c.here()}/docs", "[${std.text.join(operations, ",")}]", [of_part(part), ("x-ms-cosmos-is-batch-request", "True"), ("x-ms-cosmos-batch-atomic", "True"), ("x-ms-cosmos-batch-continue-on-error", "False")])?
         if reply.status == 413 { fail .TooLarge { why: "Cosmos DB doesn't take that much at once" } }
         let is_busy = false
         let results = list_of(reply.value()?)
-        for at in 0..std.num.min(results.len(), writes.len()) {
+        for at in 0..std.num.min(results.len(), operations.len()) {
             let status = field(results[at], "statusCode").as_u64() ?? 0
-            let is_about_old = writes[at] is .Remove { .. } || writes[at] is .Replace { .. }
+            let is_about_old = operations[at].starts_with("{\"operationType\":\"Replace\"") || operations[at].starts_with("{\"operationType\":\"Delete\"")
             // 424 is for those that would have worked.
             if status == 409 || status == 412 || (status == 404 && is_about_old) { fail .Clash }
             if status == 413 { fail .TooLarge { why: "Cosmos DB doesn't take that much at once" } }

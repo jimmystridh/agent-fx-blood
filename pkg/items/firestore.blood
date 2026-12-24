@@ -30,7 +30,8 @@ pub fn Firestore.ask_all(f: Firestore, method: str, body: str) -> Vec<std.json.V
     all
 }
 
-fn Firestore.name(f: Firestore, part: str, id: str) -> str { "${f.root()}/${f.collection}/$part~$id" }
+/// The full name of a document. What belongs together has the same `part`.
+pub fn Firestore.name(f: Firestore, part: str, id: str) -> str { "${f.root()}/${f.collection}/$part~$id" }
 
 fn text_value(s: str) -> str { "{\"stringValue\":${json(s)}}" }
 
@@ -125,10 +126,15 @@ fn Firestore.find(f: Firestore, by: Tagged) -> Vec<Item> needs { agent.models.Cr
 fn Firestore.commit(f: Firestore, part: str, writes: Vec<Write>) needs { agent.models.Credentials, Wire, std.sys.Clock } fails { Error } {
     let all: Vec<str> = []
     for w in writes { all.push(f.write(part, w)) }
+    f.change(all)?
+}
+
+/// Makes all of these changes or none of them. They are writes as JSON.
+pub fn Firestore.change(f: Firestore, all: Vec<str>) needs { agent.models.Credentials, Wire, std.sys.Clock } fails { Error } {
     let reply = f.ask("commit", "{\"writes\":[${std.text.join(all, ",")}]}")?
     if reply.is_ok() { return }
     let why = text_at(field(reply.value()?, "error"), "status")
-    if why == "ALREADY_EXISTS" || why == "FAILED_PRECONDITION" || (why == "NOT_FOUND" && writes.any({ w => w is .Remove { .. } || w is .Replace { .. } }) && !reply.text.contains("database")) { fail .Clash }
+    if why == "ALREADY_EXISTS" || why == "FAILED_PRECONDITION" || (why == "NOT_FOUND" && all.any({ w => w.contains("\"currentDocument\"") }) && !reply.text.contains("database")) { fail .Clash }
     if reply.status == 413 { fail .TooLarge { why: "Firestore doesn't take that much at once" } }
     fail reply.refused()
 }

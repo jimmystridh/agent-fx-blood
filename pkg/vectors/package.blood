@@ -1,11 +1,12 @@
-/// Records that are found by what they mean, by their words and by their fields. Kept in memory, in a file
-/// or in Postgres.
+/// Records that are found by what they mean, by their words and by their fields. Kept in memory, in a file,
+/// in Postgres, in Cosmos DB or in Firestore.
 Package {
     name: "agent.vectors"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "agent", caps: [.Clock] }
+        Dep { name: "agent.items", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "agent.models", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
