@@ -94,11 +94,11 @@ The Agent Framework columns give the stage of each feature, read from its source
 | Feature | Python | .NET | Here | |
 |---|---|---|---|---|
 | Saved conversations | released | released | ✅ | By the server. A conversation can change model halfway. |
-| Choice of storage | preview packages | preview packages | ✅ | Postgres, or one SQLite file for a server that runs alone. Nothing else, such as Redis or Cosmos DB. |
+| Choice of storage | preview packages | preview packages | ✅ | Postgres, Cosmos DB, Firestore, or one SQLite file for a server that runs alone. Cosmos DB and Firestore were tested with their makers' own emulators. Not Redis or others. |
 | Adding context before a run | released | released | ✅ | What the user asked it to remember, and which documents they have |
 | Long-term memory | released | released | ✅ | Facts that the user can see and delete |
 | Search in your own documents (RAG) | preview | released | ✅ | By words and by meaning, together. PDFs are read by Gemini. |
-| Vector stores | experimental | separate library | ✅ | `Vectors` in memory, in a SQLite file or in Postgres, with filters, search by meaning and by words, and tools for agents. No other databases. |
+| Vector stores | experimental | separate library | ✅ | `Vectors` in memory, in a SQLite file, in Postgres, Cosmos DB or Firestore, with filters, search by meaning and by words, and tools for agents. Not Azure AI Search, Qdrant, Redis or others. |
 | Shortening long conversations | released | experimental | ✅ | A summary replaces the older part for the model. The user still sees everything. |
 | Agent Skills | released | released | ✅ | Scripts run in a sandbox. The assistant doesn't run any. |
 
@@ -130,7 +130,7 @@ The Agent Framework columns give the stage of each feature, read from its source
 | Sign-in | left to your app | left to your app | ✅ | Google's Identity-Aware Proxy |
 | Deployment files for Google Cloud Run | – | – | ✅ | |
 | OpenAI-compatible endpoints | preview | preview | ✅ | Chat Completions and Responses. Tested with OpenAI's own Python library and Agent Framework's. |
-| A2A | preview | preview | ✅ | Version 1.0. No push notifications. Tested with the official client and Agent Framework's. |
+| A2A | preview | preview | ✅ | Version 1.0, with push notifications to addresses on a list, which I found in neither of the two. Tested with the official client and Agent Framework's. |
 | AG-UI | released | preview | ✅ | With tools and state of the page's own. Tested with the official types, and Agent Framework's client for messages, tools and approvals. |
 | Hosting in Foundry | preview | preview | 🔑 | [A container](../deploy/foundry/README.md) that a stand-in for the platform has tested |
 | Azure Functions | separate extension | separate extension | ❌ | |
@@ -144,12 +144,13 @@ The Agent Framework columns give the stage of each feature, read from its source
 | OpenTelemetry traces | released | released | ✅ | Checked against OpenTelemetry's types, not yet with Datadog |
 | Prompts and answers in traces | optional | optional | ✅ | If you ask for it, with the agent's instructions and the names of its tools |
 | Metrics | released | MEAI | ✅ | Under the same names. Checked against OpenTelemetry's types, not yet with Datadog. |
-| Logs | released | released | ✅ | JSON lines with the run and its trace, on standard error. Not over OpenTelemetry. |
+| Logs | released | released | ✅ | JSON lines with the run and its trace, on standard error and over OpenTelemetry. Checked against OpenTelemetry's types, not yet with Datadog. |
 | Evaluation | experimental | released | ✅ | Fixed checks, tool calls and a model as judge, repeated as often as you like |
 | Refusals and content filters | released | MEAI | ✅ | The reason is shown, and another model can be asked |
 | Purview policies | preview | preview | ❌ | |
 | Labels against prompt injection (FIDES) | experimental | – | ✅ | `Config.guard`: hidden results, and a person decides once the model has read what a stranger may have written |
 | Sandboxed code and shell tools | preview | preview | ✅ | macOS's Seatbelt, bubblewrap or a container for each command. No network. The assistant doesn't use them. |
+| CodeAct: the model writes code that calls several tools at once | preview | preview | ❌ | |
 | Claude Code as an agent | preview | – | ✅ | With approvals, and your own tools next to its own. The real program was tested with a stand-in for its model. |
 | GitHub Copilot and Copilot Studio as agents | mixed | preview | ❌ |  |
 

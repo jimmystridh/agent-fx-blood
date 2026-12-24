@@ -11,7 +11,7 @@ Run AI agents on a server, in [Blood](https://github.com/anomalyco/blood).
 - **Workflows that survive restarts.** They are plain code with saved steps, or graphs. Agents can hand over to each other, discuss a question, or work for a manager that plans.
 - **Agents, workflows and skills in files.** An agent or a workflow without code of its own is [a YAML file](docs/files.md), in Agent Framework's format.
 - **Sandboxes.** Shell commands, code and the scripts of skills can run where they change one folder and reach no network.
-- **A server** with sign-in, a chat page, a Telegram bot, saved conversations in Postgres or one file, memory, search in your own documents by words and by meaning, traces, metrics and logs. Each run has its own process, so a tool that crashes or hangs hurts nobody else, and a deployment in the middle of an answer loses nothing.
+- **A server** with sign-in, a chat page, a Telegram bot, saved conversations in Postgres, Firestore, Cosmos DB or one file, memory, search in your own documents by words and by meaning, traces, metrics and logs. Each run has its own process, so a tool that crashes or hangs hurts nobody else, and a deployment in the middle of an answer loses nothing.
 - **Open protocols.** Other programs reach the same agents over A2A, AG-UI, MCP or OpenAI's API, Microsoft Agent Framework among them. They can bring tools of their own.
 - **Evaluation.** Ask an agent a list of questions several times, and check the answers with rules or with another model.
 
@@ -66,6 +66,7 @@ If the server stops in the middle, another one goes on from the last finished st
 | `pkg/reach` | What workflows in files may reach |
 | `pkg/sandbox` | Commands and code behind walls |
 | `pkg/claude_code` | Claude Code as an agent |
+| `pkg/items` | Texts kept in Cosmos DB or Firestore |
 | `pkg/vectors` | Vector stores |
 | `evals` | What the assistant is evaluated on |
 | `apps/hello` | The smallest agent |

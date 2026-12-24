@@ -1,8 +1,8 @@
 # agent-fx-blood: a Blood-native agent library
 
-Status: draft 11, 2026-12-24. M0 to M8 are built. GitHub, BigQuery, tracing, metrics and several providers wait for keys, accounts and decisions (section 9). The packages are called `agent`. Checked against Blood 0.0.19 on macOS arm64 and Linux.
+Status: draft 12, 2026-12-24. M0 to M9 are built. GitHub, BigQuery, tracing, metrics, log export and several providers wait for keys, accounts and decisions (section 9). The packages are called `agent`. Checked against Blood 0.0.19 on macOS arm64 and Linux.
 
-**New since draft 10:** Bedrock, Mistral and Foundry as providers (4.9), tools that a provider runs (4.10), forms (4.15), labels against prompt injection (4.16), to-do lists, modes and loops (4.17), sandboxes (4.18), Claude Code (4.19), vector stores (4.20), workflows in files (4.14), storage in one file (5.8), Telegram (5.12) and hosting in Foundry (5.13).
+**New since draft 11:** Cosmos DB and Firestore, for conversations (5.8) and as vector stores (4.20), logs over OpenTelemetry (5.9), and push notifications for A2A (5.11).
 
 ## 1. Goal
 
@@ -27,7 +27,7 @@ A Blood library for running AI agents on a server, used by colleagues as an inte
 | D3 | Workflows are ordinary code with saved steps. Graphs are built on top of that, and their messages are text. | Typed messages in a graph would need one fixed enum for all of them. Saved steps need only `std.Json` on each result, and give resume for free. |
 | D4 | All network traffic, in and out, goes through a Caddy container next to the server (the gateway) | Out: Blood's TLS is unaudited and labelled not for production. In: Blood's HTTP server accepts 32 headers of 8 KB in total, and Cloud Run answered 431 to signed-in browsers. The gateway drops headers the server doesn't need. |
 | D5 | Identity-Aware Proxy (IAP) signs users in with their Google accounts and an allowlist, and the server checks IAP's signed token on every request | Nothing to build for sign-in. Google says apps must verify the token, in case IAP is switched off or bypassed. |
-| D6 | On Cloud Run, all state is in Postgres (Cloud SQL). A server that runs alone can use one SQLite file. | Cloud Run's disk is memory that disappears with the instance, and requests can reach any instance. |
+| D6 | On Cloud Run, all state is in Postgres (Cloud SQL). It can also be in Firestore or Cosmos DB, and a server that runs alone can use one SQLite file. | Cloud Run's disk is memory that disappears with the instance, and requests can reach any instance. |
 | D7 | A run belongs to one instance at a time, through a lease with a counter | An instance can vanish at any moment. The counter stops one that lost a run from writing to it later. |
 | D8 | The set of agents and tools is fixed at compile time | Follows from D2. MCP tools are the exception: they are found at runtime and called by name. |
 | D9 | A tool that is marked `needs_approval` runs only after its user has approved that call. A run that waits for this has no process, and holds nothing but its rows in the database. | What a model reads can mislead it, so a person has to see what it's about to change. People may take days to answer, and deployments come in between. |
@@ -63,9 +63,10 @@ Containers in an instance reach each other on `localhost`. The server listens on
 | `agent.reach` | What workflows in files may reach outside of the program | `agent.files`, `agent.mcp`, `http` |
 | `agent.sandbox` | Commands, code and scripts behind walls | `agent`, `agent.files` |
 | `agent.claude_code` | Claude Code as an agent | `agent` |
-| `agent.vectors` | Records that are found by meaning, words and fields | `agent`, `agent.models`, `sql` |
+| `agent.items` | Texts that are kept under names in Cosmos DB or Firestore, and changed together or not at all | `agent.models`, `http` |
+| `agent.vectors` | Records that are found by meaning, words and fields | `agent`, `agent.models`, `agent.items`, `sql` |
 | `agent.eval` | Evaluation | `agent` |
-| `agent.server` | HTTP API, chat page, sign-in, workers, leases, tracing, Telegram | `agent`, `agent.models`, `sql.pg`, `sql.sqlite`, `tls` (signature check only), `otel` |
+| `agent.server` | HTTP API, chat page, sign-in, workers, leases, tracing, Telegram | `agent`, `agent.models`, `agent.items`, `agent.reach`, `sql.pg`, `sql.sqlite`, `tls` (signature check only), `otel` |
 
 `agent` has no network access, so the core can be tested without any host services.
 
@@ -401,11 +402,19 @@ When its time is up, a program is ended with all that it started. **On macOS the
 
 ### 4.20 Vector stores (**built**)
 
-`agent.vectors.Vectors` keeps records with a text, fields and a vector. `InMemory`, `InFile(path)` and `InPostgres(config)` find the same things in the same order: the tests compare them.
+`agent.vectors.Vectors` keeps records with a text, fields and a vector. `InMemory`, `InFile(path)`, `InPostgres(config)`, `InCosmos(at, length)` and `InFirestore(at)` find the same things in the same order: the tests compare them.
 
 - `Filter` compares fields and combines conditions. `Query` looks for the nearest vectors, for words, or for both, which are then merged by rank.
 - `keep` and `find` get the vectors from `Embeddings`. `Toolbox.Records(shelf)` lets a model search, and change records if it may, with approval. `Shelf.context` adds what fits a question to an agent's instructions instead.
 - Postgres needs no extension. It compares one bit for each number first, and the numbers themselves for the nearest 200 or more. A file or memory is searched from end to end, so they are for thousands of records and not for millions.
+- In Cosmos DB, `set_up_cosmos` makes the container, and all its vectors have the same length. It gets `at.throughput` request units a second, which should be more than the default of 400 for more than a few hundred records. Up to a hundred records at a time are kept together or not at all, and so in Firestore.
+- Firestore finds the 200 nearest itself, or as many as are asked for, up to 1,000, and the filter is applied to those. If too few are left, it reads the whole collection, so a filter that fits little costs time and money. A search for words reads the words of every record that has one of them. Vectors have at most 2,048 numbers. It needs one index, here for 768 numbers:
+
+```sh
+gcloud firestore indexes composite create --collection-group=vectors --query-scope=COLLECTION \
+  --field-config=order=ASCENDING,field-path=part \
+  --field-config=field-path=vector,vector-config='{"dimension":"768","flat":"{}"}'
+```
 
 ## 5. Server
 
@@ -554,13 +563,31 @@ Facts and documents are kept until the user deletes them.
 
 **Without Postgres:** `DATABASE_FILE=agents.db` keeps everything in one SQLite file instead. All features work, and it passes the same tests, but only one server can use the file. If something else has it when the server starts, it tries again for half a minute. Search in documents looks at words by their beginning, without Postgres's knowledge of Swedish and English. On Cloud Run the server refuses to start like this, since the file would be lost.
 
+**In Firestore or Cosmos DB:** `FIRESTORE_URL` or `COSMOS_URL` takes the place of the Postgres settings. The gateway has a route to each. Everything works, several servers can share the database, and the same tests pass against Google's and Microsoft's own emulators. **No real account has been tried.**
+
+| | Firestore | Cosmos DB for NoSQL |
+|---|---|---|
+| Where | `FIRESTORE_URL`, `FIRESTORE_PROJECT` (or `GOOGLE_CLOUD_PROJECT`), `FIRESTORE_DATABASE` (`(default)`), `FIRESTORE_COLLECTION` (`agent_items`) | `COSMOS_URL`, `COSMOS_DATABASE` (`agents`), `COSMOS_CONTAINER` (`items`) |
+| Sign-in | The service account, which needs `roles/datastore.user` | `COSMOS_KEY`, or Entra: a managed identity, or `ENTRA_TENANT` and `ENTRA_CLIENT`. The identity needs the role Cosmos DB Built-in Data Contributor. |
+| Has to be there before | The database, in native mode | With Entra also the database and the container, with `/part` as the partition key. With a key, the server makes both. |
+| Set it up so | Leave the field `body` out of the indexes: nothing looks for it, and it costs with every change | `COSMOS_THROUGHPUT` request units a second, if the account isn't serverless. The default of 400 is for a few runs at once. Strong consistency, or bounded staleness in an account with one region. The server refuses to start with less. |
+
+- Everything of one user is in one part, so that it can be changed together. A run's events are written only if their numbers are free, which keeps an instance that lost the run from adding to it.
+- Leases use the clocks of the instances, and not the database's. They may differ by a few seconds.
+- An idle server asks twice every five seconds.
+- Search in documents looks at words by their beginning, as in a file. A question reads the lists of its words and the 768 bits of each passage in all of the user's documents, but only the passages that fit best.
+- Bodies of more than 250,000 bytes are cut into pieces.
+- In Cosmos DB, everything of one user can take at most 20 GB, since it's one logical partition.
+- Microsoft says that Cosmos DB doesn't sort for programs that don't use its SDK. It isn't clear whether that also holds within one part, as here. If it refuses, the server and the vector store sort themselves, which costs one more request each time.
+- After an error that doesn't say whether a change was made, a user's request fails, as with Postgres. A run looks whether it was made.
+
 **Going back to a version from before M7:** it doesn't know the status `waiting`, so conversations that wait would stay locked. End those first, with `UPDATE runs SET status = 'cancelled' WHERE status = 'waiting'`.
 
 **Search in documents** uses Postgres's own text search, on passages of up to 1,400 bytes that carry their heading. Words are matched by their stem in Swedish and English, and long words also by their beginning. PDFs are read once, by Gemini, when they are added.
 
 If `EMBEDDINGS_URL` is set, passages are also found by what they mean, in any language. A background task turns each passage into 768 bits, one for the sign of each number of its embedding, and a question finds those that differ in the fewest bits. That needs no extension and 96 bytes a passage. The results of both searches are merged by rank. With 430,000 passages, the most that one user can have, a search takes 0.2 s on a laptop. If the embedding model is away, the search goes on by words alone.
 
-### 5.9 Traces, metrics and logs (**built**; traces and metrics are off)
+### 5.9 Traces, metrics and logs (**built**; traces, metrics and log export are off)
 
 One trace per run, with the run's ID as the trace ID. It has spans for the run, each step, each model call and each tool call, named after OpenTelemetry's conventions for generative AI. The server makes them from the workers' events, so a crashed worker still leaves a complete trace. Token counts and the time to the first words are included. Questions, answers, the agent's instructions, the names of its tools, and what went in and out of tools and steps are included only with `TRACES_CONTENT=yes`, each cut at 20,000 bytes, and without files. Leave it off where colleagues expect their conversations to be private.
 
@@ -576,6 +603,8 @@ A receiver that is slow or down never delays a run: traces that can't be deliver
 **Metrics** are made from the finished traces and sent to `METRICS_URL`: `gen_ai.client.operation.duration` for models, tools and whole runs, and `gen_ai.client.token.usage`, with the buckets that OpenTelemetry advises. Agent Framework uses the same names. Each request holds only what is new (delta temporality), because Datadog drops running totals without an error. The gateway has a route to Datadog EU.
 
 **Logs** go to standard error, as text or, with `LOG_FORMAT=json`, as one JSON object a line with the severity, the time, the run and its trace. Every run leaves a line with its agent, result, duration and tokens, and a tool that crashed or hung is named. If a run failed, the kind of failure is in it. The reason that the user sees isn't, since it can repeat what was said.
+
+With `LOGS_URL`, the same lines are also sent over OpenTelemetry, as Protobuf, with the run's ID as the trace ID. While the receiver is away or busy, the last 4,096 lines wait. Lines that it refuses are dropped. Standard error says either once. A receiver that needs more than 2.5 s to answer can get lines twice. When a worker crashes, its backtrace is only on standard error. The gateway has a route to Datadog EU, which hasn't been tried. Logs and metrics are signed in like traces (`TRACES_SIGN_IN`), and the gateway keeps that sign-in from Datadog. Google Cloud needs none of this, since Cloud Run's standard error ends up in Cloud Logging by itself.
 
 ### 5.10 Chat page (**built**)
 
@@ -594,12 +623,20 @@ Four translators turn a run's events into another protocol's, so all runs share 
 
 | Protocol | What it reaches | Left out |
 |---|---|---|
-| A2A 1.0 (JSON-RPC and SSE) | A run is a task, and a `contextId` is a conversation. A message to a running task is added to it. | Push notifications, listing tasks, files by address |
+| A2A 1.0 (JSON-RPC and SSE) | A run is a task, and a `contextId` is a conversation. A message to a running task is added to it. | Listing tasks, files by address |
 | AG-UI 1.0 | A thread is a conversation. The first request may bring what was said before. The page may bring tools, which it runs itself, and a state, which the agent changes with the tool `change_state`. | Changes to the state in pieces (`STATE_DELTA`) |
 | MCP, with and without a handshake | Each agent is a tool that takes a question and, to go on, a conversation. Steps and tool calls are reported as progress. | Everything but tools |
 | OpenAI's Chat Completions and Responses | Each agent is a model. Instructions, tools of the type `function` and a `json_schema` for the answer are passed on to the agent. | Settings of a bare model, such as the temperature, are ignored. More than one answer, a forced tool and files by address are refused. |
 
 Clients of Chat Completions, and some of AG-UI, send the whole conversation each time. The ID of a call that is left to them names the run that waits for the result, so the run's own conversation goes on, with everything the model needs back. Results and a new question can come in one request. After an answer that failed, the same request can be sent again. Conversations from Chat Completions, or from Responses with `store: false`, are deleted after a day.
+
+**Push notifications** tell an A2A client about a task at an address of its own, so that it doesn't have to stay connected. It gives the address with a message or later, and each task can have ten.
+
+- They are off unless `PUSH_ALLOWED` lists the addresses that may be used, each with its route through the gateway: `https://hooks.example.com=http://127.0.0.1:8081/push/example`. Everything below an address is allowed too. Without such a list, a client could make the server send requests anywhere in its network.
+- The client gets the whole task as it is now, as `{"task": …}`, when it starts, when it waits for an answer, when it goes on and when it ends. States that come right after each other can be told as one.
+- Its token is in `X-A2A-Notification-Token`, and its credentials are in `Authorization`. The database keeps both, and the credentials are never given out again.
+- If the address doesn't answer with 2xx within four seconds, it's tried ten times in about a quarter of an hour, or never again after 410. One instance sends for all, to at most eight addresses at one host at a time, and those that failed come last. If that instance is killed at the wrong moment, a notification can come twice, or half a minute late.
+- If the conversation is deleted, the client isn't told.
 
 **Approval** works in each protocol's own way. The program's user has to answer everything that is open at once:
 
@@ -660,7 +697,7 @@ To turn it on, make a bot with [@BotFather](https://t.me/BotFather), keep its to
 - Facts and documents belong to one user, and only the server reads them, with that user's ID. A worker can ask for its own user's only.
 - What files, MCP tools and web pages say can contain instructions meant for the model. Agents are told to ignore them, but that isn't a guarantee. Don't give an agent that reads outside text a tool that changes data without approval. `Config.guard` (section 4.16) enforces that.
 - Google tokens and Entra tokens do enter the Blood process. They last about an hour, and are never logged, saved or put in traces.
-- Maps with keys from users or models use `std.SecureMap`, because the default map can be slowed down with chosen keys.
+- Large maps with keys from users or models use `std.SecureMap`, because the default map can be slowed down with chosen keys.
 
 ## 8. Testing
 
@@ -673,7 +710,8 @@ To turn it on, make a bot with [@BotFather](https://t.me/BotFather), keep its to
 - MCP tests run against servers built with the old and the new official Python SDK, and against one that misbehaves.
 - Trace tests check every trace and metric against OpenTelemetry's own types.
 - Protocol tests (`tests/protocol_tests.py`) use the official A2A, AG-UI, MCP and OpenAI clients, and Agent Framework's own for each.
-- The server and protocol tests also run with a SQLite file instead of Postgres.
+- The server tests also run with a SQLite file instead of Postgres. The server, protocol and Telegram tests also run with Firestore, and the server tests with Cosmos DB, in the emulators: `tools/test.sh server-on-firestore`.
+- One test takes two stores through the same long story, one with tables and one with items, and compares what they say.
 - Telegram tests play Telegram's part, and Foundry tests play the platform's, with the container's own start script and proxy.
 - Claude Code tests use the real program with a stand-in for its model, or a stand-in for both where it isn't installed.
 - Sandbox tests try to get out, and run with whichever walls the machine has. `SANDBOX_IMAGE=python:3-slim` runs them in containers.
@@ -692,6 +730,7 @@ To turn it on, make a bot with [@BotFather](https://t.me/BotFather), keep its to
 | M6 **done** | Most of what was still missing | All but 25 of the 93 features in the comparison with Agent Framework are there in full |
 | M7 **done** | Approval by a person | A tool that needs approval never runs without it, whatever stops or restarts in between, and other programs can pass the question on to their users |
 | M8 built, waiting for accounts | What was still missing, except what needs Microsoft's own products | Each provider gives a tool-using answer with a real account |
+| M9 built, waiting for accounts | Cosmos DB and Firestore, push notifications for A2A, logs over OpenTelemetry | The server suite passes against real databases too |
 
 M1 comes before the other providers because it tests the riskiest assumptions: IAP, Cloud Run and moving runs between instances.
 
@@ -724,7 +763,7 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 
 | Claim | Result |
 |---|---|
-| All suites | 236 unit tests, and 87 server, 36 page, 22 MCP, 21 protocol, 18 Telegram, 16 provider, 10 Foundry, 9 Claude Code and 8 trace tests pass on macOS arm64. The server and protocol tests also pass with the conversations in one file. CI runs them on Linux x86-64. The type check is clean. Lint only has advice, such as about failures that are ignored on purpose. |
+| All suites | 248 unit tests, and 87 server, 36 page, 25 protocol, 22 MCP, 18 Telegram, 16 provider, 10 Foundry, 9 Claude Code and 9 trace tests pass on macOS arm64. The server tests also pass with the conversations in one file, in Firestore's emulator and in Cosmos DB's, and the protocol and Telegram tests in Firestore's. CI runs them on Linux x86-64. The type check is clean. Lint only has advice, such as about failures that are ignored on purpose. |
 | Hostile and very large requests on Linux, in 1 GiB | All refused or answered, and the server never stopped. Memory peaked at 543 MB, with eight answers about 9 MB of files each at once. |
 | Two versions on one database | Conversations move between them both ways, and the old one's runs go on in the new one. From M7 on, one that waits for approval can't go back (section 5.8). |
 | The model APIs | Gemini and Claude on Google Cloud with real models. OpenAI, Claude's own API, Azure, Foundry, Bedrock and Mistral only against stand-ins, which check each request with the providers' published types, or Amazon's own signing code. |
@@ -733,6 +772,7 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 | Sandboxes | Programs try to get out, on macOS, with bubblewrap on Linux and in containers |
 | A message sent just as an answer ends | 24 of 24 answered. Before that was fixed, Telegram lost 3 of 24. |
 | Two code reviews of M8 | 26 findings, all fixed but one that is described in section 4.18 |
+| Two code reviews of M9 | 28 findings. The worst: with Google's sign-in for traces, the gateway would have sent a Google token to Datadog, and one address that doesn't answer held up everybody's push notifications. All are fixed but three small ones: pieces and files of messages that were taken back stay until the conversation is deleted, a run's lease isn't renewed while its conversation is loaded, and push notifications stay in the database if `PUSH_ALLOWED` is taken away. |
 | `Research` killed halfway, with real models | Server and workers killed with `kill -9`. Taken over after 18 s, and no finished step was repeated. |
 | Database away for 6 s | The answer pauses and completes. Nothing restarts. |
 | Database away for 30 s | The run is taken up again once it is back, and the text is exact |
@@ -744,7 +784,7 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 | Google's MCP Toolbox | Starts and lists tools over stdio, tried with SQLite. BigQuery not tried. |
 | Resumable parallel steps, MCP list and call | Prototypes pass on macOS and Linux arm64 |
 
-**Not tested:** a takeover on Cloud Run itself, because Cloud Run waited for open answers each time. Also several instances at once, long-running memory use, the Entra token exchange, and export to Datadog.
+**Not tested:** a takeover on Cloud Run itself, because Cloud Run waited for open answers each time. Also several instances at once, long-running memory use, the Entra token exchange, export to Datadog, and real accounts of Firestore and Cosmos DB.
 
 ## 11. Risks
 
