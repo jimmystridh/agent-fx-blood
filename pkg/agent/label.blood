@@ -160,7 +160,7 @@ fn label_part(replaced: [Message]) -> Option<Part> {
     if label == (Label {}) { .None } else { .Some(.Opaque { provider: LABEL.clone(), json: std.json.encode(label) }) }
 }
 
-struct Hidden { content: str, label: Label }
+struct Hidden { content: str, label: Label, is_error: bool = false }
 
 fn find_hidden(all: [Message], reference: str) -> Option<Hidden> {
     for m in all {

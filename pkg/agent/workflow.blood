@@ -2,9 +2,9 @@ namespace agent
 
 /// What an interrupted attempt had done in one step: its result as JSON if it finished, and
 /// otherwise how far the agent in it got. `begun` is how often it was begun, and `is_open` whether the last
-/// time was interrupted.
+/// time was interrupted. `programs` are the steps of the programs that the agent wrote.
 @derive(std.Json, Eq, Show)
-pub struct StepProgress { step: str, result: Option<str> = .None, added: Vec<Message> = [], started: Vec<str> = [], results: Vec<Part> = [], asked: Vec<str> = [], decisions: Vec<Decision> = [], turns_forgiven: u64 = 0, begun: u64 = 0, is_open: bool = false }
+pub struct StepProgress { step: str, result: Option<str> = .None, added: Vec<Message> = [], started: Vec<str> = [], results: Vec<Part> = [], asked: Vec<str> = [], decisions: Vec<Decision> = [], turns_forgiven: u64 = 0, begun: u64 = 0, is_open: bool = false, programs: Vec<StepProgress> = [] }
 
 /// Knows which steps of this run are done.
 pub shareable service Steps {
@@ -18,8 +18,10 @@ pub layer Steps.Of(progress: Progress): Steps {
 
     fn begin(step: str) -> StepProgress fails { RunError } {
         if step.is_empty() || !std.sync.Shared.with_mutex(begun, { mut b => b.insert(step.clone()) }) { fail .RepeatedStep { step: step.clone() } }
-        for s in progress.steps { if s.step == step { return s.clone() } }
-        StepProgress { step: step.clone() }
+        let its = StepProgress { step: step.clone() }
+        for s in progress.steps { if s.step == step { its = s.clone() } }
+        its.programs = progress.steps.filter({ s => s.step.starts_with(program_step(step, "")) })
+        its
     }
 }
 
@@ -156,7 +158,7 @@ pub fn ask_each(step: str, config: Config, inputs: [str]) -> Vec<Result<str, Run
 /// The caller's own tools are left out, since a step can't end halfway and wait for the caller.
 fn work_in(step: str, config: Config, input: str, before: StepProgress, answer: Option<str>, said: [Message]) -> Outcome needs { Model, Toolbox, Events, std.tasks.Tasks } fails { RunError } {
     Events.emit("", .StepStarted { step: step.clone() })
-    let progress = Progress { added: before.added.clone(), started: before.started.clone(), results: before.results.clone(), asked: before.asked.clone(), decisions: before.decisions.clone(), turns_forgiven: before.turns_forgiven }
+    let progress = Progress { added: before.added.clone(), started: before.started.clone(), results: before.results.clone(), asked: before.asked.clone(), decisions: before.decisions.clone(), turns_forgiven: before.turns_forgiven, steps: before.programs.clone() }
     if progress.added.is_empty() {
         let question = Message.user_with(config.files, input)
         Events.emit(step, .MessageAdded { message: question.clone() })

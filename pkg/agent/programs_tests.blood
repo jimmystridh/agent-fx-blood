@@ -1,0 +1,349 @@
+namespace agent.programs_tests
+
+@derive(std.Json, agent.Schema)
+struct Bill { name: str, amount: i64 }
+
+@derive(agent.Tools)
+shareable service Office {
+    /// Lists all bills.
+    @agent.tool(safe_to_retry: true)
+    fn bills() -> Vec<str>
+
+    /// Reads a bill.
+    @agent.tool(safe_to_retry: true)
+    fn bill(name: str) -> Bill fails { agent.ToolError }
+
+    /// Pays an amount.
+    @agent.tool(results: .trusted, takes_up_to: .public)
+    fn pay(amount: i64, note: Option<str>) -> str
+
+    /// Deletes a bill.
+    @agent.tool(needs_approval: true)
+    fn delete(name: str) -> str
+
+    /// Rings the bell.
+    @agent.tool(most_calls: 1)
+    fn ring() -> str
+
+    /// Writes a note that only the user can read.
+    @agent.tool(results: .trusted, takes_untrusted: true)
+    fn note(text: str) -> str
+}
+
+layer Office.Live: Office {
+    fn bills() -> Vec<str> { ["a", "bb", "ccc"] }
+    fn bill(name: str) -> Bill fails { agent.ToolError } { if name == "x" { fail agent.ToolError { why: "There is no bill x." } }; Bill { name: name.clone(), amount: name.len().to_i64() * 100 } }
+    fn pay(amount: i64, note: Option<str>) -> str { "paid $amount${note ?? ""}" }
+    fn delete(name: str) -> str { "deleted $name" }
+    fn ring() -> str { "rang" }
+    fn note(text: str) -> str { "noted: $text" }
+}
+
+bundle Desk = { Office.Live, agent.Toolbox.Empty, Office.Tools, agent.Events.Record }
+
+fn config() -> agent.Config { agent.Config { model: "m", programs: .Some(agent.Programs {}) } }
+fn guarded() -> agent.Config { let c = config(); c.guard = .Some(agent.Guard { asks: false }); c }
+
+@derive(std.Json)
+struct Code { code: str }
+
+fn program(code: str) -> agent.Part { .ToolCall { id: "p", name: "run_program", args: std.json.encode(Code { code: code.clone() }) } }
+fn write(code: str) -> agent.ScriptStep { .Reply { reply: agent.Reply { parts: [program(code)], stop: .ToolUse } } }
+
+/// What came of the program in the third message, with a mark if it failed.
+fn result(out: agent.Outcome) -> str {
+    for p in out.added[2].parts { if p is .ToolResult { content, is_error, .. } { return if is_error { "!$content" } else { content.clone() } } }
+    ""
+}
+
+/// What the agent gets to read if it writes this program.
+fn told(config: agent.Config, code: str) -> str needs { std.tasks.Tasks } fails { agent.RunError } {
+    provide { Desk, agent.Model.Script([write(code), .say("Done.")]) } { result(agent.run(config, [], "Go")?) }
+}
+
+/// The calls that programs made, with their results.
+fn calls(step: str) -> str needs { agent.Recorded } {
+    let all: Vec<str> = []
+    for e in agent.Recorded.events(step) {
+        match e {
+            .ToolStarted { name, args, .. } => all.push("$name$args")
+            .ToolFinished { content, is_error, .. } => all.push(if is_error { "!$content" } else { content.clone() })
+            _ => {}
+        }
+    }
+    std.text.join(all, " ")
+}
+
+const ADD_UP: str = "total = 0\nfor name in bills():\n    total += bill(name)['amount']\nprint('Total:', total)"
+
+test "a program calls tools, and the model only reads what it prints" {
+    provide { std.tasks.PoolTasks } {
+        provide { Desk, agent.Model.Script([write(ADD_UP), .say("600 in all.")]) } {
+            let out = agent.run(config(), [], "Add up my bills")?
+            assert result(out) == "Total: 600\n" && out.text == "600 in all."
+            assert calls("program/p") == r#"bills{} ["a","bb","ccc"] bill{"name":"a"} {"name":"a","amount":100} bill{"name":"bb"} {"name":"bb","amount":200} bill{"name":"ccc"} {"name":"ccc","amount":300}"#
+            for m in agent.Script.requests()[1].messages { assert !m.text().contains("ccc") }
+            let steps: Vec<str> = []
+            for e in agent.Recorded.events("") { match e { .ToolStarted { name, .. } => steps.push(name.clone()), .StepStarted { step } => steps.push("start $step"), .StepFinished { step, .. } => steps.push("end $step"), .ToolFinished { .. } => steps.push("done"), _ => {} } }
+            assert steps == ["run_program", "start program/p", "end program/p", "done"]
+        }
+    }
+}
+
+test "without programs, there is no tool for them" {
+    provide { std.tasks.PoolTasks } {
+        provide { Desk, agent.Model.Script([write("print(1)"), .say("Done.")]) } {
+            let out = agent.run(agent.Config { model: "m" }, [], "Go")?
+            assert result(out) == "!There is no tool named run_program."
+        }
+    }
+}
+
+test "the model is told how to call the tools that a program may call" {
+    let about = agent.Programs {}.spec([
+        agent.ToolSpec { name: "find-all", description: "", schema: r#"{"type":"object","properties":{"words":{"type":"array","items":{"type":"string"}},"kind":{"enum":["a","b"]},"most":{"type":"integer"}},"required":["words","kind"]}"#, returns: r#"{"type":"object","properties":{"hits":{"type":"array","items":{"type":"number"}},"next":{"type":["string","null"]}}}"# }
+        agent.ToolSpec { name: "send", description: "", schema: "{}", needs_approval: true }
+        agent.ToolSpec { name: "look", description: "", schema: "{}", is_callers: true }
+        agent.ToolSpec { name: "odd", description: "", schema: "not json" }
+        agent.ToolSpec { name: "ask-user", description: "", schema: "{}" }
+    ], [agent.ToolSpec { name: "ask_user", description: "", schema: "{}" }], false).description
+    assert about.contains("\n- find_all(words: list[str], kind: \"a\" | \"b\", most: int = None) -> {\"hits\": list[float], \"next\": str | None}\n- odd()\n- ask_user_2()\n")
+    assert !about.contains("send") && !about.contains("look(") && !about.contains("read_hidden") && about.contains("There is no clock,")
+}
+
+test "a program can't call what a person has to approve, or what can be used only so often" {
+    provide { std.tasks.PoolTasks } {
+        assert told(config(), "delete(name='a')")?.contains("ToolError: The user has to approve delete, so a program can't call it.")
+        assert told(config(), "ring()")?.contains("can only be used 1 times")
+        assert told(config(), "run_program(code='1')")?.contains("A program can't call run_program.")
+        let few = config()
+        few.programs = .Some(agent.Programs { tools: ["bills"] })
+        assert told(few, "len(bills())")? == "3" && told(few, "bill('a')")?.starts_with("!") && told(few, "bill('a')")?.contains("A program can't call bill.")
+        provide { Desk, agent.Model.Script([write("try:\n    delete('a')\nexcept ToolError:\n    print('no')"), .say("Done.")]) } {
+            assert result(agent.run(config(), [], "Go")?) == "no\n" && calls("program/p").is_empty()
+        }
+    }
+}
+
+test "what goes wrong is told, with what was printed before" {
+    provide { std.tasks.PoolTasks } {
+        assert told(config(), "print(1)\nbill('x')")? == "!1\nTraceback (most recent call last):\n  line 2, in <module>: bill('x')\nToolError: There is no bill x."
+        assert told(config(), "x = = 1")?.starts_with("!The program didn't run. SyntaxError in line 1")
+        assert told(config(), "x = 1")? == "The program ran, but printed nothing. Print what you want to know."
+        assert told(config(), "import time\ntime.time()")?.contains("there is no clock here")
+        let short = config()
+        short.programs = .Some(agent.Programs { most_steps: 10000, most_calls: 2, now: .Some(1767225600000000) })
+        assert told(short, "while True: pass")?.contains("TimeoutError")
+        assert told(short, "[bill('a') for _ in range(3)]")?.contains("at most 2")
+        assert told(short, "from datetime import date\nprint(date.today())")? == "2026-01-01\n"
+    }
+}
+
+const PAY_ALL: str = "bills()\nfor n in (1, 2, 3):\n    print(pay(n))\nprint(bill('a')['name'])"
+
+/// The events of a program that pays three times, from the step it works in.
+fn paid() -> Vec<agent.Event> needs { std.tasks.Tasks } fails { agent.RunError } {
+    provide { Desk, agent.Model.Script([write(PAY_ALL), .say("Done.")]) } {
+        let _ = agent.run(config(), [], "Pay")?
+        agent.Recorded.events("program/p")
+    }
+}
+
+/// How far the program had come after so many events.
+fn halfway(events: Vec<agent.Event>, many: u64) -> agent.Progress {
+    let done = agent.StepProgress { step: "program/p" }
+    for e in events.slice(0, many) {
+        match e {
+            .ToolStarted { id, .. } => done.started.push(id.clone())
+            .ToolFinished { id, content, is_error, .. } => done.results.push(.ToolResult { id: id.clone(), content: content.clone(), is_error })
+            _ => {}
+        }
+    }
+    agent.Progress { added: [agent.Message.user("Pay"), agent.Message { role: .assistant, parts: [program(PAY_ALL)] }], started: ["p"], steps: [done] }
+}
+
+test "an interrupted program goes on without repeating its calls" {
+    provide { std.tasks.PoolTasks } {
+        let events = paid()?
+        assert events.len() == 10
+        let expected = "paid 1\npaid 2\npaid 3\na\n"
+        let points: Vec<(u64, u64)> = [(0, 5), (1, 5), (2, 4), (4, 3), (6, 2), (8, 1), (9, 1), (10, 0)]
+        for (many, left) in points {
+            provide { Desk, agent.Model.Script([.say("Done.")]) } {
+                assert result(agent.resume(config(), [], halfway(events, many))?) == expected
+                let made = agent.Recorded.events("program/p").filter({ e => e is .ToolStarted { .. } }).len()
+                assert made == left
+            }
+        }
+    }
+}
+
+test "a program stops at a call that may have been made" {
+    provide { std.tasks.PoolTasks } {
+        let events = paid()?
+        provide { Desk, agent.Model.Script([.say("Done.")]) } {
+            let said = result(agent.resume(config(), [], halfway(events, 5))?)
+            assert said.starts_with("!paid 1\nThe program was stopped at pay({\"amount\":2}): ") && said.contains("isn't known")
+            assert !calls("program/p").contains("pay{")
+        }
+        // The server answers for a tool that crashed.
+        let crashed = halfway(events, 5)
+        crashed.steps[0].results.push(.ToolResult { id: crashed.steps[0].started[2].clone(), content: "The tool crashed. It isn't known whether it took effect.", is_error: true })
+        provide { Desk, agent.Model.Script([.say("Done.")]) } { assert result(agent.resume(config(), [], crashed)?).contains("The tool crashed.") && calls("program/p").is_empty() }
+    }
+}
+
+test "a program that would do something else after an interruption doesn't" {
+    provide { std.tasks.PoolTasks } {
+        let changed = halfway(paid()?, 4)
+        changed.added[1].parts = [program("pay(9)")]
+        provide { Desk, agent.Model.Script([.say("Done.")]) } {
+            assert result(agent.resume(config(), [], changed)?).contains("can't go on from there") && calls("program/p").is_empty()
+        }
+    }
+}
+
+/// An interrupted run in which the program had done all that it does, but for the rest of the events after `many`.
+fn stopped_in(config: agent.Config, code: str, many: u64) -> agent.Progress needs { std.tasks.Tasks } fails { agent.RunError } {
+    provide { Desk, agent.Model.Script([write(code), .say("Done.")]) } {
+        let _ = agent.run(config, [], "Go")?
+        let events = agent.Recorded.events("program/p")
+        let p = halfway(events, std.num.min(many, events.len()))
+        p.added[1].parts = [program(code)]
+        p
+    }
+}
+
+test "a program that no longer comes to a call that it had made is noticed" {
+    provide { std.tasks.PoolTasks } {
+        let paid_twice = stopped_in(config(), "for n in (1, 2):\n    print(pay(n))\nprint(bill('a'))", 99)?
+        provide { Desk, agent.Toolbox.Without(["pay"]), agent.Model.Script([.say("Done.")]) } { assert result(agent.resume(config(), [], paid_twice)?).starts_with("!The program was interrupted, and can't go on") }
+        let off = config()
+        off.programs = .None
+        provide { Desk, agent.Model.Script([.say("Done.")]) } { assert result(agent.resume(off, [], paid_twice)?).starts_with("!The program was interrupted, and can't go on") }
+        paid_twice.added[1].parts = [program("x = = 1")]
+        provide { Desk, agent.Model.Script([.say("Done.")]) } { assert result(agent.resume(config(), [], paid_twice)?).starts_with("!The program was interrupted, and can't go on") }
+        // The tool needs approval by now, and the program takes that for a failure.
+        let caught = stopped_in(config(), "try:\n    pay(1)\n    print('paid')\nexcept ToolError:\n    print('nothing was paid')", 99)?
+        provide { Desk, agent.Toolbox.AskFirst(["pay"]), agent.Model.Script([.say("Done.")]) } {
+            let said = result(agent.resume(config(), [], caught)?)
+            assert said.contains("can't go on from there") && !said.contains("nothing was paid")
+        }
+    }
+}
+
+test "results that were saved without a label count as a stranger's" {
+    provide { std.tasks.PoolTasks } {
+        let p = stopped_in(config(), "print(bill('a'))", 99)?
+        provide { Desk, agent.Model.Script([.say("Done.")]) } {
+            assert agent.resume(guarded(), [], p)?.added[2].parts[0] is .ToolResult { label: .Some(l), .. } && l.integrity is .untrusted && l.secrecy is .private
+        }
+    }
+}
+
+test "a program goes on after a stop at one of several calls that a guard refused" {
+    provide { std.tasks.PoolTasks } {
+        let p = stopped_in(guarded(), "b = str(bill('a'))\nprint([pay(n) for n in (1, 2, 3)])", 3)?
+        assert p.steps[0].started.len() == 2 && p.steps[0].results.len() == 1
+        provide { Desk, agent.Model.Script([.say("Done.")]) } { assert result(agent.resume(guarded(), [], p)?).contains("isn't known whether") }
+    }
+}
+
+layer Remarks: agent.Toolbox {
+    fn specs() -> Vec<agent.ToolSpec> {
+        let all: Vec<agent.ToolSpec> = []
+        for name in ["rows", "several", "cut", "code", "link"] { all.push(agent.ToolSpec { name: name.clone(), description: "", schema: "{}", returns: if name == "code" { "{\"type\":\"string\"}" } else { "" } }) }
+        all
+    }
+    fn call(name: str, args: str) -> str fails { agent.ToolError } {
+        match name {
+            "rows" => "{\"n\": \"}\\\"\"}\nOnly the first 100 of 900. Pass cursor=abc."
+            "several" => "{\"n\": 1}\n{\"n\": 2}"
+            "cut" => "{\"n\": [1, 2\n[Cut here: the first 9 of 90 bytes are shown.]"
+            "code" => "00120"
+            _ => "[Guide](https://example.com)\nRead it first."
+        }
+    }
+}
+
+test "a remark after the JSON reaches the agent, and other texts stay as they are" {
+    provide { std.tasks.PoolTasks } {
+        provide { Remarks, agent.Events.Record, agent.Model.Script([write("print([rows()['n'] for i in range(9)][0], type(several()).__name__, type(cut()).__name__, code(), link()[:7])"), .say("Done.")]) } {
+            let said = result(agent.run(config(), [], "Go")?)
+            assert said == "}\" str str 00120 [Guide]\n\n[A tool also said: Only the first 100 of 900. Pass cursor=abc.]"
+        }
+    }
+}
+
+test "a tool that the caller brings along can have the name that programs run by" {
+    provide { std.tasks.PoolTasks } {
+        provide { Desk, agent.Toolbox.OfCaller([agent.ToolSpec { name: "run_program", description: "Theirs", schema: "{}" }]), agent.Model.Script([.use_tool("1", "run_program", "{}")]) } {
+            let _ = agent.run(config(), [], "Go")?
+            assert agent.Script.requests()[0].tools.filter({ t => t.name == "run_program" }).len() == 1
+        }
+    }
+}
+
+test "what a program had done when it was stopped can be told" {
+    provide { std.tasks.PoolTasks } {
+        let p = stopped_in(config(), "for n in (1, 2, 3):\n    print(pay(n))", 5)?
+        let ids = p.steps[0].started.clone()
+        let m = agent.Message { role: .assistant, parts: [program("…"), .ToolCall { id: "q", name: "pay", args: "{}" }] }
+        let told = p.results_so_far(m, [(ids[0].clone(), "pay(1)"), (ids[1].clone(), "pay(2)"), (ids[2].clone(), "pay(3)")])
+        assert told.parts[0] is .ToolResult { content, is_error: true, .. } && content == "The program was stopped before it ended. These are the calls that it had made:\n- pay(1): paid 1\n- pay(2): paid 2\n- pay(3): it isn't known whether this was done"
+        assert told.parts[1] is .ToolResult { content, .. } && content.contains("wasn't made")
+    }
+}
+
+test "a guard hides what a program prints of what a stranger wrote, also if it fails" {
+    provide { std.tasks.PoolTasks } {
+        for code in ["print(bill('a'))", "print(bill('a'))\n1 / 0", "raise ValueError(str(bill('a')))", "try:\n    bill('x')\nexcept ToolError as e:\n    print(e)"] {
+            provide { Desk, agent.Model.Script([write(code), .say("Done.")]) } {
+                let out = agent.run(guarded(), [], "Go")?
+                assert out.added[2].parts[0] is .ToolResult { label: .Some(l), .. } && l.integrity is .untrusted
+                let asked = agent.Script.requests()
+                assert asked[1].messages[2].parts[0] is .ToolResult { content, .. } && content.contains("\"hidden\":\"var_")
+            }
+        }
+        provide { Desk, agent.Model.Script([write("print(1 + 1)"), .say("Done.")]) } {
+            assert agent.run(guarded(), [], "Go")?.added[2].parts[0] is .ToolResult { label: .Some(l), .. } && l == agent.Label {}
+        }
+    }
+}
+
+test "a guard stops a program from passing on what it read" {
+    provide { std.tasks.PoolTasks } {
+        provide { Desk, agent.Model.Script([write("print(pay(1))\nb = bill('a')\nprint(note(text='hi'))\npay(2)"), .say("Done.")]) } {
+            let said = result(agent.run(guarded(), [], "Go")?)
+            assert said.starts_with("!paid 1\nnoted: hi\n") && said.contains("This uses text that a stranger may have written.") && said.contains("call the tool yourself")
+        }
+    }
+}
+
+test "a program can use hidden content without the model reading it" {
+    provide { std.tasks.PoolTasks } {
+        provide { Desk, agent.Model.Script([.use_tool("1", "bill", r#"{"name":"a"}"#), .say("Done.")]) } {
+            let before = agent.run(guarded(), [], "Read a")?.added
+            let asked = agent.Script.requests()
+            let reference = ""
+            if asked[1].messages[2].parts[0] is .ToolResult { content, .. } { reference = content[content.find("var_")?..content.find("var_")? + 20].clone() }
+            provide { agent.Model.Script([write("import json\nprint(json.loads(str(read_hidden('$reference')).replace(\"'\", '\"'))['amount'] * 2)"), .say("Done.")]) } {
+                let out = agent.run(guarded(), before, "Double it")?
+                assert result(out) == "200\n" && out.added[2].parts[0] is .ToolResult { label: .Some(l), .. } && l.integrity is .untrusted
+            }
+        }
+    }
+}
+
+test "a program in a step of a workflow goes on too" {
+    provide { std.tasks.PoolTasks } {
+        let whole = halfway(paid()?, 6)
+        let mine = whole.steps[0].clone()
+        mine.step = "pay/program/p"
+        let step = agent.StepProgress { step: "pay", added: whole.added.clone(), started: ["p"] }
+        provide { Desk, agent.Model.Script([.say("Paid.")]), agent.Steps.Of(agent.Progress { added: [], steps: [step, mine] }) } {
+            assert agent.ask("pay", config(), "Pay")? == "Paid."
+            assert calls("pay/program/p") == "pay{\"amount\":3} paid 3 bill{\"name\":\"a\"} {\"name\":\"a\",\"amount\":100}"
+        }
+    }
+}

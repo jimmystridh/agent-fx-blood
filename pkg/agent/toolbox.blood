@@ -3,9 +3,10 @@ namespace agent
 /// `most_calls` is how often the model may use the tool to answer one question. Zero means no limit.
 /// `is_callers` is for tools of the program that asked. See [[Toolbox.OfCaller]]. With `needs_approval`, a
 /// person has to approve each call before it's made. See [[Events.decide]]. `uses` are the tools that it
-/// can use by itself, without asking anyone. `trust` is for a [[Guard]].
+/// can use by itself, without asking anyone. `trust` is for a [[Guard]]. `returns` is the JSON Schema of the
+/// results, for those who write [[Programs]], if they are JSON and somebody said so.
 @derive(std.Json, Eq, Show)
-pub struct ToolSpec { name: str, description: str, schema: str, safe_to_retry: bool = false, most_calls: u64 = 0, is_callers: bool = false, needs_approval: bool = false, uses: Vec<str> = [], trust: Trust = Trust {} }
+pub struct ToolSpec { name: str, description: str, schema: str, safe_to_retry: bool = false, most_calls: u64 = 0, is_callers: bool = false, needs_approval: bool = false, uses: Vec<str> = [], trust: Trust = Trust {}, returns: str = "" }
 
 /// What the model is told when a tool fails.
 @derive(Eq, Show)

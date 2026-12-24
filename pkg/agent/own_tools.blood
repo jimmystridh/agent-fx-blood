@@ -17,7 +17,7 @@ fn Config.own_specs(c: Config) -> Vec<ToolSpec> {
     all
 }
 
-fn is_own(name: str) -> bool { name == READ_HIDDEN || name == ASK_ABOUT_HIDDEN || name == UPDATE_TODOS || name == CHANGE_MODE || name == ASK_USER || is_remote(name) }
+fn is_own(name: str) -> bool { name == READ_HIDDEN || name == ASK_ABOUT_HIDDEN || name == UPDATE_TODOS || name == CHANGE_MODE || name == ASK_USER || name == RUN_PROGRAM || is_remote(name) }
 
 /// What the model has to know about them.
 fn Config.guidance(c: Config) -> str {
@@ -34,12 +34,15 @@ fn offered(c: Config, messages: [Message], context: Label) -> Vec<ToolSpec> need
     if mode_in(c.modes, messages) is .Some(m) && !m.tools.is_empty() { all.retain({ s => m.tools.contains(s.name) }) }
     // Nobody here can stop the program that asked from using its own tools, so it isn't told to.
     if c.guard.is_some() { all.retain({ s => !s.is_callers || broken_rule(s.trust, context, Label {}).is_empty() }) }
-    for s in c.own_specs() { all.push(s.clone()) }
+    let own = c.own_specs()
+    // A tool of that name that the caller brings along comes first.
+    if c.programs is .Some(p) && !all.any({ s => s.is_callers && s.name == RUN_PROGRAM }) { own.push(p.spec(all, own, c.guard.is_some())) }
+    for s in own { all.push(s.clone()) }
     all
 }
 
 /// Runs one of the loop's own tools. `so_far` are the results of the earlier calls in the last message.
-fn run_own(r: Round, messages: [Message], c: Call, so_far: Vec<Part>) -> Part needs { Model, Events } {
+fn run_own(r: Round, messages: [Message], c: Call, so_far: Vec<Part>) -> Part needs { Model, Toolbox, Events, std.tasks.Tasks } {
     Events.emit(r.step, .ToolStarted { id: c.id.clone(), name: c.name.clone(), args: c.args.clone() })
     let outcome = try {
         match c.name {
@@ -47,6 +50,7 @@ fn run_own(r: Round, messages: [Message], c: Call, so_far: Vec<Part>) -> Part ne
             tool if tool == READ_HIDDEN => read_hidden(messages, c.args)?
             tool if tool == UPDATE_TODOS => ours(update_todos(todos_after(messages, so_far), c.args)?)
             tool if tool == CHANGE_MODE => ours(change_mode(r.config.modes, c.args)?)
+            tool if tool == RUN_PROGRAM => run_program(r, messages, c)?
             tool if is_remote(tool) => ours(APPROVED)
             tool if tool == ASK_USER => {
                 let _ = std.json.decode<UserQuestion>(c.args) catch { std.json.Bad { expected, .. } => fail ToolError { why: "expected $expected" } }
@@ -56,7 +60,7 @@ fn run_own(r: Round, messages: [Message], c: Call, so_far: Vec<Part>) -> Part ne
         }
     }
     match outcome {
-        .Ok(h) => .ToolResult { id: c.id.clone(), content: h.content.clone(), is_error: false, label: r.label_for(h.label) }
+        .Ok(h) => .ToolResult { id: c.id.clone(), content: h.content.clone(), is_error: h.is_error, label: r.label_for(h.label) }
         .Err(e) => .ToolResult { id: c.id.clone(), content: e.why.clone(), is_error: true, label: r.label_for(Label {}) }
     }
 }

@@ -73,6 +73,8 @@ fn Reader.read_tool(r: Reader, id: yaml.NodeId, mut file: AgentFile) needs { std
         "function" => {
             r.only(id, " of a function", ["kind", "name", "description", "bindings", "parameters", "strict"])?
             let .Some(name) = r.text(id, "name")? else { fail r.bad("a function has no name") }
+            // Programs aren't a tool of their own, but a way to call the others.
+            if name == "run_program" { file.config.programs = .Some(agent.Programs {}); return }
             let bound: Vec<str> = match r.doc.get(id, "bindings") { .Some(b) => r.keys(b), .None => [] }
             file.tools.push(if bound.is_empty() { name } else { bound[0].clone() })
         }

@@ -15,6 +15,7 @@ tools:
   - {kind: function, name: Lookup, bindings: {look_up: look_up}, parameters: {properties: {}}}
   - {kind: web_search}
   - {kind: code_interpreter}
+  - {kind: function, name: run_program}
   - kind: mcp
     name: learn
     url: https://example.com/mcp
@@ -39,7 +40,7 @@ test "an agent file becomes an agent" {
             assert a.config.model == "gemini" && a.config.system == "Correct the text.\nChange as little as you can.\n"
             assert a.config.temperature == .Some(0.2) && a.config.top_p == .Some(0.9) && a.config.max_output_tokens == 5000
             assert a.config.tool_choice is .Always
-            assert a.config.web_search && a.config.run_code && a.tools == ["look_up"]
+            assert a.config.web_search && a.config.run_code && a.config.programs.is_some() && a.tools == ["look_up"]
             assert a.servers == [agent.files.McpServer { name: "learn", url: "https://example.com/mcp", only: ["docs_search"], approval: .Never }]
             let schema = std.json.Value.parse(a.config.answer_schema)?
             assert schema.get("required")?.encode() == "[\"text\",\"changes\"]"

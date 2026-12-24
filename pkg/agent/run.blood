@@ -48,6 +48,9 @@ pub struct Config {
     modes: Vec<Mode> = []
     /// Lets the agent ask the user a question in the middle of its work, and wait for the answer.
     asks_user: bool = false
+    /// Lets the agent write short programs that call its tools, for work that takes many calls: it only gets
+    /// to read what a program prints, and not every result on the way. See [[Programs]].
+    programs: Option<Programs> = .None
     /// When the agent has finished.
     until: Until = .Answered
     /// Once it has used this many tokens, it isn't told to go on any more. Zero means no limit.
@@ -160,7 +163,8 @@ const ASKED_FOR_YOU: str = "The user is shown each call and asked to approve it 
 
 fn needs_approval(specs: [ToolSpec], name: str) -> bool { specs.any({ s => s.name == name && s.needs_approval }) }
 
-fn is_uncertain(c: Call, specs: [ToolSpec], progress: Progress) -> bool { progress.started.contains(c.id) && !may_run_again(specs, c.name) }
+/// A program only starts over, and doesn't repeat the calls that it had made.
+fn is_uncertain(c: Call, specs: [ToolSpec], progress: Progress) -> bool { c.name != RUN_PROGRAM && progress.started.contains(c.id) && !may_run_again(specs, c.name) }
 
 fn Decision.refusal(d: Decision) -> str {
     let said = if d.note.is_empty() { "" } else { " They said: ${d.note}" }
@@ -238,7 +242,7 @@ fn with_note(content: str, note: str) -> str {
     if note.is_empty() { content.clone() } else { "$content\n\n[The user approved this call and said: $note]" }
 }
 
-fn settle(r: Round, messages: [Message], c: Call, so_far: Vec<Part>) -> Part needs { Model, Toolbox, Events } {
+fn settle(r: Round, messages: [Message], c: Call, so_far: Vec<Part>) -> Part needs { Model, Toolbox, Events, std.tasks.Tasks } {
     if earlier_result(r.progress, c.id) is .Some(done) { return done.clone() }
     let result = if !c.refusal.is_empty() {
         Events.emit(r.step, .ToolStarted { id: c.id.clone(), name: c.name.clone(), args: c.args.clone() })
@@ -288,10 +292,15 @@ fn run_tools(r: Round, messages: [Message]) -> Vec<Part> needs { Model, Toolbox,
         if is_callers(r.specs, name) { continue }
         let call = Call { id: id.clone(), name: name.clone(), args: args.clone() }
         if !is_uncertain(call, r.specs, r.progress) { call.refusal = reason_against(call, r.specs, calls, messages[r.from..last]) }
+        if name == RUN_PROGRAM && !r.specs.any({ s => s.name == RUN_PROGRAM }) && has_called(id, r.step, r.progress) { call.refusal = CHANGED.clone() }
         if call.refusal.is_empty() { call.check(r, messages) }
         calls.push(call)
     }
     get_approvals(mut calls, r)
+    settle_all(r, messages, calls)
+}
+
+fn settle_all(r: Round, messages: [Message], calls: Vec<Call>) -> Vec<Part> needs { Model, Toolbox, Events, std.tasks.Tasks } {
     let results: Vec<Part> = []
     while results.len() < calls.len() {
         let from = results.len()
@@ -465,7 +474,7 @@ fn work(step: str, config: Config, history: [Message], progress: Progress, answe
     let turns = turns_in(progress.added).saturating_sub(progress.turns_forgiven)
     let stop: Stop = .EndTurn
     // Only about the calls in the last message, so it mustn't be used for later calls with the same IDs.
-    let known = Progress { added: [], started: progress.started.clone(), results: progress.results.clone(), asked: progress.asked.clone(), decisions: progress.decisions.clone() }
+    let known = Progress { added: [], started: progress.started.clone(), results: progress.results.clone(), asked: progress.asked.clone(), decisions: progress.decisions.clone(), steps: progress.steps.clone() }
     loop {
         let last = messages[messages.len() - 1].clone()
         // Interrupted after the other tools' results were saved, and before the run could end.

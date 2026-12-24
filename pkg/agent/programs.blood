@@ -1,0 +1,347 @@
+namespace agent
+
+// An agent that has to look at thirty documents would ask for them one by one, and read all of every one.
+// Instead, it can write a program that goes through them, and read only what that prints. The programs are in
+// Python, which models write best, but run in [[agent.code]]: they can't reach anything but these tools.
+
+/// What the programs that an agent writes can do. They can't call the tools that a person has to approve, nor
+/// those that belong to the program that asked. See [[Config]].
+@derive(Eq, Show)
+pub struct Programs {
+    /// The only tools that programs can call. Empty means all that they may.
+    tools: Vec<str> = []
+    /// What time it is for programs, as microseconds since 1970 in UTC. Give the time at which the run began,
+    /// since a program that is interrupted starts over and has to do the same again. Without it, they have
+    /// no clock.
+    now: Option<i64> = .None
+    /// How many calls a program can make.
+    most_calls: u64 = 200
+    /// How many steps of its own a program can take. A second is enough for some 50 million.
+    most_steps: u64 = 200000000
+    most_bytes: u64 = 32000000
+    /// How much a program can print, in bytes. The agent has to read it.
+    most_output: u64 = 30000
+}
+
+const RUN_PROGRAM: str = "run_program"
+
+@derive(std.Json, Schema)
+struct Program {
+    /// The program, in Python
+    code: str
+}
+
+/// Where the calls are reported that a program makes, which the agent wrote with the call `call`.
+pub fn program_step(step: str, call: str) -> str { if step.is_empty() { "program/$call" } else { "$step/program/$call" } }
+
+/// The step whose agent wrote a program, if `step` is where that program's calls are reported.
+pub fn program_in(step: str) -> Option<str> {
+    if step.starts_with("program/") { return .Some("") }
+    if step.contains("/program/") { .Some(step[0..step.find("/program/") ?? 0].clone()) } else { .None }
+}
+
+/// Why programs can't call a tool. Empty if they can. They may read what a [[Guard]] hides: that is hidden in what they print too.
+fn Programs.reason_against(p: Programs, s: ToolSpec) -> str {
+    if s.name == READ_HIDDEN { return "" }
+    if s.most_calls > 0 { return "${s.name} can only be used ${s.most_calls} times, so a program can't call it. Call it yourself instead." }
+    if s.needs_approval { return "The user has to approve ${s.name}, so a program can't call it. Call it yourself instead." }
+    if s.is_callers || is_own(s.name) || s.name == HAND_OVER || (!p.tools.is_empty() && !p.tools.contains(s.name)) { return "A program can't call ${s.name}. Call it yourself instead." }
+    ""
+}
+
+const LONGEST_SIGNATURE: u64 = 300
+
+/// Describes the tool that runs programs. `own` are the agent's own tools, which have names in programs too.
+fn Programs.spec(p: Programs, tools: Vec<ToolSpec>, own: Vec<ToolSpec>, has_guard: bool) -> ToolSpec {
+    let about = "Runs a short Python program that you write, and returns what it prints. Use it when a task takes several calls, when you only need a part of long results, or to calculate, sort or compare more than you can safely do in your head. For a single call or a simple sum, you don't need it.\n\nThe program calls these tools as functions. They return dicts and lists if the result is JSON, and otherwise, or if it was cut, a str. One that fails raises ToolError."
+    let known = tools.map({ t => t.name.clone() })
+    for s in own { known.push(s.name.clone()) }
+    known.push(RUN_PROGRAM.clone())
+    let names = agent.code.names_for(known, true)
+    for i in 0..tools.len() { if p.reason_against(tools[i]).is_empty() { about.push("\n- ${signature(names[i], tools[i])}") } }
+    if has_guard { about.push("\n- read_hidden(reference: str), which gives the content to the program and not to you. What the program prints after that is hidden from you too.") }
+    about.push("\n\nYou read only what is printed and the value of the last line, so print just what you need. If you don't know what a result looks like, print the start of one first. Calls in one list comprehension are made side by side. Every program starts from nothing.\n\nThere are no files, no network, no packages and no classes. These modules work: math, statistics, decimal, json, re, datetime, collections, itertools, functools, string, random, textwrap, calendar, heapq, bisect.")
+    about.push(if p.now is .Some(_) { " The clock is in UTC." } else { " There is no clock, so date.today() fails." })
+    ToolSpec { name: RUN_PROGRAM.clone(), description: about, schema: Program.json_schema() }
+}
+
+/// A tool as a Python function, with the name that it has in programs.
+fn signature(name: str, s: ToolSpec) -> str {
+    let args: Vec<str> = []
+    let read = try std.json.Value.parse(s.schema)
+    if read is .Ok(schema) {
+        let required: Vec<str> = []
+        if schema.get_view("required") is .Some(names) { for i in 0..names.len() { if names.at_view(i) is .Some(.Str { value }) { required.push(value.clone()) } } }
+        if schema.get_view("properties") is .Some(all) {
+            let keys = keys_of(all.to_owned())
+            let shown = agent.code.names_for(keys, false)
+            for i in 0..keys.len() {
+                let type_ = if all.get_view(keys[i]) is .Some(v) { python_type(v.to_owned(), 0) } else { "Any" }
+                args.push(if required.contains(keys[i]) { "${shown[i]}: $type_" } else { "${shown[i]}: $type_ = None" })
+            }
+        }
+    }
+    let returned = try std.json.Value.parse(s.returns)
+    let result = if returned is .Ok(v) { " -> ${python_type(v, 0)}" } else { "" }
+    if result.len() > LONGEST_SIGNATURE { result = " -> dict" }
+    "$name(${std.text.join(args, ", ")})$result"
+}
+
+/// Whether the tool says that its result is text, even if it looks like something else.
+fn ToolSpec.returns_text(s: ToolSpec) -> bool {
+    let promised = try std.json.Value.parse(s.returns)
+    promised is .Ok(v) && v.get_view("type") is .Some(.Str { value }) && value == "string"
+}
+
+fn keys_of(v: std.json.Value) -> Vec<str> {
+    let all: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { all.push(keys[i].clone()) } }
+    all
+}
+
+const MOST_CHOICES: u64 = 8
+
+/// A JSON Schema as a type in Python.
+fn python_type(schema: std.json.Value, depth: u64) -> str {
+    if depth > 4 { return "Any" }
+    if schema.get_view("enum") is .Some(choices) && choices.len() > 0 && choices.len() <= MOST_CHOICES {
+        let all: Vec<str> = []
+        for i in 0..choices.len() { if choices.at_view(i) is .Some(v) { all.push(v.to_owned().encode()) } }
+        return std.text.join(all, " | ")
+    }
+    for union in ["anyOf", "oneOf"] {
+        if schema.get_view(union) is .Some(kinds) {
+            let all: Vec<str> = []
+            for i in 0..kinds.len() { if kinds.at_view(i) is .Some(v) { all.push(python_type(v.to_owned(), depth + 1)) } }
+            return std.text.join(all, " | ")
+        }
+    }
+    let .Some(type_) = schema.get_view("type") else { return "Any" }
+    if type_.len() > 0 && type_.at_view(0) is .Some(_) {
+        let all: Vec<str> = []
+        for i in 0..type_.len() { if type_.at_view(i) is .Some(.Str { value }) { all.push(if value == "null" { "None" } else { type_named(value, schema, depth) }) } }
+        return std.text.join(all, " | ")
+    }
+    let .Str { value: kind } = type_ else { return "Any" }
+    type_named(kind, schema, depth)
+}
+
+fn type_named(kind: str, schema: std.json.Value, depth: u64) -> str {
+    match kind {
+        "string" => "str"
+        "integer" => "int"
+        "number" => "float"
+        "boolean" => "bool"
+        "null" => "None"
+        "array" => if schema.get_view("items") is .Some(items) { "list[${python_type(items.to_owned(), depth + 1)}]" } else { "list" }
+        "object" => {
+            let .Some(all) = schema.get_view("properties") else { return "dict" }
+            let fields: Vec<str> = []
+            for key in keys_of(all.to_owned()) { if all.get_view(key) is .Some(v) { fields.push("${std.json.encode(key)}: ${python_type(v.to_owned(), depth + 1)}") } }
+            if fields.is_empty() { "dict" } else { "{${std.text.join(fields, ", ")}}" }
+        }
+        _ => "Any"
+    }
+}
+
+fn Programs.tools_for(p: Programs, specs: Vec<ToolSpec>) -> Vec<agent.code.Tool> {
+    let all: Vec<agent.code.Tool> = []
+    for s in specs {
+        let params: Vec<str> = []
+        let read = try std.json.Value.parse(s.schema)
+        if read is .Ok(schema) && schema.get_view("properties") is .Some(fields) { params = keys_of(fields.to_owned()) }
+        all.push(agent.code.Tool { name: s.name.clone(), params, refusal: p.reason_against(s) })
+    }
+    all
+}
+
+fn hash_of(text: str) -> str { std.enc.hex_str(std.hash.blake3(std.bytes.of_str(text))) }
+
+/// The program's call with this number. Its ID also says what is called and with what, so that a program that does something else
+/// after an interruption is noticed.
+fn call_id(program: str, c: agent.code.Asked) -> str {
+    let hash = hash_of("${c.tool}\n${c.args}")
+    "$program.${c.call}.${hash[0..8]}"
+}
+
+/// Whether the interrupted program made another call at this place.
+fn is_another(id: str, before: Progress) -> bool {
+    let end = id.len() - 8
+    let start = id[0..end].clone()
+    if before.started.any({ s => s.starts_with(start) && s != id }) { return true }
+    before.results.any({ r => r is .ToolResult { id: its, .. } && its.starts_with(start) && its != id })
+}
+
+/// What every tool here says after a call that was cut short, which may have had an effect.
+const NOBODY_KNOWS: str = "isn't known whether"
+
+const CHANGED: str = "The program was interrupted, and can't go on from there. Some of its calls may have been made. Check that before you write another."
+
+/// The calls that a step had made or begun before an interruption.
+fn calls_before(started: Vec<str>, results: Vec<Part>) -> Vec<str> {
+    let all = started.clone()
+    for r in results { if r is .ToolResult { id, .. } && !all.contains(id) { all.push(id.clone()) } }
+    all
+}
+
+/// Whether an interrupted program had come so far that it asked for something.
+fn has_called(call: str, step: str, before: Progress) -> bool {
+    let its = program_step(step, call)
+    before.steps.any({ s => s.step == its && !(s.started.is_empty() && s.results.is_empty()) })
+}
+
+const MOST_CALLS_TOLD: u64 = 50
+
+/// What came of the calls in a message whose run ended before all were done, so that the conversation can go on from there. `asked` are the
+/// IDs of the calls that programs made, with what they called.
+pub fn Progress.results_so_far(p: Progress, m: Message, asked: Vec<(str, str)>) -> Message {
+    let parts: Vec<Part> = []
+    for call in m.parts {
+        let .ToolCall { id, name, .. } = call else { continue }
+        if earlier_result(p, id) is .Some(done) { parts.push(done.clone()); continue }
+        let step = program_step("", id)
+        if name == RUN_PROGRAM && p.steps.find_index({ s => s.step == step }) is .Some(at) { parts.push(p.steps[at].told(id, asked)); continue }
+        parts.push(.ToolResult { id: id.clone(), content: if p.started.contains(id) { OUTCOME_UNKNOWN.clone() } else { "This call wasn't made, because the run was stopped." }, is_error: true })
+    }
+    Message { role: .tool, parts }
+}
+
+/// What a program had done when it was stopped, with the labels of all that it had read.
+fn StepProgress.told(s: StepProgress, program: str, asked: Vec<(str, str)>) -> Part {
+    let label = Label {}
+    let has_labels = true
+    let lines: Vec<str> = []
+    for (id, what) in asked {
+        if !s.started.contains(id) { continue }
+        let came = "it isn't known whether this was done"
+        for r in s.results {
+            if !(r is .ToolResult { id: of, .. } && of == id) { continue }
+            if r is .ToolResult { content, label: its, .. } {
+                came = cut_to(content, 200)
+                if its is .Some(l) { label = label.with(l) } else { has_labels = false }
+            }
+        }
+        lines.push("- ${cut_to(what, 300)}: $came")
+    }
+    let more = if lines.len() > MOST_CALLS_TOLD { "\n- and ${lines.len() - MOST_CALLS_TOLD} more" } else { "" }
+    let content = if lines.is_empty() { "The program was stopped before it had called anything." } else { "The program was stopped before it ended. These are the calls that it had made:\n${std.text.join(lines.slice(0, std.num.min(lines.len(), MOST_CALLS_TOLD)), "\n")}$more" }
+    .ToolResult { id: program.clone(), content, is_error: true, label: if has_labels { .Some(label) } else { .None } }
+}
+
+/// Runs a program. What it calls happens in a step of its own, so that everyone can follow it. If the run is interrupted, the program
+/// starts over, but the calls that it had made aren't made again: it gets what they returned.
+fn run_program(r: Round, messages: [Message], c: Call) -> Hidden needs { Model, Toolbox, Events, std.tasks.Tasks } fails { ToolError } {
+    let .Some(p) = r.config.programs else { fail ToolError { why: "There are no programs here." } }
+    let asked = std.json.decode<Program>(c.args) catch { std.json.Bad { expected, .. } => fail ToolError { why: "expected $expected" } }
+    let step = program_step(r.step, c.id)
+    let before = StepProgress { step: step.clone() }
+    for s in r.progress.steps { if s.step == step { before = s.clone() } }
+    let limits = agent.code.Limits { steps: p.most_steps, bytes: p.most_bytes, output: p.most_output, calls: p.most_calls }
+    let seed = std.num.parse_u64_radix(hash_of(c.id)[0..15].clone(), 16) ?? 1
+    let machine = agent.code.Machine.start(asked.code, p.tools_for(r.specs), limits, p.now, seed) catch {
+        agent.code.BadCode { why, line } => if has_called(c.id, r.step, r.progress) { fail ToolError { why: CHANGED.clone() } } else { fail ToolError { why: "The program didn't run. SyntaxError in line $line: $why" } }
+    }
+    Events.emit("", .StepStarted { step: step.clone() })
+    let inner = r.clone()
+    inner.step = step.clone()
+    inner.progress = Progress { added: [], started: before.started.clone(), results: before.results.clone() }
+    let done = work_through(mut machine, inner, messages, c.id)
+    Events.emit("", if done.is_error { .StepFailed { step: step.clone() } } else { .StepFinished { step: step.clone(), result: "\"\"" } })
+    done
+}
+
+/// Makes the calls that a program asks for until it ends. What comes of it has the label of all that the program has read, even if
+/// it fails, since any of that may be in what it prints and in what it does next.
+fn work_through(mut machine: agent.code.Machine, r: Round, messages: [Message], program: str) -> Hidden needs { Model, Toolbox, Events, std.tasks.Tasks } {
+    let label = Label {}
+    let not_repeated = calls_before(r.progress.started, r.progress.results)
+    let remarks: Vec<str> = []
+    loop {
+        let calls: Vec<agent.code.Asked> = []
+        match machine.go_on() {
+            .Asks { calls: next } => calls = next.clone()
+            .Ended { output, result, problem } => {
+                // What it says is about the calls that it made this time, and it had made others.
+                if !not_repeated.is_empty() { return Hidden { content: CHANGED.clone(), label, is_error: true } }
+                let said = "$output$result$problem${in_brackets(remarks)}"
+                return Hidden { content: if said.is_empty() { "The program ran, but printed nothing. Print what you want to know." } else { said }, label, is_error: !problem.is_empty() }
+            }
+        }
+        let these: Vec<Call> = []
+        for asked in calls {
+            let id = call_id(program, asked)
+            if is_another(id, r.progress) { return Hidden { content: CHANGED.clone(), label, is_error: true } }
+            not_repeated.retain({ before => before != id })
+            these.push(r.program_call(asked, id, label, messages))
+        }
+        // Whatever comes after a call that may have been made could rely on it, or make it once more.
+        if these.find_index({ t => is_uncertain(t, r.specs, r.progress) && earlier_result(r.progress, t.id).is_none() }) is .Some(at) {
+            let doubtful = these[at].clone()
+            doubtful.refusal = ""
+            these = [doubtful]
+        }
+        let results = settle_all(r, messages, these)
+        for i in 0..these.len() {
+            let .ToolResult { content, is_error, label: its, .. } = results[i] else { continue }
+            if is_error && !may_run_again(r.specs, these[i].name) && content.contains(NOBODY_KNOWS) { return Hidden { content: "${machine.printed()}The program was stopped at ${these[i].name}(${these[i].args}): $content", label: label.with(its ?? UNLABELLED).with(these[i].label), is_error: true } }
+        }
+        for i in 0..calls.len() {
+            let .ToolResult { content, is_error, label: its, .. } = results[i] else { continue }
+            label = label.with(its ?? UNLABELLED)
+            let (value, remark) = if is_error { (content.clone(), "") } else { without_remark(content) }
+            if !remark.is_empty() && !remarks.contains(remark) && remarks.len() < MOST_REMARKS { remarks.push(remark) }
+            machine.answer(calls[i].call, if !is_error && r.specs.any({ s => s.name == calls[i].tool && s.returns_text() }) { std.json.encode(content) } else { value }, is_error)
+        }
+    }
+}
+
+const MOST_REMARKS: u64 = 3
+
+fn in_brackets(remarks: Vec<str>) -> str {
+    let all = ""
+    for r in remarks { all.push("\n[A tool also said: ${cut_to(r, 300)}]") }
+    all
+}
+
+/// Some tools write a remark after their JSON, such as how to get the rest. The program gets the JSON, and the agent the remark.
+fn without_remark(content: str) -> (str, str) {
+    if !content.starts_with("{") && !content.starts_with("[") { return (content.clone(), "") }
+    let end = end_of_json(content)
+    if end == content.len() || content.byte(end) != '\n' { return (content.clone(), "") }
+    let rest = content[end..content.len()].trim()
+    // Several values one after another aren't a value with a remark.
+    if rest.starts_with("{") || rest.starts_with("[") || (try std.json.Value.parse(content[0..end])) is .Err(_) { return (content.clone(), "") }
+    (content[0..end].clone(), rest)
+}
+
+/// Where the object or list ends that a text begins with.
+fn end_of_json(text: str) -> u64 {
+    let depth: u64 = 0
+    let is_quoted = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        i += 1
+        if is_quoted {
+            if b == '\\' { i += 1 } else if b == '"' { is_quoted = false }
+        } else if b == '"' { is_quoted = true }
+        else if b == '{' || b == '[' { depth += 1 }
+        else if b == '}' || b == ']' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    text.len()
+}
+
+/// One of the calls that a program asks for, with the reason not to make it if there is one.
+fn Round.program_call(r: Round, asked: agent.code.Asked, id: str, label: Label, messages: [Message]) -> Call {
+    let call = Call { id: id.clone(), name: asked.tool.clone(), args: asked.args.clone(), label }
+    if r.config.guard.is_none() || is_own(asked.tool) { return call }
+    let filled = filled_args(asked.args, messages)
+    call.args = filled.content.clone()
+    call.label = label.with(filled.label)
+    let broken = broken_rule(trust_of(r.specs, asked.tool), r.context, call.label)
+    if !broken.is_empty() { call.refusal = "This call wasn't made. $broken A program can't ask the user about that, so call the tool yourself." }
+    call
+}
