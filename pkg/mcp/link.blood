@@ -108,13 +108,14 @@ fn ask_program(mut r: Running, a: Ask, id: u64, modern: bool, limit_ms: u64, nam
 struct Posted { answer: Option<Answer>, session: str = "", session_ended: bool = false }
 
 /// Sends one request. An empty `answer` means that the server accepted it without answering.
-fn post(url: str, p: Passage, a: Ask, limit_ms: u64, name: str) -> Posted
+fn post(url: str, p: Passage, a: Ask, limit_ms: u64, name: str, own_headers: Vec<(str, str)>) -> Posted
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.ToolError }
 {
     let body = if a.method.starts_with("notifications/") { "{\"jsonrpc\":\"2.0\",\"method\":\"${a.method}\"}" } else { encoded(a, p.id, p.modern) }
     provide { http.TlsNone } {
         try {
             let request = http.ClientRequest.post(url).with_header("Accept", "application/json, text/event-stream")?
+            for (header, value) in own_headers { request = request.with_header(header, value)? }
             if !p.version.is_empty() { request = request.with_header("MCP-Protocol-Version", p.version)? }
             if !p.session.is_empty() { request = request.with_header("Mcp-Session-Id", p.session)? }
             if p.modern {
@@ -167,7 +168,7 @@ fn send(mut l: Link, server: Server, a: Ask, limit_ms: u64) -> Answer
 {
     let p = l.passage()
     if server.reach is .Address { url } {
-        let got = post(url, p, a, limit_ms, server.name)?
+        let got = post(url, p, a, limit_ms, server.name, server.headers)?
         // Some servers name a session even when they refuse a request. Only this one starts one.
         if a.method == "initialize" { l.session = got.session.clone() } else if got.session_ended { l.ready = false; l.session = "" }
         return got.answer ?? .Refused { code: 0, message: "The ${server.name} server gave no answer." }
@@ -230,7 +231,7 @@ fn shake_hands(mut l: Link, server: Server)
     }
     if server.reach is .Address { url } {
         let p = l.passage()
-        let _ = post(url, p, Ask { method: "notifications/initialized" }, server.start_ms, server.name)?
+        let _ = post(url, p, Ask { method: "notifications/initialized" }, server.start_ms, server.name, server.headers)?
         return
     }
     let taken = l.running.take()

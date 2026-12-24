@@ -12,6 +12,8 @@ pub struct Server {
     /// Comes before the name of each of its tools: `search` on `docs` becomes `docs_search`.
     name: str
     reach: Reach
+    /// Sent with every request to an address.
+    headers: Vec<(str, str)> = []
     /// The tools and prompts to offer, by the server's own names. Offers all of them if empty.
     only: Vec<str> = []
     /// Which of its tools a person has to approve, by the server's own names. What only reads is what
@@ -75,10 +77,25 @@ fn call_address(link: std.sync.Shared<std.sync.Mutex<Link>>, server: Server, url
     for _ in 0..2 {
         let connected = std.sync.Shared.with_mutex(link, { mut l => try { connect(mut l, server)?; l.passage() } })
         let passage = match connected { .Ok(p) => p.clone(), .Err(e) => fail e.clone() }
-        let got = post(url, passage, request, server.call_ms, server.name)?
+        let got = post(url, passage, request, server.call_ms, server.name, server.headers)?
         if got.answer is .Some(a) { return a.clone() }
         if !got.session_ended { break }
         std.sync.Shared.with_mutex(link, { mut l => if l.session == passage.session { l.ready = false; l.session = "" } })
     }
     fail agent.ToolError { why: "The ${server.name} server gave no answer." }
+}
+
+/// Connects to a server for a single call of one of its tools, by the server's own name for it.
+pub fn call_once(server: Server, tool: str, args: str) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.ToolError }
+{
+    let .Address { url } = server.reach else { fail agent.ToolError { why: "${server.name} has no address." } }
+    let link = new_link()
+    defer close_link(move link)
+    let tools = std.sync.Shared.with_mutex(link, { mut l => tools_of(mut l, server) })
+    let .Some(at) = tools.find_index({ t => t.name == tool && t.kind == .Tool }) else { fail agent.ToolError { why: "${server.name} has no tool called $tool, or can't be reached." } }
+    match call_address(link, server, url, request_for(tools[at], args)?)? {
+        .Result { value } => result_text(tools[at].kind, value, server.max_result_bytes)?
+        .Refused { message, .. } => fail agent.ToolError { why: message.clone() }
+    }
 }

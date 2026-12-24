@@ -2,7 +2,7 @@
 
     python3 tests/mcp_tests.py PATH_TO_TESTBED
 """
-import concurrent.futures, json, os, pathlib, shutil, signal, socket, subprocess, sys, tempfile, time
+import concurrent.futures, http.server, json, os, pathlib, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 import mock_model
 from worker import work
 
@@ -180,12 +180,48 @@ def tools_that_change_something_need_approval():
         assert end == "Finished" and len(results) == 2 and results[0] == ("2", False) and not results[1][1], (end, results, err)
         assert ["asked to approve" in tools[n]["description"] for n in ("tried_add", "tried_echo")] == [False, bool(how)], tools
 
+FLOW = """
+actions:
+  - {kind: InvokeMcpTool, id: add, serverUrl: "https://learn.example.com/mcp", toolName: add, arguments: {a: 2, b: 3}, output: {result: Local.Sum, autoSend: false}}
+  - kind: HttpRequestAction
+    id: post
+    method: POST
+    url: https://api.example.com/v1/sums
+    headers: {X-Key: abc}
+    body: {kind: JsonRequestContent, content: {sum: =Local.Sum}}
+    response: Local.Got
+  - {kind: InvokeAzureAgent, id: tell, agent: {name: Teller}, input: {messages: '=UserMessage("say " & Local.Got.told)'}}
+  - {kind: HttpRequestAction, id: away, url: "=Workflow.Inputs.input"}
+"""
+def workflows_in_files_reach_only_what_they_may():
+    asked = []
+    class Api(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            asked.append((self.path, self.headers["X-Key"], self.headers["Content-Type"], body))
+            answer = json.dumps({"told": f"it is {body['sum']}"}).encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(answer))); self.end_headers(); self.wfile.write(answer)
+        def log_message(self, *_): pass
+    api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api)
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+    path, port = FOLDER / "flow.yaml", free_port()
+    path.write_text(FLOW)
+    text = lambda t: {"role": "user", "parts": [{"Text": {"text": t}}]}
+    job = {"agent": "filed", "caller": {"id": "1", "email": "a@example.com"}, "history": [], "progress": {"added": [text("http://169.254.169.254/")], "started": [], "results": []}}
+    env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "MODEL_URL": f"http://127.0.0.1:{MODEL_PORT}/", "FLOW_FILE": str(path), "FLOW_REACH": f"https://learn.example.com=http://127.0.0.1:{port}, https://api.example.com/v1=http://127.0.0.1:{api.server_port}/way"}
+    with Listening(sdk(">=2", "http", str(port)), port): lines, status, errors = work(sys.argv[1], job, env, 80)
+    api.shutdown()
+    said = [p["Text"]["text"] for l in lines if isinstance(l, dict) for p in l.get("Happened", {}).get("event", {}).get("MessageAdded", {}).get("message", {}).get("parts", []) if l["Happened"]["step"] == ""]
+    assert asked == [("/way/sums", "abc", "application/json", {"sum": 5})], (asked, lines, errors)
+    assert "it is 5" in said, (said, lines)
+    assert "This program doesn't let workflows reach http://169.254.169.254/" in json.dumps(lines[-1], ensure_ascii=False), lines[-1]
+
 def a_missing_server_does_not_stop_the_run():
     for name, server in (("no_program", dict(command=["/does/not/exist"])), ("no_address", dict(url=f"http://127.0.0.1:{free_port()}/"))):
         _, tools, end, err = run(name, [], **server)
         assert end == "Finished" and not tools and "MCP server tried: could not list its tools" in err, (name, end, err)
 
-TESTS = [prompts_and_resources_of_a_new_program, prompts_and_resources_of_an_old_program, prompts_and_resources_over_http, a_server_may_lack_prompts_and_resources, new_sdk_as_a_program, old_sdk_as_a_program, new_sdk_over_http, new_sdk_over_http_with_json, old_sdk_over_http_with_sessions, old_sdk_over_http_without_sessions, programs_get_only_the_given_environment, an_expired_session_is_replaced, odd_program, a_program_that_dies_or_hangs_is_started_again, odd_server_over_http, tools_are_remembered_between_runs, a_server_that_was_updated_is_still_understood, arguments_on_several_lines_reach_a_program, only_the_chosen_tools_are_offered, tools_that_change_something_need_approval, a_missing_server_does_not_stop_the_run]
+TESTS = [workflows_in_files_reach_only_what_they_may, prompts_and_resources_of_a_new_program, prompts_and_resources_of_an_old_program, prompts_and_resources_over_http, a_server_may_lack_prompts_and_resources, new_sdk_as_a_program, old_sdk_as_a_program, new_sdk_over_http, new_sdk_over_http_with_json, old_sdk_over_http_with_sessions, old_sdk_over_http_without_sessions, programs_get_only_the_given_environment, an_expired_session_is_replaced, odd_program, a_program_that_dies_or_hangs_is_started_again, odd_server_over_http, tools_are_remembered_between_runs, a_server_that_was_updated_is_still_understood, arguments_on_several_lines_reach_a_program, only_the_chosen_tools_are_offered, tools_that_change_something_need_approval, a_missing_server_does_not_stop_the_run]
 
 def attempt(test):
     began = time.monotonic()

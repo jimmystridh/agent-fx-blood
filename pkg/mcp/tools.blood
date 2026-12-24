@@ -7,7 +7,11 @@ const MOST_PAGES: u64 = 20
 
 fn kept_path(server: Server) -> str {
     let about = match server.reach {
-        .Address { url } => url.clone()
+        .Address { url } => {
+            let out = url.clone()
+            for (header, value) in server.headers { out.push("\n$header: $value") }
+            out
+        }
         .Program { command, args, .. } => "$command ${std.text.join(args, " ")}"
     }
     let hash = std.hash.blake3(std.bytes.of_str("${server.name}\n$about\n${server.with_prompts} ${server.with_resources}\n${std.json.encode(server.only)}"))
