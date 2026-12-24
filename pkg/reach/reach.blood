@@ -1,0 +1,101 @@
+namespace agent.reach
+
+/// Somewhere that workflows may send requests to. `address` is how their files write it, such as
+/// `https://api.example.com/v1`, and everything below that is allowed too. `through` takes its place: plain
+/// HTTP to a local proxy that handles TLS and may add a key.
+@derive(std.Eq, std.Show)
+pub struct Allowed { address: str, through: str }
+
+/// Reads a list such as `https://api.example.com=http://127.0.0.1:9000, https://learn.example.com/mcp=http://127.0.0.1:9001/mcp`.
+/// None if it can't be read.
+pub fn allowed_in(list: str) -> Option<Vec<Allowed>> {
+    let all: Vec<Allowed> = []
+    for one in list.split(",") {
+        if one.trim().is_empty() { continue }
+        let at: Option<u64> = try one.find("=http")
+        let .Some(i) = at else { return .None }
+        let address = one[0..i].trim().clone()
+        if !address.starts_with("http://") && !address.starts_with("https://") { return .None }
+        all.push(Allowed { address, through: one[i + 1..one.len()].trim().clone() })
+    }
+    .Some(all)
+}
+
+const LONGEST_ANSWER: u64 = 1000000
+const USUAL_TIMEOUT_MS: u64 = 30000
+const LONGEST_TIMEOUT_MS: u64 = 120000
+
+/// These belong to the connection, not to what is asked for.
+const NOT_FOR_FILES: Vec<str> = ["host", "connection", "content-length", "transfer-encoding", "upgrade", "te", "trailer", "keep-alive", "proxy-authorization", "proxy-connection"]
+
+/// Lets workflows in files send requests and use MCP servers, but only at the addresses in `allowed`. The
+/// answer is never followed elsewhere, so a redirect counts as an error.
+pub layer agent.files.Outside.At(allowed: Vec<Allowed>): agent.files.Outside
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup }
+{
+    fn fetch(request: agent.files.WebRequest) -> agent.files.WebAnswer fails { agent.ToolError } { fetch_at(way_to(allowed, request.url)?, request)? }
+    fn call_mcp(server_url: str, tool: str, args: str, headers: Vec<agent.files.Header>) -> str fails { agent.ToolError } {
+        let server = agent.mcp.Server { name: agent.files.without_query(server_url), reach: .Address { url: way_to(allowed, server_url)? }, headers: own_headers(headers)? }
+        agent.mcp.call_once(server, tool, args)?
+    }
+}
+
+/// Where a request to `url` goes instead, if that is allowed.
+fn way_to(allowed: Vec<Allowed>, url: str) -> str fails { agent.ToolError } {
+    let refused = agent.ToolError { why: "This program doesn't let workflows reach ${agent.files.without_query(url)}." }
+    let path = url.split("?")[0].clone()
+    // What a proxy could read as another address than the one that was checked.
+    for b in std.bytes.of_str(url) { if b <= ' ' || b == '\\' || b == '#' || b >= 127 { fail refused } }
+    let lower = std.text.ascii_lower_str(path)
+    if path.contains("/../") || path.ends_with("/..") || lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") { fail refused }
+    for a in allowed {
+        let address = if a.address.ends_with("/") { a.address[0..a.address.len() - 1].clone() } else { a.address.clone() }
+        if address.is_empty() || !url.starts_with(address) { continue }
+        let rest = url[address.len()..url.len()].clone()
+        if rest.is_empty() || rest.starts_with("/") || rest.starts_with("?") {
+            let through = if a.through.ends_with("/") { a.through[0..a.through.len() - 1].clone() } else { a.through.clone() }
+            return "$through$rest"
+        }
+    }
+    fail refused
+}
+
+fn own_headers(headers: Vec<agent.files.Header>) -> Vec<(str, str)> fails { agent.ToolError } {
+    let all: Vec<(str, str)> = []
+    for h in headers {
+        if NOT_FOR_FILES.contains(std.text.ascii_lower_str(h.name)) { fail agent.ToolError { why: "A workflow can't set the header ${h.name}." } }
+        all.push((h.name.clone(), h.value.clone()))
+    }
+    all
+}
+
+fn fetch_at(way: str, request: agent.files.WebRequest) -> agent.files.WebAnswer
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.ToolError }
+{
+    let headers = own_headers(request.headers)?
+    let limit_ms = if request.timeout_ms == 0 { USUAL_TIMEOUT_MS } else { std.num.min(request.timeout_ms, LONGEST_TIMEOUT_MS) }
+    let method: http.Method = match request.method {
+        "GET" => .Get
+        "POST" => .Post
+        "PUT" => .Put
+        "PATCH" => .Patch
+        "DELETE" => .Delete
+        "HEAD" => .Head
+        other => fail agent.ToolError { why: "$other isn't a method that workflows can use." }
+    }
+    provide { http.TlsNone } {
+        try {
+            let r = http.ClientRequest.new(method, way)
+            if !request.body.is_empty() { r = r.with_text_body(request.body).with_header("Content-Type", request.content_type)? }
+            for (name, value) in headers { r = r.with_header(name, value)? }
+            r = r.with_max_response_bytes(LONGEST_ANSWER).with_timeout(http.ClientTimeout { headers_ms: limit_ms, idle_ms: limit_ms, total_ms: limit_ms })
+            let s = http.HttpStream.open(r, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+            defer http.HttpStream.close(move s)
+            let given: Vec<agent.files.Header> = []
+            for name in ["Content-Type", "Location", "ETag", "Last-Modified", "Link", "Retry-After"] {
+                if s.header(name) is .Some(value) { given.push(agent.files.Header { name: std.text.ascii_lower_str(name), value: value.clone() }) }
+            }
+            agent.files.WebAnswer { status: s.status().to_u64(), headers: given, body: s.read_all_text()? }
+        } catch { _ => fail agent.ToolError { why: "${agent.files.without_query(request.url)} can't be reached, took more than ${limit_ms / 1000} seconds or sent more than a workflow can take." } }
+    }
+}
