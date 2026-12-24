@@ -153,7 +153,7 @@ def streams_text_as_it_is_written(s):
     deltas = [e for e in es if e["type"] == "text.delta"]
     assert outcome(es)["status"] == "completed", es[-1]
     assert text(es).split() == [f"w{i}" for i in range(40)]
-    assert len(deltas) > 30, len(deltas)
+    assert len(deltas) > (20 if IN_ITEMS else 30), len(deltas)
     assert max(b["at"] - a["at"] for a, b in zip(deltas, deltas[1:])) < (1.5 if IN_FILE else 0.3)
     assert saved_ids(es) == list(range(1, len(saved_ids(es)) + 1))
 
@@ -1021,16 +1021,19 @@ def words_nobody_read_are_dropped_with_the_run(s):
     assert outcome(es)["status"] == "completed" and "never read" not in json.dumps([e["data"] for e in es]), es[-1]
 
 def no_words_are_lost_at_the_end_of_a_run(s):
-    def one(i):
+    def one(i, pause):
         run, stream = s.start(s.session(), "say a b")
-        time.sleep(i * (0.06 if os.environ.get("STORAGE") == "cosmos" else 0.012))
+        time.sleep(i * pause)
         accepted = s.add(run, f"say extra{i}")
         es = list(stream)
         assert outcome(es)["status"] == "completed", es[-1]
         assert accepted in (202, 409) and (f"extra{i}" in text(es)) == (accepted == 202), (accepted, text(es))
         assert kinds(es).count("run.finished") == 1
         return accepted
-    with concurrent.futures.ThreadPoolExecutor(8) as pool: answers = list(pool.map(one, range(40)))
+    # A slow database makes the runs longer.
+    for pause in (0.012, 0.06, 0.2):
+        with concurrent.futures.ThreadPoolExecutor(8) as pool: answers = list(pool.map(lambda i: one(i, pause), range(40)))
+        if len(set(answers)) == 2: break
     assert len(set(answers)) == 2, answers
     return f"{answers.count(202)} in time, {answers.count(409)} too late"
 

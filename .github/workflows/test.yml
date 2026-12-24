@@ -33,3 +33,39 @@ jobs:
       run: sudo apt-get install -y -qq bubblewrap sqlite3 >/dev/null && sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
     - run: CADDY=$HOME/tools/caddy tools/test.sh
     - run: blood lint
+  # The same server with its conversations in the emulators of Firestore and Cosmos DB.
+  databases:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - {database: firestore, suites: server-on-firestore protocol-on-firestore telegram-on-firestore}
+        - {database: cosmos, suites: server-on-cosmos, shard: 1/2}
+        - {database: cosmos, suites: server-on-cosmos, shard: 2/2}
+    env:
+      BLOOD_CC: /usr/bin/clang-19
+      NO_POSTGRES: 1
+      SHARD: ${{ matrix.shard || '1/1' }}
+      AT_ONCE: ${{ matrix.database == 'cosmos' && 3 || 8 }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with: {persist-credentials: false}
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+    - name: Start Firestore's emulator
+      if: matrix.database == 'firestore'
+      run: |
+        docker run -d -p 127.0.0.1:18600:18600 gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators@sha256:a3c59aaecf004bc3f1d17fa32e2603480b443357886350aed6a7089ee9a6f836 gcloud emulators firestore start --host-port=0.0.0.0:18600
+        echo FIRESTORE_URL=http://127.0.0.1:18600 >> "$GITHUB_ENV"
+    - name: Start Cosmos DB's emulator
+      if: matrix.database == 'cosmos'
+      run: |
+        docker run -d -p 127.0.0.1:18601:8081 -e PROTOCOL=http mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-preview@sha256:84c17aaea89478e4bad9a6136ef3980952c4e19d482d82306c8d756127082c37
+        echo COSMOS_URL=http://127.0.0.1:18601 >> "$GITHUB_ENV"
+    - name: Install Clang, Blood and Caddy
+      run: tools/install_linux.sh "$HOME/tools" && echo "$HOME/tools" >> "$GITHUB_PATH"
+    - run: sudo apt-get install -y -qq sqlite3 >/dev/null
+    - run: timeout 180 sh -c 'until curl -s -o /dev/null "${COSMOS_URL:-$FIRESTORE_URL}"; do sleep 1; done'
+    - run: blood pkg fetch && blood test pkg/items pkg/vectors
+    - run: CADDY=$HOME/tools/caddy tools/test.sh ${{ matrix.suites }}
