@@ -563,15 +563,21 @@ Facts and documents are kept until the user deletes them.
 
 **Without Postgres:** `DATABASE_FILE=agents.db` keeps everything in one SQLite file instead. All features work, and it passes the same tests, but only one server can use the file. If something else has it when the server starts, it tries again for half a minute. Search in documents looks at words by their beginning, without Postgres's knowledge of Swedish and English. On Cloud Run the server refuses to start like this, since the file would be lost.
 
-**In Firestore or Cosmos DB:** `FIRESTORE_URL` or `COSMOS_URL` takes the place of the Postgres settings. The gateway has a route to each. Everything works, several servers can share the database, and the same tests pass against Google's and Microsoft's own emulators. **No real account has been tried.**
+**In Firestore or Cosmos DB:** `FIRESTORE_URL` or `COSMOS_URL` takes the place of the Postgres settings. The gateway has a route to each. Everything works, several servers can share the database, and the same tests pass against Google's and Microsoft's own emulators, and against a real Firestore database. **A real Cosmos DB account hasn't been tried.**
 
 | | Firestore | Cosmos DB for NoSQL |
 |---|---|---|
 | Where | `FIRESTORE_URL`, `FIRESTORE_PROJECT` (or `GOOGLE_CLOUD_PROJECT`), `FIRESTORE_DATABASE` (`(default)`), `FIRESTORE_COLLECTION` (`agent_items`) | `COSMOS_URL`, `COSMOS_DATABASE` (`agents`), `COSMOS_CONTAINER` (`items`) |
 | Sign-in | The service account, which needs `roles/datastore.user` | `COSMOS_KEY`, or Entra: a managed identity, or `ENTRA_TENANT` and `ENTRA_CLIENT`. The identity needs the role Cosmos DB Built-in Data Contributor. |
 | Has to be there before | The database, in native mode | With Entra also the database and the container, with `/part` as the partition key. With a key, the server makes both. |
-| Set it up so | Leave the field `body` out of the indexes: nothing looks for it, and it costs with every change | `COSMOS_THROUGHPUT` request units a second, if the account isn't serverless. The default of 400 is for a few runs at once. Strong consistency, or bounded staleness in an account with one region. The server refuses to start with less. |
+| Set it up so | Leave the field `body` out of the indexes, with the command below: nothing looks for it, and it costs with every change | `COSMOS_THROUGHPUT` request units a second, if the account isn't serverless. The default of 400 is for a few runs at once. Strong consistency, or bounded staleness in an account with one region. The server refuses to start with less. |
 
+```sh
+gcloud firestore databases create --database=agents --location=europe-north2 --type=firestore-native
+gcloud firestore indexes fields update body --collection-group=agent_items --disable-indexes --database=agents
+```
+
+- A simple answer makes about 35 calls to the database, most of them one after the other. Keep the database in the server's region: from a laptop 50 ms away, the first words came 1.4 s after the question, and with the emulator next to the server after about 0.2 s.
 - Everything of one user is in one part, so that it can be changed together. A run's events are written only if their numbers are free, which keeps an instance that lost the run from adding to it.
 - Leases use the clocks of the instances, and not the database's. They may differ by a few seconds.
 - An idle server asks twice every five seconds.
@@ -635,7 +641,7 @@ Clients of Chat Completions, and some of AG-UI, send the whole conversation each
 - They are off unless `PUSH_ALLOWED` lists the addresses that may be used, each with its route through the gateway: `https://hooks.example.com=http://127.0.0.1:8081/push/example`. Everything below an address is allowed too. Without such a list, a client could make the server send requests anywhere in its network.
 - The client gets the whole task as it is now, as `{"task": …}`, when it starts, when it waits for an answer, when it goes on and when it ends. States that come right after each other can be told as one.
 - Its token is in `X-A2A-Notification-Token`, and its credentials are in `Authorization`. The database keeps both, and the credentials are never given out again.
-- If the address doesn't answer with 2xx within four seconds, it's tried ten times in about a quarter of an hour, or never again after 410. One instance sends for all, to at most eight addresses at one host at a time, and those that failed come last. If that instance is killed at the wrong moment, a notification can come twice, or half a minute late.
+- If the address doesn't answer with 2xx within four seconds, it's tried ten times in about a quarter of an hour, or never again after 410. One instance sends for all, to at most eight addresses at one host at a time, and those that failed come last. If an address answers too late, or that instance is killed at the wrong moment, a notification can come twice, or half a minute late.
 - If the conversation is deleted, the client isn't told.
 
 **Approval** works in each protocol's own way. The program's user has to answer everything that is open at once:
@@ -772,6 +778,7 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 | Sandboxes | Programs try to get out, on macOS, with bubblewrap on Linux and in containers |
 | A message sent just as an answer ends | 24 of 24 answered. Before that was fixed, Telegram lost 3 of 24. |
 | Two code reviews of M8 | 26 findings, all fixed but one that is described in section 4.18 |
+| A real Firestore database, 50 ms away | The server, protocol, Telegram, item and vector tests pass, some with longer time limits. No index is needed but the one for vectors. |
 | Two code reviews of M9 | 28 findings. The worst: with Google's sign-in for traces, the gateway would have sent a Google token to Datadog, and one address that doesn't answer held up everybody's push notifications. All are fixed but three small ones: pieces and files of messages that were taken back stay until the conversation is deleted, a run's lease isn't renewed while its conversation is loaded, and push notifications stay in the database if `PUSH_ALLOWED` is taken away. |
 | `Research` killed halfway, with real models | Server and workers killed with `kill -9`. Taken over after 18 s, and no finished step was repeated. |
 | Database away for 6 s | The answer pauses and completes. Nothing restarts. |
@@ -784,7 +791,7 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 | Google's MCP Toolbox | Starts and lists tools over stdio, tried with SQLite. BigQuery not tried. |
 | Resumable parallel steps, MCP list and call | Prototypes pass on macOS and Linux arm64 |
 
-**Not tested:** a takeover on Cloud Run itself, because Cloud Run waited for open answers each time. Also several instances at once, long-running memory use, the Entra token exchange, export to Datadog, and real accounts of Firestore and Cosmos DB.
+**Not tested:** a takeover on Cloud Run itself, because Cloud Run waited for open answers each time. Also several instances at once, long-running memory use, the Entra token exchange, export to Datadog, a real Cosmos DB account, and Firestore from Cloud Run, with the service account's sign-in.
 
 ## 11. Risks
 

@@ -94,7 +94,7 @@ The Agent Framework columns give the stage of each feature, read from its source
 | Feature | Python | .NET | Here | |
 |---|---|---|---|---|
 | Saved conversations | released | released | ✅ | By the server. A conversation can change model halfway. |
-| Choice of storage | preview packages | preview packages | ✅ | Postgres, Cosmos DB, Firestore, or one SQLite file for a server that runs alone. Cosmos DB and Firestore were tested with their makers' own emulators. Not Redis or others. |
+| Choice of storage | preview packages | preview packages | ✅ | Postgres, Cosmos DB, Firestore, or one SQLite file for a server that runs alone. Tested with a real Firestore database, and with Microsoft's emulator of Cosmos DB. Not Redis or others. |
 | Adding context before a run | released | released | ✅ | What the user asked it to remember, and which documents they have |
 | Long-term memory | released | released | ✅ | Facts that the user can see and delete |
 | Search in your own documents (RAG) | preview | released | ✅ | By words and by meaning, together. PDFs are read by Gemini. |
