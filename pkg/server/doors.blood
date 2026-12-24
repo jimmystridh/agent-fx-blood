@@ -175,14 +175,14 @@ fn ag_ui_content(m: std.json.Value) -> Words {
 // ---- A2A
 
 /// Describes one agent, at the address the client used.
-fn agent_card(req: http.Request, a: AgentInfo, at: str = "") -> http.Outcome {
+fn agent_card(req: http.Request, a: AgentInfo, at: str = "") -> http.Outcome needs { Webhooks } {
     let host = req.header("host") ?? "localhost"
     let here = host.starts_with("localhost") || host.starts_with("127.0.0.1") || host.starts_with("[::1]")
     let url = if !at.is_empty() { at.clone() } else { "${if here { "http" } else { "https" }}://$host/a2a/${slug(a.name, "-")}" }
     let modes = "[\"text/plain\",\"application/pdf\",\"image/png\",\"image/jpeg\",\"image/gif\",\"image/webp\",\"application/json\"]"
     let about = json(a.about)
     let skill = "{\"id\":${json(slug(a.name, "-"))},\"name\":${json(a.name)},\"description\":$about,\"tags\":[\"chat\"]}"
-    .Reply(http.Response.text(200, "{\"name\":${json(a.name)},\"description\":$about,\"version\":\"1.0.0\",\"supportedInterfaces\":[{\"url\":${json(url)},\"protocolBinding\":\"JSONRPC\",\"protocolVersion\":\"1.0\"}],\"capabilities\":{\"streaming\":true,\"pushNotifications\":false,\"extendedAgentCard\":false},\"defaultInputModes\":$modes,\"defaultOutputModes\":[\"text/markdown\",\"text/plain\"],\"skills\":[$skill]}").with_content_type("application/json"))
+    .Reply(http.Response.text(200, "{\"name\":${json(a.name)},\"description\":$about,\"version\":\"1.0.0\",\"supportedInterfaces\":[{\"url\":${json(url)},\"protocolBinding\":\"JSONRPC\",\"protocolVersion\":\"1.0\"}],\"capabilities\":{\"streaming\":true,\"pushNotifications\":${Webhooks.are_on()},\"extendedAgentCard\":false},\"defaultInputModes\":$modes,\"defaultOutputModes\":[\"text/markdown\",\"text/plain\"],\"skills\":[$skill]}").with_content_type("application/json"))
 }
 
 fn rpc_error(id: str, r: Refused) -> http.Outcome {
@@ -210,7 +210,7 @@ const BAD_PARAMS: i64 = -32602
 const INTERNAL: i64 = -32603
 
 fn a2a(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync.Channel<str>, agents: Vec<AgentInfo>, host: Host) -> http.Outcome
-    needs { std.sys.Clock, Store, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { Webhooks, std.sys.Clock, Store, Hub, std.sys.Random } fails { sql.Error, Refused }
 {
     let who = if req.param(0) is .Some(name) { agent_called(agents, name)? } else { hosted_agent(agents, host, "")? }
     let request = json_body(req)?
@@ -221,7 +221,7 @@ fn a2a(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.sync
 }
 
 fn a2a_call(viewer: u64, id: str, method: str, params: std.json.Value, who: AgentInfo, caller: Caller, jobs: std.sync.Channel<str>) -> http.Outcome
-    needs { std.sys.Clock, Store, Hub, std.sys.Random } fails { sql.Error, Refused }
+    needs { std.sys.Clock, Store, Hub, Webhooks, std.sys.Random } fails { sql.Error, Refused }
 {
     let run = text_at(params, "id")
     match method {
@@ -241,7 +241,7 @@ fn a2a_call(viewer: u64, id: str, method: str, params: std.json.Value, who: Agen
             if request_cancel(run, caller.id)? { Hub.hurry(run) }
             a2a_follow(viewer, id, run, .A2aCancelled, caller)?
         }
-        "CreateTaskPushNotificationConfig" | "GetTaskPushNotificationConfig" | "ListTaskPushNotificationConfigs" | "DeleteTaskPushNotificationConfig" => fail Refused { why: "This server sends no push notifications.", rpc: NO_PUSH }
+        "CreateTaskPushNotificationConfig" | "GetTaskPushNotificationConfig" | "ListTaskPushNotificationConfigs" | "DeleteTaskPushNotificationConfig" => a2a_push(id, method, params, caller)?
         "GetExtendedAgentCard" => fail Refused { why: "The agent card is all there is.", rpc: NO_EXTENDED_CARD }
         "ListTasks" => fail Refused { why: "This server doesn't list tasks.", rpc: UNSUPPORTED }
         _ => fail Refused { why: "There is no such method.", rpc: NO_METHOD }
@@ -255,17 +255,19 @@ fn task_status(run: str, caller: Caller) -> str needs { Store } fails { sql.Erro
 
 /// A message starts a task, or adds to one that is going on.
 fn a2a_send(viewer: u64, id: str, params: std.json.Value, who: AgentInfo, caller: Caller, jobs: std.sync.Channel<str>, style: Style) -> http.Outcome
-    needs { Store, Hub, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused }
+    needs { Store, Hub, Webhooks, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused }
 {
     let message = if params.get_view("message") is .Some(m) { m.to_owned() } else { fail Refused { why: "Send a message." } }
     let said = a2a_content(message)?
     let task = text_at(message, "taskId")
+    let settings = if params.get_view("configuration") is .Some(c) { c.to_owned() } else { std.json.Value.Null }
     let wanted = brief(text_at(message, "contextId"))?
     // A new message in a conversation that waits for approval can only be about that.
     if task.is_empty() && !wanted.is_empty() && Store.session_called(wanted, "a2a:$wanted", caller.id)? is .Some(known) { task = Store.waiting_run(known)? ?? "" }
     if !task.is_empty() {
         let status = task_status(task, caller)?
         if !is_going(status) { fail Refused { why: "That task is already finished. Send the message without a taskId.", rpc: UNSUPPORTED } }
+        if settings.get_view("taskPushNotificationConfig") is .Some(p) { keep_push(push_in(p.to_owned(), task, thread_of(task, caller)?)?)? }
         let answers = if status == "waiting" { a2a_answers(message, left_open(task)?, has_waited(task)?)? } else { [] }
         if !answers.is_empty() {
             settle_all(task, caller, answers, jobs)?
@@ -279,13 +281,18 @@ fn a2a_send(viewer: u64, id: str, params: std.json.Value, who: AgentInfo, caller
         let _ = jobs.try_send(task.clone())
         return a2a_follow(viewer, id, task, style, caller)?
     }
+    let run = new_id()?
+    let push: Option<Push> = if settings.get_view("taskPushNotificationConfig") is .Some(p) { .Some(push_in(p.to_owned(), run, wanted)?) } else { .None }
     let fresh = new_id()?
     let session = if wanted.is_empty() { Store.create_session(fresh, caller.id)?; fresh } else { Store.session_known_as(wanted, "a2a:$wanted", caller.id, fresh)? }
     let thread = if wanted.is_empty() { session } else { wanted }
-    let later = if params.get_view("configuration") is .Some(c) && c.get_view("returnImmediately") is .Some(r) { r.as_bool() ?? false } else { false }
-    let stream = begin(viewer, session, caller, who.name, acceptable(session, said)?, jobs, Listener { style, thread: thread.clone(), request: id.clone() })?
+    let later = if settings.get_view("returnImmediately") is .Some(r) { r.as_bool() ?? false } else { false }
+    let words = acceptable(session, said)?
+    // Before there is a run, so that nobody waits in vain if this server stops now.
+    if push is .Some(p) { keep_push(p.known_as(thread))? }
+    errdefer { if push is .Some(p) { let _: Option<()> = try Store.drop_push(p.run, p.id) } }
+    let stream = begin_as(run, viewer, session, caller, who.name, [words], jobs, Listener { style, thread: thread.clone(), request: id.clone() })?
     if !later || !(style is .A2aWhole) { return move stream }
-    let .Some(run) = Store.active_run(session)? else { return move stream }
     Hub.leave(viewer)
     rpc_result(id, "{\"task\":${Listener { style, run, thread }.task("TASK_STATE_SUBMITTED", "")}}")
 }

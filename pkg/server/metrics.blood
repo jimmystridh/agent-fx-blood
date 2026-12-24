@@ -110,6 +110,6 @@ pub layer Traces.Measured(url: str, resource: otel.Resource): Traces
         let due = std.sync.Shared.with_mutex(tally, { mut t => std.mem.replace(mut t, Tally { since: now }) })
         if due.series.is_empty() { return }
         let sent = try send_json(url, due.encode(resource, now), LONGEST_METRICS_SEND_MS)
-        if sent is .Err(Untraced { why }) { Log.write(LogEntry { severity: .Error, message: "metrics: a few seconds of them dropped: $why" }) }
+        if sent is .Err(Untraced { why, .. }) { Log.write(LogEntry { severity: .Error, message: "metrics: a few seconds of them dropped: $why" }) }
     }
 }

@@ -48,13 +48,16 @@ fn number_setting(name: str, otherwise: u64) -> u64 needs { std.sys.Env } fails 
 fn on_cloud_run() -> bool needs { std.sys.Env } { std.sys.Env.var("K_SERVICE").is_some() }
 
 fn database_from_env() -> Database needs { std.sys.Env } fails { Misconfigured } {
-    let path = setting("DATABASE_FILE", if is_hosted_by_foundry() { "${setting("HOME", "/home/session")}/agents.db" } else { "" })
+    let named: Vec<str> = []
+    for name in ["DATABASE_FILE", "COSMOS_URL", "FIRESTORE_URL"] { if !setting(name, "").is_empty() { named.push(name.clone()) } }
+    if named.len() > 1 { fail Misconfigured { why: "set only one of ${std.text.join(named, " and ")}" } }
+    let path = setting("DATABASE_FILE", if named.is_empty() && is_hosted_by_foundry() { "${setting("HOME", "/home/session")}/agents.db" } else { "" })
     if !path.is_empty() {
         if on_cloud_run() { fail Misconfigured { why: "DATABASE_FILE would be lost with the instance, so it isn't allowed on Cloud Run" } }
         return .File { path }
     }
     if std.sys.Env.var("COSMOS_URL") is .Some(url) {
-        let at = agent.items.Cosmos { url, database: setting("COSMOS_DATABASE", "agents"), container: setting("COSMOS_CONTAINER", "items"), key: setting("COSMOS_KEY", "") }
+        let at = agent.items.Cosmos { url, database: setting("COSMOS_DATABASE", "agents"), container: setting("COSMOS_CONTAINER", "items"), key: setting("COSMOS_KEY", ""), throughput: number_setting("COSMOS_THROUGHPUT", 0)? }
         return .Cosmos { at, as_whom: cosmos_user_from_env() }
     }
     if std.sys.Env.var("FIRESTORE_URL") is .Some(url) {
@@ -115,17 +118,36 @@ pub fn run_app() -> u8 needs { Agents, std.sys.Host, std.tasks.Tasks, http.HostL
     if args.len() > 0 && args[0] == "worker" { return work() }
     provide { Log.Lines(setting("LOG_FORMAT", "text") == "json", setting("GOOGLE_CLOUD_PROJECT", "")) } {
         let outcome = try start()
-        if outcome is .Err(Misconfigured { why }) { Log.write(LogEntry { severity: .Error, message: "can't start: $why" }); return 1 }
+        match outcome {
+            .Ok(went_well) => if went_well { 0 } else { 1 }
+            .Err(Misconfigured { why }) => { cannot_start(why); 1 }
+        }
     }
-    0
 }
 
-fn start() needs { Agents, Log, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+fn cannot_start(why: str) needs { Log } { Log.write(LogEntry { severity: .Error, message: "can't start: $why" }) }
+
+/// False if it couldn't, and has said why.
+fn start() -> bool needs { Agents, Log, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     let config = Config.from_env()?
     if setting("TRACES_SIGN_IN", "") == "google" {
-        provide { agent.models.Credentials.Google(setting("GOOGLE_TOKEN", "")) } { start_traced(move config)? }
+        provide { agent.models.Credentials.Google(setting("GOOGLE_TOKEN", "")) } { start_logged(move config)? }
     } else {
-        provide { agent.models.Credentials.AddedByProxy } { start_traced(move config)? }
+        provide { agent.models.Credentials.AddedByProxy } { start_logged(move config)? }
+    }
+}
+
+/// What a platform leaves of its time for stopping, after the runs, the traces and the metrics.
+const LAST_LOGS_MS: u64 = 1000
+
+fn start_logged(move config: Config) -> bool needs { Agents, Log, agent.models.Credentials, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+    let url = setting("LOGS_URL", "")
+    if url.is_empty() { start_traced(move config)?; return true }
+    provide { Log.Otlp(url, otel.resource_from_env()) } {
+        let started = try start_traced(move config)
+        if started is .Err(Misconfigured { why }) { cannot_start(why) }
+        Log.send(LAST_LOGS_MS)
+        started.is_ok()
     }
 }
 
@@ -279,6 +301,7 @@ fn serve_with_sql(port: u16, limits: Limits) needs { sql.Db, Agents, Log, SignIn
 fn serve_with(port: u16, limits: Limits, errands: std.sync.Channel<Errand>, speaks: Option<sql.Dialect>) needs { Store, agent.items.Items, Places, Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     let program = std.sys.Process.self_path() catch { _ => fail Misconfigured { why: "the program can't find itself" } }
     let telegram = telegram_from_env(Agents.list())?
+    let webhooks = webhooks_from_env()?
     prepare()?
     let term = std.sys.Signals.open([.Term, .Int]) catch { _ => fail Misconfigured { why: "stop signals can't be received" } }
     defer { let _ = try term.close() }
@@ -291,16 +314,18 @@ fn serve_with(port: u16, limits: Limits, errands: std.sync.Channel<Errand>, spea
     let desk = Desk { program, limits, handle: move handle, jobs: std.sync.Channel.new(1024), memory: std.sync.Semaphore.new(BYTES_IN_RUNS), traces_content: setting("TRACES_CONTENT", "no") == "yes" }
     defer desk.release()
     Log.write(LogEntry { message: "listening on port $port" })
-    provide { Hub.Memory } {
+    provide { Hub.Memory, Webhooks.At(webhooks) } {
         provide { Api(desk.jobs, errands, speaks, Agents.list()), http.SseHub.None } {
             scope {
                 let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
                 crew.push_linear(fork { keep_house(desk) })
+                crew.push_linear(fork { keep_tidy(desk) })
                 crew.push_linear(fork { send_traces(desk.jobs) })
                 crew.push_linear(fork { learn_meanings(desk.jobs) })
                 crew.push_linear(fork { api.run() })
                 crew.push_linear(fork { if telegram is .Some(t) { hear_telegram(t, desk.jobs) } })
                 crew.push_linear(fork { if telegram is .Some(t) { tell_telegram(t, desk.jobs) } })
+                crew.push_linear(fork { push_news(desk) })
                 for _ in 0..desk.limits.active_runs { crew.push_linear(fork { run_queued(desk) }) }
                 provide { http.WorkerLane.FromPool(api) } {
                     provide { Front(if SignIn.host().foundry is .Some(f) { f.session } else { "" }), http.Ticker.None, http.PipeLane.None } {

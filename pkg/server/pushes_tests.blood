@@ -1,0 +1,59 @@
+namespace agent.server
+
+fn event(seq: i64, kind: str) -> Saved { Saved { seq, before: seq - 1, kind: kind.clone(), body: "{}" } }
+
+fn watched(run: str) -> Watched { Watched { run: run.clone(), listener: Listener { style: .A2aWhole, run: run.clone(), thread: "t", began: true } } }
+
+fn wish(run: str, id: str, url: str) -> Push { Push { run: run.clone(), id: id.clone(), thread: "t", url: url.clone(), token: "", scheme: "", credentials: "", asked_at: 5 } }
+
+fn notice(url: str, tries: u64) -> Notice { Notice { push: wish("r", "$url $tries", url), body: "{}", seq: 1, is_last: false, told: PushedSoFar { tries } } }
+
+test "who was told that a task waits hears that it works again, also from another instance" {
+    let first = watched("r")
+    for e in [event(1, "run.started"), event(5, "run.waiting")] { first.saw(e) }
+    assert first.state == "waiting" && first.at == 5
+    first.saw(event(6, "approval.given"))
+    assert first.state == "working" && first.at == 6 && first.shown.contains("TASK_STATE_WORKING")
+    // The one that reads it all later finds that the run went on at 5.
+    let other = watched("r")
+    for e in [event(1, "run.started"), event(5, "run.continued"), event(6, "approval.given")] { other.saw(e) }
+    assert other.state == "working" && other.at == 6
+}
+
+test "an address that fails doesn't hold up the others" {
+    let due: Vec<Notice> = []
+    for i in 0..50 { due.push(notice("https://slow.example/$i", 3)) }
+    for i in 0..3 { due.push(notice("https://well.example/$i?x=1", 0)) }
+    due.push(notice("https://slow.example?new", 0))
+    let some = for_now(move due)
+    let hosts: Vec<str> = []
+    for n in some { hosts.push(host_of(n.push.url)) }
+    assert some.len() == 11 && hosts.contains("well.example")
+    for i in 0..4 { assert some[i].told.tries == 0 }
+    let many: Vec<Notice> = []
+    for i in 0..100 { many.push(notice("https://h$i.example/", 0)) }
+    assert for_now(move many).len() == PUSHES_AT_ONCE
+}
+
+test "nobody is told about a task that was deleted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, Log.Quiet, agent.items.Items.InMemory, Places.Memory } {
+        provide { Store.InItems, Webhooks.At([agent.reach.Allowed { address: "https://hooks.example", through: "http://127.0.0.1:1" }]) } {
+            Store.create_session("s1", "ada")?
+            assert made(Store.create_run("r1", "s1", ADA, "a", asks("one"))?) == "queued"
+            assert Store.claim("r1")?.is_some()
+            Store.add_push(wish("r1", "p", "https://hooks.example/x"))?
+            let t = Teller { me: "me" }
+            let _ = t.tell_once()?
+            let told = std.json.decode<PushedSoFar>(Store.pushes_of("r1")?[0].told)?
+            assert told.tries == 1 && told.not_before > wall_ms()
+            // Another instance doesn't get the job meanwhile.
+            let other = Teller { me: "other" }
+            assert other.tell_once()? == LOOK_FOR_WORK_EVERY_MS && other.all.is_empty()
+            assert Store.delete_session("s1", "ada")?
+            t.all[0].look_at = 0
+            t.all[0].is_there_until = 0
+            let _ = t.tell_once()?
+            assert Store.to_push()?.is_empty()
+        }
+    }
+}

@@ -81,6 +81,7 @@ service Store {
     fn delete_session(session: str, owner: str) -> bool fails { sql.Error }
     /// Deletes conversations that nobody has written in for `days`, a few at a time: all, or only those
     /// known by a name that begins with `known_as`.
+    /// Returns how many it deleted. There may be more, unless it's none.
     fn forget_older_than(days: u64, known_as: str) -> u64 fails { sql.Error }
     /// The session's runs before the run `before`, or its latest if that is empty: as many as make up
     /// a page, and at least one. Oldest first.
@@ -149,6 +150,14 @@ service Store {
     fn told_all(run: str) fails { sql.Error }
     fn to_tell() -> Vec<ToTell> fails { sql.Error }
     fn keep_told(run: str, told: str) fails { sql.Error }
+    /// Takes the place of what the run has by the same ID.
+    fn add_push(p: Push) fails { sql.Error }
+    fn pushes_of(run: str) -> Vec<Push> fails { sql.Error }
+    fn drop_push(run: str, id: str) fails { sql.Error }
+    fn to_push() -> Vec<Push> fails { sql.Error }
+    /// Keeps what was told, or forgets the whole wish if that is empty. If the client has changed it since `p` was
+    /// read, nothing happens.
+    fn settle_push(p: Push, told: str) fails { sql.Error }
 }
 
 const LEASE_SECONDS: i64 = 20

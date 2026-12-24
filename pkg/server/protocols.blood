@@ -215,9 +215,13 @@ fn Listener.step_ended(mut l: Listener, step: str) -> str {
     if l.style is .AgUi { sse("{\"type\":\"STEP_FINISHED\",\"stepName\":${json(step)}}") } else { "" }
 }
 
+fn Finish.why(e: Finish) -> str {
+    match e.status { "completed" => "", "cancelled" => "The answer was stopped.", _ => if e.error.is_empty() { "Something went wrong." } else { e.error.clone() } }
+}
+
 fn Listener.ended(mut l: Listener, e: Finish) -> str {
     let out = l.end_text()
-    let why = match e.status { "completed" => "", "cancelled" => "The answer was stopped.", _ => if e.error.is_empty() { "Something went wrong." } else { e.error.clone() } }
+    let why = e.why()
     match l.style {
         .AgUi => {
             for step in l.steps.clone() { out.push(l.step_ended(step)) }

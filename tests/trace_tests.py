@@ -9,17 +9,18 @@ against OpenTelemetry's own types. Needs the same Postgres settings as server_te
 """
 import base64, collections, concurrent.futures, datetime, http.server, json, os, threading, time
 from google.protobuf.json_format import ParseDict
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
 from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceRequest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 os.environ.setdefault("FIRST_PORT", "19600")
 from server_tests import MODEL_PORT, Server, free_port, mock_model, outcome, psql, until
 
 class Receiver(http.server.ThreadingHTTPServer):
-    """`mood` is "well", "refusing" or "hanging"."""
+    """`mood` is "well", "refusing", "busy" or "hanging"."""
     daemon_threads = True
 
     def __init__(self, mood="well"):
-        self.mood, self.bodies, self.spans, self.metrics, self.headers, self.problems = mood, [], [], [], [], []
+        self.mood, self.bodies, self.spans, self.metrics, self.logs, self.headers, self.problems = mood, [], [], [], [], [], []
         super().__init__(("127.0.0.1", free_port()), Handler)
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -29,16 +30,26 @@ class Receiver(http.server.ThreadingHTTPServer):
     @property
     def metrics_url(self): return self.url.replace("traces", "metrics")
 
+    @property
+    def logs_url(self): return self.url.replace("traces", "logs")
+
     def of(self, run): return [s for s in self.spans if s["traceId"] == run]
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_): pass
 
     def do_POST(self):
-        body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        content = self.rfile.read(int(self.headers["Content-Length"])); body = content.decode(errors="replace")
         if self.server.mood == "hanging": time.sleep(60); return
-        if self.server.mood == "refusing": self.send_response(403); self.end_headers(); return
+        if self.server.mood in ("refusing", "busy"): self.send_response(403 if self.server.mood == "refusing" else 503); self.end_headers(); return
         try:
+            if self.path == "/v1/logs":
+                assert self.headers["Content-Type"] == "application/x-protobuf"
+                self.server.bodies.append(body); self.server.headers.append(dict(self.headers)); parsed = ExportLogsServiceRequest.FromString(content)
+                assert ExportLogsServiceRequest.FromString(content).SerializeToString() == parsed.SerializeToString() and "unknown" not in str(parsed)
+                self.server.logs += [(l.body.string_value, l) for r in parsed.resource_logs for scope in r.scope_logs for l in scope.log_records]
+                self.server.named = {a.key: a.value.string_value for r in parsed.resource_logs for a in r.resource.attributes}
+                self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers(); return
             request = json.loads(body)
             if self.path == "/v1/metrics":
                 parsed = ParseDict(request, ExportMetricsServiceRequest())
@@ -99,6 +110,32 @@ def runs_are_measured(database):
         assert {(n, u) for n, u, _ in points} == {(duration, "s"), ("gen_ai.client.token.usage", "{token}")}
         for _, _, p in points: assert sum(p.bucket_counts) == p.count and len(p.bucket_counts) == len(p.explicit_bounds) + 1 and p.start_time_unix_nano < p.time_unix_nano
         seen = len(receiver.metrics); time.sleep(6); assert len(receiver.metrics) == seen, "told twice"
+    finally: s.kill()
+
+def logs_are_sent_too(database):
+    receiver = Receiver()
+    s = Server(database, LOGS_URL=receiver.logs_url, LOG_FORMAT="json", OTEL_SERVICE_NAME="tested", TRACES_SIGN_IN="google", GOOGLE_TOKEN="t0k3n").ready()
+    try:
+        run, _ = asked(s, "say s3cret"); crash, _ = asked(s, 'tools [["crash", {}]]')
+        of = lambda run: [l for _, l in receiver.logs if l.trace_id.hex() == run]
+        until(lambda: of(run) and any(l.severity_text == "WARN" and l.body.string_value == "a tool crashed" for l in of(crash)), 15)
+        [done] = [l for l in of(run) if l.severity_text == "INFO"]; about = {a.key: a.value for a in done.attributes}
+        assert about["run"].string_value == run and any(v.int_value > 0 for v in about.values()) and done.severity_number == 9 and abs(done.time_unix_nano / 1e9 - time.time()) < 60, done
+        receiver.mood = "busy"; late, _ = asked(s, "say later")
+        until(lambda: "logs can't be sent, and wait" in s.output(), 15); time.sleep(6); assert not of(late) and s.output().count("logs can't be sent") == 1
+        receiver.mood = "well"; until(lambda: of(late), 15); assert len(of(late)) == 1 and "logs are sent again" in s.output()
+        receiver.mood = "refusing"; refused, _ = asked(s, "say refused"); until(lambda: "logs can't be sent, and are dropped: status 403" in s.output(), 15)
+        receiver.mood = "well"; after, _ = asked(s, "say after"); until(lambda: of(after), 15); assert not of(refused) and s.output().count("logs are sent again") == 2
+        s.stop(); s.process.wait(15); assert receiver.logs[-1][0] == "stopped", receiver.logs[-1]
+        lines = [m for m, _ in receiver.logs]; assert lines[0].startswith("listening") or any(m.startswith("listening on port") for m in lines), lines
+        written = [json.loads(l)["message"] for l in s.output().splitlines() if l.startswith("{")]; about_logs = ("logs can't be sent", "logs are sent again")
+        written = [m for m in written if not m.startswith(about_logs)]; assert set(lines) <= set(written) and len(lines) < len(written), (written, lines)
+        for secret in ("s3cret", "ada@example.com", "t0k3n"): assert not any(secret in b for b in receiver.bodies), secret
+        assert receiver.named["service.name"] == "tested" and all(h.get("authorization", h.get("Authorization")) == "Bearer t0k3n" for h in receiver.headers)
+        assert not receiver.problems, receiver.problems
+        broken = Server(database, LOGS_URL=receiver.logs_url, PUSH_ALLOWED="nonsense"); assert broken.process.wait(15) == 1
+        assert receiver.logs[-1][0].startswith("can't start: PUSH_ALLOWED") and broken.output().count("can't start") == 1, (receiver.logs[-1], broken.output())
+        if broken.gateway: broken.gateway.kill()
     finally: s.kill()
 
 def failures_show_what_failed(database):
@@ -193,7 +230,7 @@ def a_bad_receiver_harms_nothing(database):
 
 def main():
     mock_model.start(MODEL_PORT)
-    tests = [what_was_said_is_shown_if_wanted, the_log_is_for_machines_if_wanted, runs_are_measured, a_run_becomes_one_trace, failures_show_what_failed, a_workflow_shows_its_steps, stopping_sends_the_last_traces, a_bad_receiver_harms_nothing]
+    tests = [what_was_said_is_shown_if_wanted, the_log_is_for_machines_if_wanted, logs_are_sent_too, runs_are_measured, a_run_becomes_one_trace, failures_show_what_failed, a_workflow_shows_its_steps, stopping_sends_the_last_traces, a_bad_receiver_harms_nothing]
     def attempt(i):
         database = f"agent_traces_{os.getpid()}_{i}"; psql(f"CREATE DATABASE {database}")
         try: return None, tests[i](database)

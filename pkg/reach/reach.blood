@@ -41,7 +41,7 @@ pub layer agent.files.Outside.At(allowed: Vec<Allowed>): agent.files.Outside
 }
 
 /// Where a request to `url` goes instead, if that is allowed.
-fn way_to(allowed: Vec<Allowed>, url: str) -> str fails { agent.ToolError } {
+pub fn way_to(allowed: Vec<Allowed>, url: str) -> str fails { agent.ToolError } {
     let refused = agent.ToolError { why: "This program doesn't let workflows reach ${agent.files.without_query(url)}." }
     let path = url.split("?")[0].clone()
     // What a proxy could read as another address than the one that was checked.
@@ -54,7 +54,9 @@ fn way_to(allowed: Vec<Allowed>, url: str) -> str fails { agent.ToolError } {
         let rest = url[address.len()..url.len()].clone()
         if rest.is_empty() || rest.starts_with("/") || rest.starts_with("?") {
             let through = if a.through.ends_with("/") { a.through[0..a.through.len() - 1].clone() } else { a.through.clone() }
-            return "$through$rest"
+            // A proxy's route to a whole host begins with a slash.
+            let slash = if address.split("/").len() == 3 && !rest.starts_with("/") { "/" } else { "" }
+            return "$through$slash$rest"
         }
     }
     fail refused

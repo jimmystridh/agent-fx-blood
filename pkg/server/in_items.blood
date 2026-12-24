@@ -151,17 +151,21 @@ fn open_tag(value: str) -> agent.items.Tag { agent.items.Tag { name: "open", val
 /// and what an instance that didn't know adds later goes when [[finish_deleting]] comes by.
 const GONE: str = "gone"
 const GONE_FOR_MS: i64 = 600000
+/// Each takes several requests, and the server may have to stop meanwhile.
+const FORGOTTEN_AT_ONCE: u64 = 20
 
 fn gone(id: str, etag: str, at: i64) -> agent.items.Item {
     agent.items.Item { id: id.clone(), kind: GONE, tags: [open_tag("gone:${wide(at, TIME_DIGITS)}")], etag: etag.clone() }
 }
 
-fn finish_deleting(now: i64) needs { agent.items.Items, Log } fails { sql.Error } {
-    let old = agent.items.Tagged { tag: "open", from: "gone:", to: "gone:${wide(now - GONE_FOR_MS, TIME_DIGITS)}", limit: 200 }
+fn finish_deleting(now: i64) -> u64 needs { agent.items.Items, Log } fails { sql.Error } {
+    let old = agent.items.Tagged { tag: "open", from: "gone:", to: "gone:${wide(now - GONE_FOR_MS, TIME_DIGITS)}", limit: FORGOTTEN_AT_ONCE }
+    let done: u64 = 0
     for i in items_with(old)? {
         swept(i.part, "${i.id}:")?
-        let _ = changed(i.part, [.Remove { item: i.clone() }])?
+        if changed(i.part, [.Remove { item: i.clone() }])? { done += 1 }
     }
+    done
 }
 
 // ---- Conversations
@@ -342,8 +346,7 @@ fn delete_session_in_items(session: str, owner: str) -> bool needs { agent.items
 }
 
 fn forget_older_in_items(now: i64, before: i64, known_as: str) -> u64 needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
-    finish_deleting(now)?
-    let forgotten: u64 = 0
+    let forgotten = finish_deleting(now)?
     for class in ["brief", "kept"] {
         if class == "kept" && !known_as.is_empty() { continue }
         for i in items_with(agent.items.Tagged { tag: "day", from: "$class:", to: "$class:${wide(before, TIME_DIGITS)}", limit: 500 })? {
@@ -351,6 +354,7 @@ fn forget_older_in_items(now: i64, before: i64, known_as: str) -> u64 needs { ag
             let latest = k.latest()?
             if latest is .Some(r) && (r.r.status == "queued" || r.r.status == "running") { continue }
             if delete_session_in_items(k.s.id, k.s.owner)? { forgotten += 1 }
+            if forgotten >= FORGOTTEN_AT_ONCE { return forgotten }
         }
     }
     forgotten
@@ -483,8 +487,11 @@ fn claim_in_items(run: str) -> Option<Taken> needs { agent.items.Items, Places, 
         let is_mine = k.r.holder == me
         let kind = if k.r.epoch == 0 || (k.r.epoch == 1 && is_mine) { "run.started" } else { "turn.restarted" }
         let before = if is_mine { k.before(k.r.last)? } else { k.last()? }
-        if !is_mine {
+        let brought: Option<agent.items.Item> = .None
+        if is_mine { brought = item_at(k.part, k.r.under("b"))? } else {
             if !(k.r.status == "queued" || (k.r.status == "running" && k.r.lease < now)) { return .None }
+            // Reading can fail, and nobody would do the run then until the lease ends.
+            brought = item_at(k.part, k.r.under("b"))?
             if k.r.status == "running" { k.r.takeovers += 1 }
             k.r.last = before + 1
             k.r.status = "running"
@@ -493,7 +500,6 @@ fn claim_in_items(run: str) -> Option<Taken> needs { agent.items.Items, Places, 
             k.r.lease = now + LEASE_MS.to_i64()
             if !changed(k.part, [k.as_it_is_now(), .Create { item: event_item(k.r, k.r.last, kind, "{}", 0) }])? { step_aside(attempt); continue }
         }
-        let brought = item_at(k.part, k.r.under("b"))?
         let claim = Claim { epoch: k.r.epoch, takeovers: k.r.takeovers, cancel: k.r.cancel, session: k.r.session.clone(), agent: k.r.agent.clone(), owner: k.r.owner.clone(), owner_email: k.r.email.clone(), brought: if brought is .Some(b) { b.body.clone() } else { "{}" } }
         return .Some(Taken { claim, first: .Some(Saved { seq: k.r.last, before, kind, body: "{}" }) })
     }
@@ -590,9 +596,9 @@ fn append_said_in_items(run: str, epoch: i64, n: i64, event: Saved) -> bool need
     for attempt in 0..TRIES {
         let .Some(k) = held_run(run, epoch)? else { return false }
         let item = event_item(k.r, event.seq, event.kind, event.body, 0)
-        if item_at(k.part, said_id(k.r, n))?.is_none() { return item_at(k.part, item.id)?.is_some() }
+        let .Some(said) = item_at(k.part, said_id(k.r, n))? else { return item_at(k.part, item.id)?.is_some() }
         k.r.unread = std.num.max(k.r.unread - 1, 0)
-        if changed(k.part, [k.as_it_is_now(), .Remove { item: agent.items.Item { id: said_id(k.r, n) } }, .Create { item }])? { return true }
+        if changed(k.part, [k.as_it_is_now(), .Remove { item: said }, .Create { item }])? { return true }
         step_aside(attempt)
     }
     fail sql.Error.Busy
@@ -602,7 +608,7 @@ fn append_said_in_items(run: str, epoch: i64, n: i64, event: Saved) -> bool need
 fn KnownRun.unsaid(mut k: KnownRun) -> (Vec<agent.items.Write>, Vec<agent.items.Item>) needs { agent.items.Items, Log } fails { sql.Error } {
     let unheard: Vec<agent.items.Item> = if k.r.unread > 0 { k.unread(false)? } else { [] }
     let writes: Vec<agent.items.Write> = []
-    for i in unheard { writes.push(.Remove { item: agent.items.Item { id: i.id.clone() } }) }
+    for i in unheard { writes.push(.Remove { item: i.clone() }) }
     k.r.unread = 0
     (writes, unheard)
 }
@@ -972,7 +978,7 @@ fn weight_in_items(run: str) -> u64 needs { agent.items.Items, Places, Log } fai
 fn answers_in_items(run: str) -> Vec<Answer> needs { agent.items.Items, Places, Log } fails { sql.Error } {
     let all: Vec<Answer> = []
     let .Some(k) = run_at(run)? else { return all }
-    for i in items_in(agent.items.under(k.part, "${k.r.under("d")}:"))? { all.push(body_in<Answer>(i)?) }
+    for i in items_in(agent.items.under(k.part, "${k.r.under("d")}:"))? { for a in body_in<Vec<Answer>>(i)? { all.push(a.clone()) } }
     all
 }
 
@@ -1014,8 +1020,8 @@ fn take_answers_in_items(run: str, owner: str, all: Vec<Answer>, tools: Vec<str>
         if !is_going(k.r.status) { return false }
         let known = answers_in_items(run)?
         if all.any({ a => known.any({ b => a.approval == b.approval }) }) { fail sql.Error.UniqueViolation }
-        let writes: Vec<agent.items.Write> = []
-        for a in all { writes.push(.Create { item: agent.items.Item { id: "${k.r.under("d")}:${wide(a.approval, SEQ_DIGITS)}", kind: "answered", body: std.json.encode(a) } }) }
+        // Those that come together are kept together, since there can be more than a database changes at once.
+        let writes: Vec<agent.items.Write> = if all.is_empty() { [] } else { [.Create { item: agent.items.Item { id: "${k.r.under("d")}:${wide(all[0].approval, SEQ_DIGITS)}", kind: "answered", body: std.json.encode(all) } }] }
         let given: Set<str> = Set.new()
         for tool in tools {
             if !given.insert(tool.clone()) { continue }

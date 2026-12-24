@@ -5,6 +5,11 @@ test "workflows only reach what is on the list" {
     for (url, way) in [("https://api.example.com/v1", "http://127.0.0.1:9000/api"), ("https://api.example.com/v1/a?b=../c", "http://127.0.0.1:9000/api/a?b=../c"), ("https://api.example.com/v1?q=1", "http://127.0.0.1:9000/api?q=1")] {
         assert agent.reach.way_to(allowed, url)? == way
     }
+    // The way to a whole host begins with a slash, as its proxy expects.
+    let host_only: Vec<agent.reach.Allowed> = [agent.reach.Allowed { address: "https://d.example", through: "http://127.0.0.1:9000/d" }]
+    for (url, way) in [("https://d.example", "http://127.0.0.1:9000/d/"), ("https://d.example/", "http://127.0.0.1:9000/d/"), ("https://d.example?q=1", "http://127.0.0.1:9000/d/?q=1"), ("https://d.example/x", "http://127.0.0.1:9000/d/x")] {
+        assert agent.reach.way_to(host_only, url)? == way
+    }
     for url in ["https://api.example.com", "https://api.example.com/v12", "https://api.example.com/v1/../v2", "https://api.example.com/v1/%2E%2e/v2", "https://api.example.com/v1/..%2fv2", "https://api.example.com/v1/..", "https://api.example.com.evil.org/v1", "http://169.254.169.254/", "https://api.example.com/v1/a b", "https://api.example.com/v1/\r\nHost: x", ""] {
         let way = try agent.reach.way_to(allowed, url)
         assert way.is_err()

@@ -160,13 +160,14 @@ struct WordItem { w: str, at: Vec<i64> }
 
 fn passage_id(document: str, n: i64) -> str { "doc:$document:p:${wide(n, RUN_DIGITS)}" }
 
-fn index_document_in_items(id: str, text: str) -> u64 needs { agent.items.Items, Places, Log, std.sys.Clock } fails { sql.Error } {
+fn index_document_in_items(id: str, text: str) -> u64 needs { agent.items.Items, Places, Log, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let found = passages(text)
     let .Some(k) = document_at(id)? else { return found.len() }
     let whole = document_id(id)
     for what in ["p", "x", "m"] { swept(k.part, "$whole:$what:")? }
     let writes: Vec<agent.items.Write> = []
-    let words: Map<str, Vec<i64>> = Map.new()
+    // Whoever writes a document could choose its words so that they slow an ordinary map down.
+    let words: std.SecureMap<str, Vec<i64>> = std.SecureMap.new() catch { _ => fail sql.Error.Internal }
     for i in 0..found.len() {
         let n = i.to_i64() + 1
         writes.push(.Put { item: agent.items.Item { id: passage_id(id, n), kind: "passage", body: found[i].clone() } })
@@ -260,38 +261,52 @@ fn keep_meanings_in_items(learned: Vec<(Unlearned, str)>) needs { agent.items.It
     }
 }
 
+/// How many kinds of items to ask for at once. Firestore takes thirty.
+const SLOTS_AT_ONCE: u64 = 24
+
 /// Like [[by_words_in_file]].
 fn by_words_in_items(part: str, documents: Vec<KnownDocument>, question: str) -> Vec<Spot> needs { agent.items.Items, Log } fails { sql.Error } {
     let asked: Vec<(str, bool)> = []
-    let r = agent.items.under(part, "doc:")
+    let slots: Vec<str> = []
     for w in words_in(question) {
         let from = beginning_of(w)
         if asked.any({ a => a.0 == from }) { continue }
         asked.push((from.clone(), w.len() <= SLOT_BYTES))
-        if !r.kinds.contains(slot_of(from)) { r.kinds.push(slot_of(from)) }
+        if !slots.contains(slot_of(from)) { slots.push(slot_of(from)) }
     }
-    if asked.is_empty() { return [] }
-    let hits: Vec<Vec<Hit>> = []
-    for _ in asked { hits.push([]) }
-    for i in items_in(r)? {
-        let document = session_in(i.id)
-        if !documents.any({ d => d.d.id == document }) { continue }
-        for word in body_in<Vec<WordItem>>(i)? {
-            for a in 0..asked.len() {
-                if !(word.w == asked[a].0 || (!asked[a].1 && word.w.starts_with(asked[a].0))) { continue }
-                for n in 0..word.at.len() / 2 { add_hit(mut hits[a], document, word.at[n * 2], word.at[n * 2 + 1]) }
+    let hits: Vec<HitList> = []
+    for _ in asked { hits.push(HitList {}) }
+    loop (from: u64 = 0) {
+        if from >= slots.len() { break }
+        let r = agent.items.under(part, "doc:")
+        r.kinds = slots.slice(from, std.num.min(from + SLOTS_AT_ONCE, slots.len()))
+        for i in items_in(r)? {
+            let document = session_in(i.id)
+            if !documents.any({ d => d.d.id == document }) { continue }
+            for word in body_in<Vec<WordItem>>(i)? {
+                for a in 0..asked.len() {
+                    if !(word.w == asked[a].0 || (!asked[a].1 && word.w.starts_with(asked[a].0))) { continue }
+                    for n in 0..word.at.len() / 2 { hits[a].add(document, word.at[n * 2], word.at[n * 2 + 1]) }
+                }
             }
         }
+        continue(from + SLOTS_AT_ONCE)
     }
     let passages: i64 = 0
     for d in documents { passages += d.d.passages }
-    scored(hits, passages)
+    let all: Vec<Vec<Hit>> = []
+    for h in hits { all.push(h.all.clone()) }
+    scored(all, passages)
 }
 
-fn add_hit(mut hits: Vec<Hit>, document: str, n: i64, times: i64) {
-    match hits.find_index({ h => h.n == n && h.document == document }) {
-        .Some(at) => hits[at].times += times
-        .None => hits.push(Hit { document: document.clone(), n, times })
+/// Where a word is, and at which place in `all` each passage is.
+struct HitList { all: Vec<Hit> = [], places: Map<str, u64> = Map.new() }
+
+fn HitList.add(mut l: HitList, document: str, n: i64, times: i64) {
+    let key = "$document $n"
+    match l.places.lookup(key) {
+        .Some(at) => l.all[at].times += times
+        .None => { l.places.insert(key, l.all.len()); l.all.push(Hit { document: document.clone(), n, times }) }
     }
 }
 
@@ -410,6 +425,31 @@ fn keep_told_in_items(run: str, told: str) needs { agent.items.Items, Log, std.s
     let _ = telegram_changed<ToTell>("run:$run", "run to tell", .None, { t => .Some(ToTell { chat: t.chat.clone(), owner: t.owner.clone(), run: t.run.clone(), told: told.clone(), asked_at: t.asked_at }) })?
 }
 
+const PUSHES: str = "pushes"
+
+fn push_id(run: str, id: str) -> str { "run:$run:${short_hash(id)}" }
+
+fn add_push_in_items(p: Push) needs { agent.items.Items, Log } fails { sql.Error } {
+    let _ = changed(PUSHES, [.Put { item: agent.items.Item { id: push_id(p.run, p.id), kind: "push", body: std.json.encode(p) } }])?
+}
+
+fn pushes_in_items(run: str) -> Vec<Push> needs { agent.items.Items, Log } fails { sql.Error } {
+    let all: Vec<Push> = []
+    for i in items_in(agent.items.under(PUSHES, if run.is_empty() { "run:" } else { "run:$run:" }))? { all.push(body_in<Push>(i)?) }
+    all.sort_by({ a, b => if run.is_empty() { std.Ord.cmp(a.asked_at, b.asked_at).then(std.text.cmp(a.run, b.run)).then(std.text.cmp(a.id, b.id)) } else { std.text.cmp(a.id, b.id) } })
+    all
+}
+
+/// Somebody may have changed the same just now, or deleted it.
+fn settle_push_in_items(p: Push, told: str) needs { agent.items.Items, Log } fails { sql.Error } {
+    let .Some(there) = item_at(PUSHES, push_id(p.run, p.id))? else { return }
+    let now = body_in<Push>(there)?
+    if now.asked_at != p.asked_at || now.url != p.url { return }
+    now.told = told.clone()
+    let item = agent.items.Item { id: there.id.clone(), kind: there.kind.clone(), body: std.json.encode(now), etag: there.etag.clone() }
+    let _ = changed(PUSHES, [if told.is_empty() { .Remove { item } } else { .Replace { item } }])?
+}
+
 /// Keeps everything in an item database.
 layer Store.InItems: Store needs { agent.items.Items, Places, Log, std.sys.Clock, std.sys.Random } {
     /// There are none, but this finds out whether the database is there.
@@ -493,4 +533,9 @@ layer Store.InItems: Store needs { agent.items.Items, Places, Log, std.sys.Clock
     fn told_all(run: str) fails { sql.Error } { told_all_in_items(run)? }
     fn to_tell() -> Vec<ToTell> fails { sql.Error } { to_tell_in_items()? }
     fn keep_told(run: str, told: str) fails { sql.Error } { keep_told_in_items(run, told)? }
+    fn add_push(p: Push) fails { sql.Error } { add_push_in_items(p)? }
+    fn pushes_of(run: str) -> Vec<Push> fails { sql.Error } { pushes_in_items(run)? }
+    fn drop_push(run: str, id: str) fails { sql.Error } { let _ = changed(PUSHES, [.Remove { item: agent.items.Item { id: push_id(run, id) } }])? }
+    fn to_push() -> Vec<Push> fails { sql.Error } { pushes_in_items("")? }
+    fn settle_push(p: Push, told: str) fails { sql.Error } { settle_push_in_items(p, told)? }
 }

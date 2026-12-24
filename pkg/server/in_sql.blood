@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS response_names(name TEXT PRIMARY KEY, run TEXT NOT NU
 CREATE TABLE IF NOT EXISTS telegram(job TEXT PRIMARY KEY, next BIGINT NOT NULL DEFAULT 0, holder TEXT NOT NULL DEFAULT '', until BIGINT NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS telegram_chats(chat TEXT PRIMARY KEY, owner TEXT NOT NULL, agent TEXT NOT NULL, talk BIGINT NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS telegram_runs(run TEXT PRIMARY KEY, chat TEXT NOT NULL, owner TEXT NOT NULL, asked_at BIGINT NOT NULL, told TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS pushes(run TEXT NOT NULL, id TEXT NOT NULL, thread TEXT NOT NULL, url TEXT NOT NULL, token TEXT NOT NULL, scheme TEXT NOT NULL, credentials TEXT NOT NULL, asked_at BIGINT NOT NULL, told TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(run, id));
 CREATE TABLE IF NOT EXISTS schema_is(version TEXT NOT NULL);
 """
 
@@ -587,6 +588,27 @@ fn keep_told(run: str, told: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("UPDATE telegram_runs SET told = ? WHERE run = ?", [sql.text(told), sql.text(run)])?
 }
 
+const PUSH_COLUMNS: str = "run, id, thread, url, token, scheme, credentials, asked_at, told"
+
+fn add_push(p: Push) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO pushes($PUSH_COLUMNS) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (run, id) DO UPDATE SET url = excluded.url, token = excluded.token, scheme = excluded.scheme, credentials = excluded.credentials, asked_at = excluded.asked_at, told = excluded.told",
+        [sql.text(p.run), sql.text(p.id), sql.text(p.thread), sql.text(p.url), sql.text(p.token), sql.text(p.scheme), sql.text(p.credentials), sql.int(p.asked_at), sql.text(p.told)],
+    )?
+}
+
+fn pushes_of(run: str) -> Vec<Push> needs { sql.Db } fails { sql.Error } { sql.query_as<Push>("SELECT $PUSH_COLUMNS FROM pushes WHERE run = ? ORDER BY id", [sql.text(run)])? }
+
+fn drop_push(run: str, id: str) needs { sql.Db } fails { sql.Error } { let _ = sql.exec("DELETE FROM pushes WHERE run = ? AND id = ?", [sql.text(run), sql.text(id)])? }
+
+fn to_push() -> Vec<Push> needs { sql.Db } fails { sql.Error } { sql.query_as<Push>("SELECT $PUSH_COLUMNS FROM pushes ORDER BY asked_at, run, id", [])? }
+
+fn settle_push(p: Push, told: str) needs { sql.Db } fails { sql.Error } {
+    let same: Vec<sql.Val> = [sql.text(p.run), sql.text(p.id), sql.int(p.asked_at), sql.text(p.url)]
+    if told.is_empty() { let _ = sql.exec("DELETE FROM pushes WHERE run = ? AND id = ? AND asked_at = ? AND url = ?", same)?; return }
+    let _ = sql.exec("UPDATE pushes SET told = ? WHERE run = ? AND id = ? AND asked_at = ? AND url = ?", [sql.text(told), same[0].clone(), same[1].clone(), same[2].clone(), same[3].clone()])?
+}
+
 /// Keeps everything in Postgres, or in a file with SQLite.
 layer Store.InSql: Store needs { sql.Db, std.sys.Clock } {
     fn set_up_tables() fails { sql.Error } { set_up_tables()? }
@@ -668,4 +690,9 @@ layer Store.InSql: Store needs { sql.Db, std.sys.Clock } {
     fn told_all(run: str) fails { sql.Error } { told_all(run)? }
     fn to_tell() -> Vec<ToTell> fails { sql.Error } { to_tell()? }
     fn keep_told(run: str, told: str) fails { sql.Error } { keep_told(run, told)? }
+    fn add_push(p: Push) fails { sql.Error } { add_push(p)? }
+    fn pushes_of(run: str) -> Vec<Push> fails { sql.Error } { pushes_of(run)? }
+    fn drop_push(run: str, id: str) fails { sql.Error } { drop_push(run, id)? }
+    fn to_push() -> Vec<Push> fails { sql.Error } { to_push()? }
+    fn settle_push(p: Push, told: str) fails { sql.Error } { settle_push(p, told)? }
 }

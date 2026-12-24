@@ -102,11 +102,13 @@ http://127.0.0.1:{$EGRESS_PORT:8081} {
 			header_up Host {upstream_hostport}
 		}
 	}
+	# With TRACES_SIGN_IN=google the server sends a Google token, which isn't for Datadog.
 	handle /traces/datadog {
 		rewrite * /v1/traces
 		reverse_proxy https://otlp.datadoghq.eu {
 			header_up Host {upstream_hostport}
 			header_up Dd-Api-Key {$DD_API_KEY}
+			header_up -Authorization
 			header_up Compute_stats true
 		}
 	}
@@ -116,8 +118,35 @@ http://127.0.0.1:{$EGRESS_PORT:8081} {
 		reverse_proxy https://otlp.datadoghq.eu {
 			header_up Host {upstream_hostport}
 			header_up Dd-Api-Key {$DD_API_KEY}
+			header_up -Authorization
 		}
 	}
+	# Logs, used only when the server is given LOGS_URL.
+	handle /logs/datadog {
+		rewrite * /v1/logs
+		reverse_proxy https://otlp.datadoghq.eu {
+			header_up Host {upstream_hostport}
+			header_up Dd-Api-Key {$DD_API_KEY}
+			header_up -Authorization
+		}
+	}
+	# Databases, used only when the server is given FIRESTORE_URL or COSMOS_URL.
+	handle_path /firestore/* {
+		reverse_proxy https://firestore.googleapis.com {
+			header_up Host {upstream_hostport}
+		}
+	}
+	handle_path /cosmos/* {
+		reverse_proxy https://{$COSMOS_HOST:cosmos.invalid} {
+			header_up Host {upstream_hostport}
+		}
+	}
+	# Push notifications only go to the addresses in the server's PUSH_ALLOWED. Each needs a route like this:
+	# handle_path /push/example/* {
+	# 	reverse_proxy https://hooks.example.com {
+	# 		header_up Host {upstream_hostport}
+	# 	}
+	# }
 	handle_path /iap/* {
 		reverse_proxy https://www.gstatic.com {
 			header_up Host {upstream_hostport}

@@ -34,28 +34,33 @@ pub layer Traces.Otlp(url: str, resource: otel.Resource): Traces
         while from < spans.len() {
             let to = std.num.min(from + SPANS_AT_ONCE, spans.len())
             let sent = try send_json(url, otel.encode_spans_json(resource, spans.slice(from, to)), LONGEST_SEND_MS)
-            if sent is .Err(Untraced { why }) { Log.write(LogEntry { severity: .Error, message: "traces: ${spans.len() - from} spans dropped: $why" }); return }
+            if sent is .Err(Untraced { why, .. }) { Log.write(LogEntry { severity: .Error, message: "traces: ${spans.len() - from} spans dropped: $why" }); return }
             from = to
         }
     }
 }
 
-struct Untraced { why: str }
+/// `status` is what the receiver answered, or 0 if it didn't.
+struct Untraced { why: str, status: u16 = 0 }
 
-fn send_json(url: str, body: str, longest_ms: u64)
+fn send_json(url: str, body: str, longest_ms: u64) needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Untraced } {
+    send_to(url, std.bytes.of_str(body), "application/json", longest_ms)?
+}
+
+fn send_to(url: str, body: Vec<u8>, content_type: str, longest_ms: u64)
     needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Untraced }
 {
     provide { http.TlsNone } {
         try {
-            let request = http.ClientRequest.post(url).with_json_body(body)
+            let request = http.ClientRequest.post(url).with_bytes_body(body.clone()).with_header("Content-Type", content_type)?
             if agent.models.Credentials.bearer()? is .Some(token) { request = request.with_bearer(token)? }
             request = request.with_timeout(http.ClientTimeout { headers_ms: longest_ms, idle_ms: longest_ms, total_ms: longest_ms })
             let s = http.HttpStream.open(request, http.StreamConfig { allow_http: true, allow_private_ips: true })?
             defer http.HttpStream.close(move s)
             let answer = s.read_all_text()?
-            if !s.is_ok() { fail Untraced { why: "status ${s.status()}: ${answer[0..answer.floor_char_boundary(std.num.min(300, answer.len()))]}" } }
+            if !s.is_ok() { fail Untraced { status: s.status(), why: "status ${s.status()}: ${answer[0..answer.floor_char_boundary(std.num.min(300, answer.len()))]}" } }
         } catch {
-            Untraced { why } => fail Untraced { why }
+            Untraced { why, status } => fail Untraced { why, status }
             agent.models.CredentialsError { why } => fail Untraced { why }
             _ => fail Untraced { why: "the address can't be reached" }
         }

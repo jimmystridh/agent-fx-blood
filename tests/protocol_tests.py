@@ -10,19 +10,20 @@ Agent Framework's own. Needs the same Postgres settings as server_tests.py.
 
     uv run tests/protocol_tests.py TESTBED_PROGRAM [name ...]
 """
-import asyncio, base64, json, os, sys, time, traceback, uuid
+import asyncio, base64, collections, http.server, json, os, sys, threading, time, traceback, uuid
 os.environ.setdefault("FIRST_PORT", "17200")
 import httpx
 from a2a.client import A2ACardResolver, ClientConfig, ClientFactory
 from a2a.helpers import new_text_message
 from a2a.types import a2a_pb2 as a2a
+from google.protobuf import json_format
 from ag_ui.core import RunAgentInput, UserMessage
 from ag_ui.core import events as ag_ui_events
 from mcp.client.client import Client as McpClient
 import openai
 from openai.types.chat import ChatCompletion
 from openai.types.responses import Response
-from server_tests import FOLDER, MODEL_PORT, PNG, Server, asked, conversation, mock_model, psql, system_of
+from server_tests import FOLDER, MODEL_PORT, PNG, Server, asked, conversation, free_port, mock_model, psql, system_of
 
 url = lambda s: f"http://127.0.0.1:{s.port}"
 
@@ -279,6 +280,114 @@ def ordered(*lines):
     notes = [FOLDER / f"{uuid.uuid4()}" for _ in lines]
     return notes, "tools " + json.dumps([["send", {"path": str(n), "line": line}] for n, line in zip(notes, lines)])
 
+class Hook(http.server.BaseHTTPRequestHandler):
+    """Hears what is told about tasks. `/flaky/…` fails twice, `/gone/…` doesn't want to hear any more, and `/slow/…` doesn't answer."""
+    heard, tries = collections.defaultdict(list), collections.Counter()
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *_): pass
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"])); Hook.tries[self.path] += 1
+        if self.path.startswith("/slow/"): time.sleep(30); return
+        code = 410 if self.path.startswith("/gone/") else 500 if self.path.startswith("/flaky/") and Hook.tries[self.path] <= 2 else 204
+        if code == 204: Hook.heard[self.path].append((json_format.Parse(body, a2a.StreamResponse()).task, dict(self.headers)))
+        self.send_response(code); self.send_header("Content-Length", "0"); self.end_headers()
+
+    @staticmethod
+    async def hears(path, state, seconds=20):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if Hook.heard[path] and Hook.heard[path][-1][0].status.state == state: return Hook.heard[path][-1]
+            await asyncio.sleep(0.05)
+        raise AssertionError(f"{path} never heard of {state}: {Hook.heard[path]}, {Hook.tries[path]} tries")
+
+HOOK_PORT = free_port()
+PUSH_ALLOWED = f"https://hooks.example.com=http://127.0.0.1:{HOOK_PORT}"
+def hook(path, **more): return a2a.TaskPushNotificationConfig(url=f"https://hooks.example.com{path}", **more)
+def states(path): return [t.status.state for t, _ in Hook.heard[path]]
+
+async def begun(client, order, config, **more):
+    """A task that tells the hook about itself, and that nobody waits for."""
+    asked_for = message(order, **more); asked_for.configuration.CopyFrom(a2a.SendMessageConfiguration(return_immediately=True, task_push_notification_config=config))
+    return (await collect(client.send_message(asked_for)))[0].task
+
+async def refused_push(call, why):
+    try: await call
+    except Exception as e: assert why in str(e), e
+    else: raise AssertionError(f"nobody said {why!r}")
+
+async def a2a_tasks_push_their_news(s, http):
+    card, client = await a2a_client(s, http, streaming=False); assert card.capabilities.push_notifications
+    login = a2a.AuthenticationInfo(scheme="Bearer", credentials="the-secret")
+    task = await begun(client, "say hello from a hook", hook("/a", token="the-token", authentication=login))
+    done, headers = await Hook.hears("/a", a2a.TASK_STATE_COMPLETED)
+    assert done.id == task.id and done.context_id == task.context_id and text_of(done) == ["hello from a hook "], done
+    assert headers["X-A2A-Notification-Token"] == "the-token" and headers["Authorization"] == "Bearer the-secret" and headers["Content-Type"] == "application/a2a+json", headers
+    assert states("/a") in ([a2a.TASK_STATE_COMPLETED], [a2a.TASK_STATE_WORKING, a2a.TASK_STATE_COMPLETED]), states("/a")
+    await refused_push(client.create_task_push_notification_config(hook("/a", task_id=task.id)), "already finished")
+
+    [note], order = ordered("pushed"); task = await begun(client, order, hook("/b"))
+    waits, _ = await Hook.hears("/b", a2a.TASK_STATE_INPUT_REQUIRED)
+    assert "May the agent use send" in waits.status.message.parts[0].text and not note.exists(), waits
+    made = await client.create_task_push_notification_config(hook("/c", task_id=task.id, id="second", token="t", authentication=login))
+    assert (made.id, made.task_id, made.token, made.authentication.scheme, made.authentication.credentials) == ("second", task.id, "t", "Bearer", ""), made
+    await Hook.hears("/c", a2a.TASK_STATE_INPUT_REQUIRED)
+    listed = (await client.list_task_push_notification_configs(a2a.ListTaskPushNotificationConfigsRequest(task_id=task.id))).configs
+    assert sorted(c.id for c in listed) == sorted(["second", task.id]), listed
+    assert (await client.get_task_push_notification_config(a2a.GetTaskPushNotificationConfigRequest(task_id=task.id, id="second"))).url.endswith("/c")
+    await client.delete_task_push_notification_config(a2a.DeleteTaskPushNotificationConfigRequest(task_id=task.id, id="second"))
+    await refused_push(client.get_task_push_notification_config(a2a.GetTaskPushNotificationConfigRequest(task_id=task.id, id="second")), "by that ID")
+    await collect(client.send_message(a2a.SendMessageRequest(message=a2a.Message(message_id=str(uuid.uuid4()), role=a2a.ROLE_USER, task_id=task.id, parts=[a2a.Part(text="approve")]))))
+    done, _ = await Hook.hears("/b", a2a.TASK_STATE_COMPLETED); assert note.exists() and text_of(done)[-1].strip() == "done", done
+    assert states("/c") == [a2a.TASK_STATE_INPUT_REQUIRED], states("/c")
+
+    for path in ("/flaky/d", "/gone/e"): await begun(client, f"say after {path}", hook(path))
+    done, _ = await Hook.hears("/flaky/d", a2a.TASK_STATE_COMPLETED); assert Hook.tries["/flaky/d"] == len(states("/flaky/d")) + 2 and len(states("/flaky/d")) <= 2
+    assert Hook.tries["/gone/e"] == 1 and "gave up on push notifications: it answered 410" in s.output() and "/gone/e" not in s.output()
+    failed = await begun(client, "status 400", hook("/f")); told, _ = await Hook.hears("/f", a2a.TASK_STATE_FAILED); assert told.id == failed.id and told.status.message.parts[0].text
+
+async def a2a_only_pushes_where_it_may(s, http):
+    _, client = await a2a_client(s, http, streaming=False)
+    for url_, why in (("http://127.0.0.1:1/x", "may not send"), ("https://hooks.example.com.evil.example/x", "may not send"), ("https://hooks.example.com/../x", "may not send"), ("", "Say at which url")):
+        await refused_push(begun(client, f"say never {url_}", a2a.TaskPushNotificationConfig(url=url_, id="x")), why)
+        assert not any(f"say never {url_}" == json.dumps(r) for r in mock_model.requests)
+    await refused_push(begun(client, "say never", hook("/x", token="a\r\nX-Evil: 1")), "visible ASCII")
+    await refused_push(begun(client, "say never", hook("/x", authentication=a2a.AuthenticationInfo(credentials="c"))), "which scheme")
+    await refused_push(client.list_task_push_notification_configs(a2a.ListTaskPushNotificationConfigsRequest(task_id="nothing")), "no such task")
+
+async def a2a_news_dont_wait_for_slow_addresses(s, http):
+    database = f"slow_{uuid.uuid4().hex[:8]}"; psql(f"CREATE DATABASE {database}"); server = None
+    try:
+        server = await asyncio.to_thread(lambda: Server(database, PUSH_ALLOWED=PUSH_ALLOWED).ready()); _, client = await a2a_client(server, http, streaming=False)
+        for i in range(12): await begun(client, f"say slow {i}", hook(f"/slow/{i}"))
+        await asyncio.sleep(1); began = time.monotonic(); await begun(client, "say fast", hook("/fast"))
+        await Hook.hears("/fast", a2a.TASK_STATE_COMPLETED, 15); took = time.monotonic() - began
+        end = time.monotonic() + 15
+        while time.monotonic() < end and sum(Hook.tries[f"/slow/{i}"] for i in range(12)) < 14: await asyncio.sleep(0.05)
+        # An address is being told right now, or was a moment ago.
+        began = time.monotonic(); server.stop(); assert await asyncio.to_thread(server.process.wait, 15) == 0
+        stopped = time.monotonic() - began; assert stopped < 7, stopped
+        return f"heard after {took:.1f} s, stopped in {stopped:.1f} s"
+    finally:
+        if server: server.kill()
+        psql(f"DROP DATABASE {database} WITH (FORCE)")
+
+async def a2a_news_survive_an_instance(s, http):
+    """An instance that is killed while a task waits, and one that then goes on. A third may not push at all."""
+    database = f"pushes_{uuid.uuid4().hex[:8]}"; psql(f"CREATE DATABASE {database}"); servers = []
+    async def another(**more): servers.append(await asyncio.to_thread(lambda: Server(database, **more).ready())); return servers[-1]
+    try:
+        first = await another(PUSH_ALLOWED=PUSH_ALLOWED); _, client = await a2a_client(first, http, streaming=False)
+        [note], order = ordered("survives"); task = await begun(client, order, hook("/g"))
+        await Hook.hears("/g", a2a.TASK_STATE_INPUT_REQUIRED); first.kill()
+        silent = await another(); card, client = await a2a_client(silent, http, streaming=False); assert not card.capabilities.push_notifications
+        await refused_push(begun(client, "say never", hook("/x")), "no push notifications")
+        await collect(client.send_message(a2a.SendMessageRequest(message=a2a.Message(message_id=str(uuid.uuid4()), role=a2a.ROLE_USER, task_id=task.id, parts=[a2a.Part(text="approve")]))))
+        assert note.exists() and states("/g")[-1] == a2a.TASK_STATE_INPUT_REQUIRED
+        await another(PUSH_ALLOWED=PUSH_ALLOWED); done, _ = await Hook.hears("/g", a2a.TASK_STATE_COMPLETED, 60); assert done.id == task.id
+    finally:
+        for one in servers: one.kill()
+        psql(f"DROP DATABASE {database} WITH (FORCE)")
+
 async def a2a_tasks_ask_for_approval(s, http):
     for streaming in (True, False):
         _, client = await a2a_client(s, http, streaming=streaming)
@@ -468,7 +577,7 @@ async def agent_framework_can_use_it_as_openai(s, http):
         assert len(pieces) > 1 and (await stream.get_final_response()).text.strip() == f"streamed {Client.__name__}", (Client, pieces)
         assert talk(f"say streamed {Client.__name__}")[0]["content"] == f"say hello {Client.__name__}"
 
-TESTS = [a2a_tasks_ask_for_approval, ag_ui_runs_stop_for_approval, openai_responses_ask_for_approval, mcp_clients_can_be_asked, agent_framework_can_approve, ag_ui_pages_have_tools_and_a_state, openai_chat_completions_work, openai_responses_work, results_and_questions_can_come_together, a_thread_that_was_refused_can_be_sent_again, other_programs_are_kept_within_limits, agent_framework_can_use_it_as_openai, a2a_streams_an_answer, a2a_goes_on_with_a_conversation, a2a_adds_to_cancels_and_follows_a_task, a2a_files_and_failures_get_through, ag_ui_events_are_valid, mcp_offers_the_agents_as_tools,
+TESTS = [a2a_news_survive_an_instance, a2a_news_dont_wait_for_slow_addresses, a2a_tasks_push_their_news, a2a_only_pushes_where_it_may, a2a_tasks_ask_for_approval, ag_ui_runs_stop_for_approval, openai_responses_ask_for_approval, mcp_clients_can_be_asked, agent_framework_can_approve, ag_ui_pages_have_tools_and_a_state, openai_chat_completions_work, openai_responses_work, results_and_questions_can_come_together, a_thread_that_was_refused_can_be_sent_again, other_programs_are_kept_within_limits, agent_framework_can_use_it_as_openai, a2a_streams_an_answer, a2a_goes_on_with_a_conversation, a2a_adds_to_cancels_and_follows_a_task, a2a_files_and_failures_get_through, ag_ui_events_are_valid, mcp_offers_the_agents_as_tools,
          agent_framework_can_use_it_over_a2a, agent_framework_can_use_it_over_ag_ui, agent_framework_can_use_it_over_mcp]
 
 async def attempt(test, s):
@@ -483,7 +592,8 @@ async def main():
     chosen = [t for t in TESTS if not sys.argv[2:] or t.__name__ in sys.argv[2:]]
     mock_model.start(MODEL_PORT)
     database = f"protocols_{uuid.uuid4().hex[:8]}"; psql(f"CREATE DATABASE {database}")
-    server = await asyncio.to_thread(lambda: Server(database).ready())
+    hooks = http.server.ThreadingHTTPServer(("127.0.0.1", HOOK_PORT), Hook); threading.Thread(target=hooks.serve_forever, daemon=True).start()
+    server = await asyncio.to_thread(lambda: Server(database, PUSH_ALLOWED=PUSH_ALLOWED).ready())
     try: passed = await asyncio.gather(*(attempt(t, server) for t in chosen))
     finally: server.kill(); psql(f"DROP DATABASE {database} WITH (FORCE)")
     print(f"{sum(passed)} passed, {len(passed) - sum(passed)} failed"); return not all(passed)

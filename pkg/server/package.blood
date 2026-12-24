@@ -6,8 +6,10 @@ Package {
         Dep { name: "agent", caps: [.Clock] }
         Dep { name: "agent.items", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "agent.models", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "agent.reach", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "proto", source: .Blood, caps: [] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }

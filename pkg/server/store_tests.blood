@@ -10,7 +10,10 @@ fn maybe(s: Option<str>) -> str { (s ?? "-").clone() }
 
 fn flag(b: Option<bool>) -> str { match b { .Some(x) => "$x", .None => "-" } }
 
-layer Log.Quiet: Log { fn write(e: LogEntry) {} }
+layer Log.Quiet: Log {
+    fn write(e: LogEntry) {}
+    fn send(longest_ms: u64) {}
+}
 
 fn of_events(all: Vec<Saved>) -> str {
     let lines: Vec<str> = []
@@ -82,6 +85,10 @@ fn go(mut all: Vec<str>) needs { Store } fails { sql.Error } {
     all.push("next: ${made(Store.create_run("r3", "s1", ADA, "a", asks("three"))?)} ${maybe(Store.latest_run("s1")?)} ${maybe(Store.active_run("s1")?)}")
     let fifth = Store.claim("r3")? ?? return
     let at = Store.last_seq("r3")?
+    // More answers than an item database changes at once.
+    let answers: Vec<Answer> = []
+    for i in 0..150 { answers.push(Answer { approval: 1000 + i.to_i64(), approved: i % 2 == 0 }) }
+    all.push("many answers: ${Store.take_answers("r3", "ada", answers, ["send", "send"])?} ${Store.answers_to("r3")?.len()} ${Store.answers_to("r3")?[149].approval} ${tried(try Store.take_answers("r3", "ada", [answers[70].clone()], []))}")
     all.push("close: ${closed(Store.close_run("r3", fifth.claim.epoch, "failed", Saved { seq: at + 1, before: at, kind: "run.finished", body: "{\"status\":\"failed\"}" })?)} ${Store.resume_run("r1", "ada")?.is_some()}")
     all.push("latest that came to something: ${maybe(Store.latest_run("s1")?)}")
     let past = Store.runs_of("s1", "")?
@@ -97,7 +104,27 @@ fn go(mut all: Vec<str>) needs { Store } fails { sql.Error } {
     Store.mark_document("d1", "ready")?
     let found = Store.search_passages("ada", "hotellet kronor", "")?
     all.push("found: ${found.len()} ${found[0].body.contains("1500")} ${Store.search_passages("eve", "hotellet", "")?.len()} ${Store.search_passages("ada", "walrus", "")?.len()} ${Store.read_passages("ada", "Guide.md", 1)?.len()} ${Store.unlearned()?.len()}")
+    // More different words than Firestore looks for at once.
+    let many = "hotellet"
+    for i in 0..90 { many.push(" ${std.enc.hex_str(std.hash.blake3(std.bytes.of_str("$i")))[0..6]}") }
+    all.push("found among many: ${Store.search_passages("ada", many, "")?.len()}")
     all.push("gone: ${Store.delete_document("d1", "eve")?} ${Store.delete_document("d1", "ada")?} ${Store.documents_of("ada")?.len()} ${Store.search_passages("ada", "hotell", "")?.len()}")
+    for (run, id, url) in [("r3", "b", "https://b"), ("r3", "a", "https://a"), ("r1", "b", "https://c"), ("r3", "a", "https://d")] { Store.add_push(Push { run: run.clone(), id: id.clone(), thread: "t", url: url.clone(), token: "", scheme: "", credentials: "", asked_at: url.len().to_i64() })? }
+    for p in Store.pushes_of("r3")? {
+        let older = p.clone()
+        older.asked_at -= 1
+        Store.settle_push(older, "")?
+        older = p.clone()
+        older.url = "https://before.example.com"
+        Store.settle_push(older, "{\"seq\":9}")?
+        if p.id == "a" { Store.settle_push(p, "{\"seq\":4}")? }
+        older = p.clone()
+        older.id = "nothing"
+        Store.settle_push(older, "{}")?
+    }
+    all.push("pushes: ${std.json.encode(Store.pushes_of("r3")?)} ${Store.pushes_of("r2")?.len()} ${std.json.encode(Store.to_push()?)}")
+    for id in ["a", "nothing", "b"] { Store.drop_push("r3", id)? }
+    all.push("fewer pushes: ${Store.to_push()?.len()} ${Store.pushes_of("r1")?.len()}")
     all.push("deleted: ${Store.delete_session("s1", "eve")?} ${Store.delete_session("s1", "ada")?} ${Store.session_exists("s1", "ada")?} ${Store.run_exists("r1")?} ${Store.claim("r1")?.is_none()} ${Store.conversations("ada")?.len()}")
 }
 

@@ -450,15 +450,15 @@ fn run_queued(desk: Desk)
 
 const TICK_MS: i64 = 500
 const TRACES_EVERY_MS: i64 = 5000
-const FORGET_EVERY_TICKS: u64 = 1200
+const FORGET_EVERY_MS: u64 = 600000
 
-/// Sends traces until the job channel closes, apart from everything else since the receiver may be slow.
-fn send_traces(jobs: std.sync.Channel<str>) needs { Traces, std.sys.Clock } {
+/// Sends traces and logs until the job channel closes, apart from everything else since the receiver may be slow.
+fn send_traces(jobs: std.sync.Channel<str>) needs { Traces, Log, std.sys.Clock } {
     let waited: i64 = 0
     while !jobs.is_closed() {
         std.sys.Clock.sleep(std.time.millis(TICK_MS))
         waited += TICK_MS
-        if waited >= TRACES_EVERY_MS { Traces.send(); waited = 0 }
+        if waited >= TRACES_EVERY_MS { Traces.send(); Log.send(LONGEST_SEND_MS); waited = 0 }
     }
 }
 
@@ -484,6 +484,19 @@ fn learn_meanings(jobs: std.sync.Channel<str>)
     }
 }
 
+/// Deletes old conversations, which can take a while where each has to be deleted by itself.
+fn keep_tidy(desk: Desk) needs { Store, std.sys.Clock, Log } {
+    let next: u64 = 0
+    while !desk.jobs.is_closed() && !desk.handle.is_stopping() {
+        if now_ms() >= next {
+            let forgotten: Result<u64, sql.Error> = try { Store.forget_older_than(1, BRIEF)? + if desk.limits.keep_days > 0 { Store.forget_older_than(desk.limits.keep_days, "")? } else { 0 } }
+            if forgotten is .Err(e) { Log.write(LogEntry { severity: .Error, message: "deleting old conversations: database error: $e" }) }
+            if (forgotten.ok() ?? 0) == 0 { next = now_ms() + FORGET_EVERY_MS }
+        }
+        std.sys.Clock.sleep(std.time.millis(TICK_MS))
+    }
+}
+
 /// Finds runs that wait for an instance, and feeds viewers of runs that other instances have.
 fn keep_house(desk: Desk)
     needs { Store, Hub, std.sys.Clock, Log }
@@ -503,13 +516,6 @@ fn keep_house(desk: Desk)
             Hub.ping()
             let checked: Result<(), sql.Error> = try { for l in Hub.lagging() { if !Store.run_exists(l.run)? { Hub.gone(l.run) } } }
             if checked is .Err(e) { Log.write(LogEntry { severity: .Error, message: "housekeeping: database error: $e" }) }
-        }
-        if tick % FORGET_EVERY_TICKS == 0 {
-            let forgotten: Result<(), sql.Error> = try {
-                let _ = Store.forget_older_than(1, BRIEF)?
-                if desk.limits.keep_days > 0 { let _ = Store.forget_older_than(desk.limits.keep_days, "")? }
-            }
-            if forgotten is .Err(e) { Log.write(LogEntry { severity: .Error, message: "deleting old conversations: database error: $e" }) }
         }
         desk.handle.wake()
         tick += 1

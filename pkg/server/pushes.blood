@@ -1,0 +1,268 @@
+namespace agent.server
+
+// Tells A2A clients about their tasks at an address of theirs, so that they don't have to stay connected.
+
+/// Where this server may send notifications. Clients choose the address, so it has to be on a list.
+shareable service Webhooks {
+    fn are_on() -> bool
+    /// Where a request to this address goes instead, if it's allowed.
+    fn way_to(url: str) -> Option<str>
+}
+
+layer Webhooks.At(allowed: Vec<agent.reach.Allowed>): Webhooks {
+    fn are_on() -> bool { !allowed.is_empty() }
+    fn way_to(url: str) -> Option<str> { let way: Option<str> = try agent.reach.way_to(allowed, url); way }
+}
+
+/// `PUSH_ALLOWED` lists the addresses, each with the proxy that handles its TLS:
+/// `https://hooks.example.com=http://127.0.0.1:9010`.
+fn webhooks_from_env() -> Vec<agent.reach.Allowed> needs { std.sys.Env } fails { Misconfigured } {
+    let .Some(all) = agent.reach.allowed_in(setting("PUSH_ALLOWED", "")) else { fail Misconfigured { why: "PUSH_ALLOWED can't be read. Write https://hooks.example.com=http://127.0.0.1:9010 for each address." } }
+    all
+}
+
+/// Somebody who wants to be told about a task. `thread` is what they call its conversation, and `told` is a [[PushedSoFar]].
+@derive(sql.Row, std.Json)
+struct Push { run: str, id: str, thread: str, url: str, token: str, scheme: str, credentials: str, asked_at: i64, told: str = "{}" }
+
+/// The number of the event that they were last told of, how often telling them of the next has failed, and when
+/// to try again.
+@derive(std.Json)
+struct PushedSoFar { seq: i64 = 0, tries: u64 = 0, not_before: i64 = 0 }
+
+const MOST_PUSHES: u64 = 10
+const LONGEST_ADDRESS: u64 = 2000
+const LONGEST_SECRET: u64 = 8000
+
+/// What an A2A client wrote to be told about the task `run`.
+fn push_in(config: std.json.Value, run: str, thread: str) -> Push needs { Webhooks, std.sys.Clock } fails { Refused } {
+    if !Webhooks.are_on() { fail Refused { why: "This server sends no push notifications.", rpc: NO_PUSH } }
+    let login = if config.get_view("authentication") is .Some(a) { a.to_owned() } else { std.json.Value.Null }
+    let id = brief(text_at(config, "id"))?
+    let p = Push {
+        run: run.clone(), id: if id.is_empty() { run.clone() } else { id }, thread: thread.clone(), url: text_at(config, "url"), token: text_at(config, "token"),
+        scheme: text_at(login, "scheme"), credentials: text_at(login, "credentials"), asked_at: wall_ms(),
+    }
+    if p.url.is_empty() || p.url.len() > LONGEST_ADDRESS { fail Refused { why: "Say at which url to notify you, in at most $LONGEST_ADDRESS bytes." } }
+    if Webhooks.way_to(p.url).is_none() { fail Refused { why: "This server may not send notifications to that address. Whoever runs it has to allow it first." } }
+    for secret in [p.token.clone(), p.scheme.clone(), p.credentials.clone()] {
+        if secret.len() > LONGEST_SECRET || !fits_in_header(secret) { fail Refused { why: "The token and the credentials can have at most $LONGEST_SECRET visible ASCII characters." } }
+    }
+    if p.scheme.is_empty() && !p.credentials.is_empty() { fail Refused { why: "Say which scheme the credentials are for, such as Bearer." } }
+    p
+}
+
+fn fits_in_header(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < ' ' || b > '~' { return false } }
+    text.trim().len() == text.len()
+}
+
+/// The credentials stay here.
+fn Push.config(p: Push) -> str {
+    let login = if p.scheme.is_empty() { "" } else { ",\"authentication\":{\"scheme\":${json(p.scheme)}}" }
+    let token = if p.token.is_empty() { "" } else { ",\"token\":${json(p.token)}" }
+    "{\"taskId\":${json(p.run)},\"id\":${json(p.id)},\"url\":${json(p.url)}$token$login}"
+}
+
+fn keep_push(p: Push) needs { Store } fails { sql.Error, Refused } {
+    let others: u64 = 0
+    for o in Store.pushes_of(p.run)? { if o.id != p.id { others += 1 } }
+    if others >= MOST_PUSHES { fail Refused { why: "A task can notify at most $MOST_PUSHES addresses.", rpc: UNSUPPORTED } }
+    Store.add_push(p)?
+}
+
+fn Push.known_as(p: Push, thread: str) -> Push { let q = p.clone(); q.thread = thread.clone(); q }
+
+/// What a client calls the conversation that a task belongs to.
+fn thread_of(run: str, caller: Caller) -> str needs { Store } fails { sql.Error } {
+    let session = Store.session_of(run, caller.id)? ?? ""
+    let outside = Store.outside_name(session)?
+    if outside.starts_with("a2a:") { outside[4..outside.len()].clone() } else { session }
+}
+
+/// The four methods about notifications.
+fn a2a_push(id: str, method: str, params: std.json.Value, caller: Caller) -> http.Outcome needs { Store, Webhooks, std.sys.Clock } fails { sql.Error, Refused } {
+    if !Webhooks.are_on() { fail Refused { why: "This server sends no push notifications.", rpc: NO_PUSH } }
+    let run = text_at(params, "taskId")
+    let status = task_status(run, caller)?
+    let wanted = text_at(params, "id")
+    match method {
+        "CreateTaskPushNotificationConfig" => {
+            if !is_going(status) { fail Refused { why: "That task is already finished.", rpc: UNSUPPORTED } }
+            let p = push_in(params, run, thread_of(run, caller)?)?
+            keep_push(p)?
+            rpc_result(id, p.config())
+        }
+        "GetTaskPushNotificationConfig" => {
+            for p in Store.pushes_of(run)? { if p.id == wanted || wanted.is_empty() { return rpc_result(id, p.config()) } }
+            fail Refused { why: "Nobody is notified about that task by that ID.", rpc: NO_TASK }
+        }
+        "ListTaskPushNotificationConfigs" => {
+            let all: Vec<str> = []
+            for p in Store.pushes_of(run)? { all.push(p.config()) }
+            rpc_result(id, "{\"configs\":[${std.text.join(all, ",")}]}")
+        }
+        _ => { Store.drop_push(run, wanted)?; rpc_result(id, "null") }
+    }
+}
+
+// ---- Telling them
+
+/// A task that somebody wants to hear about: what it looks like since the event `at`, as JSON. Until it has
+/// begun, that is empty.
+struct Watched { run: str, cursor: i64 = 0, at: i64 = 0, state: str = "", shown: str = "", listener: Listener, look_at: u64 = 0, is_there_until: u64 = 0 }
+
+/// The one who tells them. No other instance has the job until `sure_until`.
+struct Teller { me: str, all: Vec<Watched> = [], sure_until: u64 = 0 }
+
+const LOOK_EVERY_MS: i64 = 500
+/// People take their time to answer.
+const LOOK_AT_WAITING_EVERY_MS: u64 = 3000
+const LOOK_FOR_WORK_EVERY_MS: i64 = 2000
+const LOOK_WHETHER_IT_IS_THERE_EVERY_MS: u64 = 10000
+/// Shorter than a turn, with time to spare for telling some.
+const SURE_FOR_MS: u64 = 10000
+/// An instance that is told to stop has to be done with this in time.
+const PUSH_LIMIT_MS: u64 = 4000
+const PUSHES_AT_ONCE: u64 = 32
+const PUSHES_AT_ONE_HOST: u64 = 8
+/// After this many it has been about a quarter of an hour.
+const MOST_TRIES: u64 = 10
+const LONGEST_PAUSE_MS: i64 = 300000
+
+/// Tells clients about their tasks until the server is to stop. One instance does it at a time. If that stops at
+/// the wrong moment, they are told something twice, but never nothing.
+fn push_news(desk: Desk) needs { Store, Webhooks, Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
+    if !Webhooks.are_on() { return }
+    let teller = Teller { me: new_id() ?? "pushes" }
+    while !desk.jobs.is_closed() && !desk.handle.is_stopping() {
+        let pause: Result<i64, sql.Error> = try teller.tell_once()
+        if pause is .Err(e) { Log.write(LogEntry { severity: .Error, message: "push notifications: database error: $e" }) }
+        std.sys.Clock.sleep(std.time.millis(pause.ok() ?? LOOK_FOR_WORK_EVERY_MS))
+    }
+    let _: Option<()> = try Store.give_up_turn("pushes", teller.me)
+}
+
+fn Teller.has_the_job(mut t: Teller) -> bool needs { Store, std.sys.Clock } fails { sql.Error } {
+    if now_ms() < t.sure_until { return true }
+    t.sure_until = now_ms() + SURE_FOR_MS
+    if has_turn("pushes", t.me)? { return true }
+    t.sure_until = 0
+    t.all.clear()
+    false
+}
+
+/// Returns how long to wait before the next time.
+fn Teller.tell_once(mut t: Teller) -> i64 needs { Store, Webhooks, Log, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } fails { sql.Error } {
+    if !t.has_the_job()? { return LOOK_FOR_WORK_EVERY_MS }
+    let rows = Store.to_push()?
+    t.all.retain({ w => rows.any({ p => p.run == w.run }) })
+    let due: Vec<Notice> = []
+    for p in rows {
+        if t.all.find_index({ w => w.run == p.run }).is_none() { t.all.push(Watched { run: p.run.clone(), listener: Listener { style: .A2aWhole, run: p.run.clone(), thread: p.thread.clone(), began: true } }) }
+        let .Some(i) = t.all.find_index({ w => w.run == p.run }) else { continue }
+        if now_ms() >= t.all[i].look_at && !t.all[i].look()? && (t.all[i].cursor > 0 || wall_ms() > p.asked_at + RUN_APPEARS_IN_MS) { Store.settle_push(p, "")?; continue }
+        let told = std.json.decode<PushedSoFar>(p.told) ?? PushedSoFar {}
+        if t.all[i].shown.is_empty() || told.seq >= t.all[i].at || wall_ms() < told.not_before { continue }
+        due.push(Notice { push: p.clone(), body: t.all[i].shown.clone(), seq: t.all[i].at, is_last: t.all[i].state == "over", told })
+    }
+    let some = for_now(move due)
+    if !some.is_empty() && t.has_the_job()? { for (i, got) in told_together(some) { some[i].settle(got)? } }
+    if t.all.any({ w => w.state != "waiting" }) { LOOK_EVERY_MS } else { LOOK_FOR_WORK_EVERY_MS }
+}
+
+/// Those that failed least come first, and only some at each host. So an address that doesn't answer can't keep
+/// the others waiting for long.
+fn for_now(move due: Vec<Notice>) -> Vec<Notice> {
+    due.sort_by({ a, b => std.Ord.cmp(a.told.tries, b.told.tries) })
+    let some: Vec<Notice> = []
+    for n in due {
+        if some.len() == PUSHES_AT_ONCE { break }
+        let there: u64 = 0
+        for m in some { if host_of(m.push.url) == host_of(n.push.url) { there += 1 } }
+        if there < PUSHES_AT_ONE_HOST { some.push(n.clone()) }
+    }
+    some
+}
+
+/// Reads what is new. False if there is no such task, or not any more.
+fn Watched.look(mut w: Watched) -> bool needs { Store, std.sys.Clock } fails { sql.Error } {
+    let news = Store.events_after(w.run, w.cursor)?
+    for e in news { w.saw(e) }
+    // Several may want to hear of the same task.
+    w.look_at = now_ms() + if w.state == "waiting" { LOOK_AT_WAITING_EVERY_MS } else { 200 }
+    if !news.is_empty() || w.state == "over" || now_ms() < w.is_there_until { return true }
+    w.is_there_until = now_ms() + LOOK_WHETHER_IT_IS_THERE_EVERY_MS
+    Store.run_exists(w.run)?
+}
+
+fn Watched.saw(mut w: Watched, e: Saved) {
+    w.cursor = e.seq
+    let _ = w.listener.frame(e.kind, e.body, false)
+    match e.kind {
+        "run.waiting" => w.is_now("waiting", e.seq, w.listener.task(NEEDS_INPUT, ""))
+        "run.finished" => if decoded_body<Finish>(e.body) is .Some(end) { w.is_now("over", e.seq, w.listener.task(state_of(end.status), end.why())) }
+        // It has waited here. Whoever was told so has to hear that it's working again.
+        "run.continued" => w.state = ""
+        _ => if w.state != "working" { w.is_now("working", e.seq, w.listener.task("TASK_STATE_WORKING", "")) }
+    }
+}
+
+fn Watched.is_now(mut w: Watched, state: str, seq: i64, task: str) { w.state = state.clone(); w.at = seq; w.shown = "{\"task\":$task}" }
+
+struct Notice { push: Push, body: str, seq: i64, is_last: bool, told: PushedSoFar }
+
+enum Reception { Taken, Failed { why: str }, Unwanted { why: str } }
+
+fn told_together(all: Vec<Notice>) -> Vec<(u64, Reception)> needs { Webhooks, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
+    let got: Vec<(u64, Reception)> = []
+    scope {
+        let crew = Vec.new_linear<std.tasks.Task<(u64, Reception), std.tasks.NoError>>()
+        for i in 0..all.len() { crew.push_linear(fork { (i, all[i].send()) }) }
+        std.Vec.drain_with(move crew, { move t => got.push(std.tasks.Task.join_ok(move t)) })
+    }
+    got
+}
+
+fn Notice.send(n: Notice) -> Reception needs { Webhooks, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } {
+    let .Some(way) = Webhooks.way_to(n.push.url) else { return .Unwanted { why: "the address isn't allowed any more" } }
+    let status: Option<u16> = provide { http.TlsNone } {
+        try {
+            let r = http.ClientRequest.post(way).with_text_body(n.body).with_header("Content-Type", "application/a2a+json")?
+            if !n.push.token.is_empty() { r = r.with_header("X-A2A-Notification-Token", n.push.token)? }
+            if !n.push.scheme.is_empty() { r = r.with_header("Authorization", "${n.push.scheme} ${n.push.credentials}".trim().clone())? }
+            r = r.with_timeout(http.ClientTimeout { headers_ms: PUSH_LIMIT_MS, idle_ms: PUSH_LIMIT_MS, total_ms: PUSH_LIMIT_MS })
+            let s = http.HttpStream.open(r, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+            defer http.HttpStream.close(move s)
+            s.status()
+        }
+    }
+    let .Some(code) = status else { return .Failed { why: "it can't be reached" } }
+    if code >= 200 && code < 300 { return .Taken }
+    if code == 410 { .Unwanted { why: "it answered 410" } } else { .Failed { why: "it answered $code" } }
+}
+
+fn Notice.settle(n: Notice, got: Reception) needs { Store, Log, std.sys.Clock } fails { sql.Error } {
+    let p = n.push.clone()
+    match got {
+        .Taken => Store.settle_push(p, if n.is_last { "" } else { std.json.encode(PushedSoFar { seq: n.seq }) })?
+        .Unwanted { why } => { Store.settle_push(p, "")?; n.gave_up(why) }
+        .Failed { why } => {
+            let tries = n.told.tries + 1
+            if tries >= MOST_TRIES { Store.settle_push(p, "")?; n.gave_up(why); return }
+            let pause: i64 = 1000
+            for _ in 0..tries { pause = std.num.min(pause * 2, LONGEST_PAUSE_MS) }
+            Store.settle_push(p, std.json.encode(PushedSoFar { seq: n.told.seq, tries, not_before: wall_ms() + pause }))?
+        }
+    }
+}
+
+/// Addresses can hold secrets, so the log only names the host.
+fn Notice.gave_up(n: Notice, why: str) needs { Log } {
+    Log.write(LogEntry { severity: .Warning, message: "gave up on push notifications: $why", run: n.push.run.clone(), about: [("host", host_of(n.push.url))] })
+}
+
+fn host_of(url: str) -> str {
+    let parts = url.replace("?", "/").split("/")
+    if parts.len() > 2 { parts[2].clone() } else { "" }
+}

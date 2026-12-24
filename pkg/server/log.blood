@@ -7,13 +7,19 @@ pub enum Severity { Info, Warning, Error }
 /// in a conversation.
 pub struct LogEntry { severity: Severity = .Info, message: str, run: str = "", about: Vec<(str, str)> = [], counts: Vec<(str, u64)> = [] }
 
-pub shareable service Log { fn write(entry: LogEntry) }
+pub shareable service Log {
+    fn write(entry: LogEntry)
+    /// Sends what waits to be sent, in at most so many milliseconds. Called now and then, and once more before
+    /// the server stops.
+    fn send(longest_ms: u64)
+}
 
 /// Lines to read in a terminal, or a JSON object a line. Google Cloud and Datadog find the severity,
 /// the time and the run's trace in those by themselves. `project` is the Google Cloud project that has
 /// the traces, or empty.
 pub layer Log.Lines(is_json: bool, project: str): Log needs { std.sys.Stdio, std.sys.Clock } {
     fn write(entry: LogEntry) { std.sys.Stdio.eprintln(if is_json { json_line(entry, project, std.sys.Clock.wall()) } else { plain_line(entry) }) }
+    fn send(longest_ms: u64) {}
 }
 
 fn plain_line(e: LogEntry) -> str {
@@ -36,3 +42,129 @@ fn json_line(e: LogEntry, project: str, now: std.time.Timestamp) -> str {
     for (name, value) in e.counts { fields.push("${std.json.encode(name)}:$value") }
     "{${std.text.join(fields, ",")}}"
 }
+
+// ---- Over OpenTelemetry
+
+struct LogRecord { entry: LogEntry, at: u64 }
+
+/// What waits to be sent, how many to send at once, how many were dropped, and whether the last attempt failed.
+struct Unsent { records: Vec<LogRecord> = [], at_once: u64 = 512, dropped: u64 = 0, is_away: bool = false }
+
+const MOST_WAITING_RECORDS: u64 = 4096
+const RECORDS_AT_ONCE: u64 = 512
+
+/// What OpenTelemetry's protocol says of it.
+fn can_be_repeated(status: u16) -> bool { status == 429 || (status >= 502 && status <= 504) }
+
+/// Sends what is logged as OTLP to `url`, as well as to the layer below. `url` is plain HTTP to a local proxy
+/// that handles TLS and may add a key. While it can't be reached or has too much to do, the last few thousand lines
+/// wait here. What it refuses is dropped. The layer below hears of either once.
+pub layer Log.Otlp(url: str, resource: otel.Resource): Log
+    needs { Log, agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+{
+    let unsent: std.sync.Shared<std.sync.Mutex<Unsent>> = std.sync.Shared.new_mutex(Unsent {})
+
+    fn write(entry: LogEntry) {
+        Log.write(entry)
+        let at = wall_ns()
+        std.sync.Shared.with_mutex(unsent, { mut u => u.add([LogRecord { entry: entry.clone(), at }]) })
+    }
+    fn send(longest_ms: u64) {
+        let until = now_ms() + longest_ms
+        loop () {
+            let some = std.sync.Shared.with_mutex(unsent, { mut u => u.first() })
+            if some.is_empty() { return }
+            let left = until.saturating_sub(now_ms())
+            let sent: Result<(), Untraced> = if left == 0 { .Err(Untraced { why: "it takes too long" }) } else { try send_to(url, records_in_otlp(some, resource), "application/x-protobuf", left) }
+            match sent {
+                .Ok(_) => {
+                    let (was_away, dropped) = std.sync.Shared.with_mutex(unsent, { mut u => u.is_back() })
+                    if was_away { Log.write(LogEntry { message: "logs are sent again", counts: [("dropped", dropped)] }) }
+                }
+                .Err(Untraced { why, status }) => {
+                    let can_wait = status == 0 || (status == 413 && some.len() > 1) || can_be_repeated(status)
+                    let was_away = std.sync.Shared.with_mutex(unsent, { mut u => if can_wait { u.put_back(some) } else { u.lost(some.len()) } })
+                    if !was_away { Log.write(LogEntry { severity: .Error, message: "logs can't be sent, and ${if can_wait { "wait" } else { "are dropped" }}: $why" }) }
+                    return
+                }
+            }
+            continue()
+        }
+    }
+}
+
+/// Makes room by dropping the oldest.
+fn Unsent.add(mut u: Unsent, more: Vec<LogRecord>) {
+    for r in more { u.records.push(r.clone()) }
+    if u.records.len() > MOST_WAITING_RECORDS {
+        let over = u.records.len() - MOST_WAITING_RECORDS
+        u.dropped += over
+        u.records = u.records.slice(over, u.records.len())
+    }
+}
+
+fn Unsent.first(mut u: Unsent) -> Vec<LogRecord> {
+    let some = u.records.slice(0, std.num.min(u.at_once, u.records.len()))
+    u.records = u.records.slice(some.len(), u.records.len())
+    some
+}
+
+/// Sends fewer the next time, in case the receiver has them but needed too long to say so.
+fn Unsent.put_back(mut u: Unsent, some: Vec<LogRecord>) -> bool {
+    u.at_once = std.num.max(some.len() / 2, 1)
+    let later = std.mem.replace(mut u.records, some.clone())
+    u.add(later)
+    std.mem.replace(mut u.is_away, true)
+}
+
+fn Unsent.lost(mut u: Unsent, n: u64) -> bool { u.dropped += n; std.mem.replace(mut u.is_away, true) }
+
+fn Unsent.is_back(mut u: Unsent) -> (bool, u64) {
+    u.at_once = std.num.min(u.at_once * 2, RECORDS_AT_ONCE)
+    (std.mem.replace(mut u.is_away, false), std.mem.replace(mut u.dropped, 0))
+}
+
+/// An `ExportLogsServiceRequest` as Protobuf, the only format that Datadog's documentation names for logs.
+fn records_in_otlp(records: Vec<LogRecord>, resource: otel.Resource) -> Vec<u8> {
+    let about = proto.Writer.new()
+    for a in resource.attributes { if a.value is .Str(v) { about.message(1, pair_in_otlp(a.key, text_in_otlp(v)).view_of()) } }
+    let scope = proto.Writer.new()
+    scope.string(1, "agent.server")
+    let logs = proto.Writer.new()
+    logs.message(1, scope.view_of())
+    for r in records { logs.message(2, record_in_otlp(r).view_of()) }
+    let all = proto.Writer.new()
+    all.message(1, about.view_of())
+    all.message(2, logs.view_of())
+    let request = proto.Writer.new()
+    request.message(1, all.view_of())
+    request.finish()
+}
+
+/// The run's trace has the run's ID.
+fn record_in_otlp(r: LogRecord) -> Vec<u8> {
+    let e = r.entry
+    let out = proto.Writer.new()
+    out.fixed64(1, r.at)
+    out.enum_i32(2, match e.severity { .Info => 9, .Warning => 13, .Error => 17 })
+    out.string(3, match e.severity { .Info => "INFO", .Warning => "WARN", .Error => "ERROR" })
+    out.message(5, text_in_otlp(e.message).view_of())
+    if !e.run.is_empty() { out.message(6, pair_in_otlp("run", text_in_otlp(e.run)).view_of()) }
+    for (name, value) in e.about { out.message(6, pair_in_otlp(name, text_in_otlp(value)).view_of()) }
+    for (name, value) in e.counts { out.message(6, pair_in_otlp(name, number_in_otlp(value)).view_of()) }
+    let trace: Option<otel.TraceId> = try otel.TraceId.from_hex(e.run)
+    if trace.is_some() { out.bytes(9, (std.enc.hex_decode_vec(e.run) ?? []).view_of()) }
+    out.fixed64(11, r.at)
+    out.finish()
+}
+
+fn pair_in_otlp(key: str, value: Vec<u8>) -> Vec<u8> {
+    let pair = proto.Writer.new()
+    pair.string(1, key)
+    pair.message(2, value.view_of())
+    pair.finish()
+}
+
+fn text_in_otlp(text: str) -> Vec<u8> { let value = proto.Writer.new(); value.present_string(1, text); value.finish() }
+
+fn number_in_otlp(number: u64) -> Vec<u8> { let value = proto.Writer.new(); value.present_int64(3, number.to_i64()); value.finish() }
