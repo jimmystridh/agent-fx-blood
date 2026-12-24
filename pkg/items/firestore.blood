@@ -1,0 +1,152 @@
+namespace agent.items
+
+/// A collection of a Firestore database in native mode. `url` is plain HTTP to a local proxy for
+/// `https://firestore.googleapis.com`. Requests are signed in with [[agent.models.Credentials]].
+pub struct Firestore { url: str, project: str, database: str = "(default)", collection: str = "agent_items" }
+
+pub fn Firestore.root(f: Firestore) -> str { "projects/${f.project}/databases/${f.database}/documents" }
+
+/// Asks for something of all documents, like `runQuery` or `commit`.
+pub fn Firestore.ask(f: Firestore, method: str, body: str) -> Reply needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error } {
+    let since = std.sys.Clock.now() / 1000000
+    loop (tries: u64 = 0) {
+        let token = agent.models.Credentials.bearer() catch { e => fail .Unreachable { why: "Firestore: ${e.why}" } }
+        let request = try {
+            let r = http.ClientRequest.post("${f.url}/v1/${f.root()}:$method").with_text_body(body).with_header("Content-Type", "application/json")?
+            if token is .Some(t) { r.with_bearer(t)? } else { r }
+        } catch { _ => fail .Refused { why: "that can't be asked of Firestore" } }
+        let reply = send(request)?
+        let is_busy = reply.status == 429 || reply.status == 503 || (reply.status == 409 && reply.text.contains("ABORTED"))
+        if !is_busy { return reply }
+        wait_again(since, tries, reply.wait_ms)?
+        continue(tries + 1)
+    }
+}
+
+/// The answers of a method that has several, without the errors that can be among them.
+pub fn Firestore.ask_all(f: Firestore, method: str, body: str) -> Vec<std.json.Value> needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error } {
+    let reply = f.ask(method, body)?
+    if !reply.is_ok() { fail reply.refused() }
+    let all = list_of(reply.value()?)
+    for a in all { if a.get_view("error").is_some() { fail reply.refused() } }
+    all
+}
+
+fn Firestore.name(f: Firestore, part: str, id: str) -> str { "${f.root()}/${f.collection}/$part~$id" }
+
+fn text_value(s: str) -> str { "{\"stringValue\":${json(s)}}" }
+
+fn firestore_fields(i: Item) -> str {
+    let tags: Vec<str> = []
+    for t in i.tags { tags.push("${json(t.name)}:${text_value(t.value)}") }
+    "{\"kind\":${text_value(i.kind)},\"tags\":{\"mapValue\":{\"fields\":{${std.text.join(tags, ",")}}}},\"size\":{\"integerValue\":\"${i.size}\"},\"pieces\":${text_value(i.pieces)},\"body\":${text_value(i.body)}}"
+}
+
+fn firestore_item(d: std.json.Value) -> Item {
+    let name = text_at(d, "name")
+    let own = name.split("/")
+    let names = own[own.len() - 1].split("~")
+    let fields = field(d, "fields")
+    let tags: Vec<Tag> = []
+    for (tag, value) in entries_of(field(field(field(fields, "tags"), "mapValue"), "fields")) { tags.push(Tag { name: tag.clone(), value: text_at(value, "stringValue") }) }
+    Item {
+        part: names[0].clone()
+        id: if names.len() > 1 { names[1].clone() } else { "" }
+        kind: text_at(field(fields, "kind"), "stringValue")
+        tags
+        body: text_at(field(fields, "body"), "stringValue")
+        size: whole_number(text_at(field(fields, "size"), "integerValue")) ?? 0
+        etag: text_at(d, "updateTime")
+        pieces: text_at(field(fields, "pieces"), "stringValue")
+    }
+}
+
+fn Firestore.write(f: Firestore, part: str, w: Write) -> str {
+    let i = w.item()
+    let name = json(f.name(part, i.id))
+    let update = "\"update\":{\"name\":$name,\"fields\":${firestore_fields(i)}}"
+    let same = "\"currentDocument\":{\"updateTime\":${json(i.etag)}}"
+    match w {
+        .Create { .. } => "{$update,\"currentDocument\":{\"exists\":false}}"
+        .Put { .. } => "{$update}"
+        .Replace { .. } => "{$update,$same}"
+        .Remove { .. } => "{\"delete\":$name,${if i.etag.is_empty() { "\"currentDocument\":{\"exists\":true}" } else { same }}}"
+    }
+}
+
+fn Firestore.get(f: Firestore, part: str, id: str) -> Option<Item> needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error } {
+    for a in f.ask_all("batchGet", "{\"documents\":[${json(f.name(part, id))}]}")? { if a.get_view("found") is .Some(d) { return .Some(firestore_item(d.to_owned())) } }
+    .None
+}
+
+pub fn compare(name: str, op: str, value: str) -> str { "{\"fieldFilter\":{\"field\":{\"fieldPath\":${json(name)}},\"op\":\"$op\",\"value\":$value}}" }
+
+/// The documents of the collection for which all of `filters` are true, in the order of `by`.
+fn Firestore.query(f: Firestore, filters: Vec<str>, by: str, limit: u64, is_light: bool) -> Vec<Item>
+    needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error }
+{
+    let only = if is_light { "\"select\":{\"fields\":[{\"fieldPath\":\"kind\"},{\"fieldPath\":\"tags\"},{\"fieldPath\":\"size\"},{\"fieldPath\":\"pieces\"}]}," } else { "" }
+    let body = "{\"structuredQuery\":{$only\"from\":[{\"collectionId\":${json(f.collection)}}],\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[${std.text.join(filters, ",")}]}},\"orderBy\":[{\"field\":{\"fieldPath\":${json(by)}}}],\"limit\":$limit}}"
+    let found: Vec<Item> = []
+    for a in f.ask_all("runQuery", body)? { if a.get_view("document") is .Some(d) { found.push(firestore_item(d.to_owned())) } }
+    found
+}
+
+/// Documents take up to a million bytes each, so this many of them can still be read at once.
+const FIRESTORE_PAGE: u64 = 100
+const FIRESTORE_LIGHT_PAGE: u64 = 1000
+
+fn Firestore.list(f: Firestore, of: Range) -> Vec<Item> needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error } {
+    let found: Vec<Item> = []
+    let from = of.from.clone()
+    loop () {
+        let page = std.num.min(of.limit - found.len(), if of.is_light { FIRESTORE_LIGHT_PAGE } else { FIRESTORE_PAGE })
+        let filters: Vec<str> = [compare("__name__", "GREATER_THAN_OR_EQUAL", "{\"referenceValue\":${json(f.name(of.part, from))}}"), compare("__name__", "LESS_THAN", "{\"referenceValue\":${json(f.name(of.part, of.to))}}")]
+        if !of.kinds.is_empty() {
+            let kinds: Vec<str> = []
+            for k in of.kinds { kinds.push(text_value(k)) }
+            if of.with_pieces { kinds.push(text_value(PIECE)) }
+            filters.push(compare("kind", "IN", "{\"arrayValue\":{\"values\":[${std.text.join(kinds, ",")}]}}"))
+        }
+        let got = f.query(filters, "__name__", page, of.is_light)?
+        for i in got { if is_wanted(of, i.kind) { found.push(i.clone()) } }
+        if got.len() < page || found.len() >= of.limit { return found }
+        from = after(got[got.len() - 1].id)
+        continue()
+    }
+}
+
+fn Firestore.find(f: Firestore, by: Tagged) -> Vec<Item> needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error } {
+    if !is_name(by.tag) { fail .Refused { why: "\"${by.tag}\" can't be the name of a tag" } }
+    let name = "tags.`${by.tag}`"
+    let filters: Vec<str> = [compare(name, "GREATER_THAN_OR_EQUAL", text_value(by.from)), compare(name, "LESS_THAN_OR_EQUAL", text_value(by.to))]
+    if by.from == by.to { filters = [compare(name, "EQUAL", text_value(by.from))] }
+    f.query(filters, if by.from == by.to { "__name__" } else { name }, std.num.min(by.limit, FIRESTORE_LIGHT_PAGE), by.is_light)?
+}
+
+fn Firestore.commit(f: Firestore, part: str, writes: Vec<Write>) needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error } {
+    let all: Vec<str> = []
+    for w in writes { all.push(f.write(part, w)) }
+    let reply = f.ask("commit", "{\"writes\":[${std.text.join(all, ",")}]}")?
+    if reply.is_ok() { return }
+    let why = text_at(field(reply.value()?, "error"), "status")
+    if why == "ALREADY_EXISTS" || why == "FAILED_PRECONDITION" || (why == "NOT_FOUND" && writes.any({ w => w is .Remove { .. } || w is .Replace { .. } }) && !reply.text.contains("database")) { fail .Clash }
+    if reply.status == 413 { fail .TooLarge { why: "Firestore doesn't take that much at once" } }
+    fail reply.refused()
+}
+
+layer Raw.InFirestore(f: Firestore): Raw needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    fn get(part: str, id: str) -> Option<Item> fails { Error } { f.get(part, id)? }
+    fn list(of: Range) -> Vec<Item> fails { Error } { f.list(of)? }
+    fn find(by: Tagged) -> Vec<Item> fails { Error } { f.find(by)? }
+    fn commit(part: str, writes: Vec<Write>) fails { Error } { f.commit(part, writes)? }
+}
+
+/// Keeps items in Firestore. It needs no other index than those that Firestore makes by itself. Leave the
+/// field `body` out of these, because nothing looks for it and it would cost with every change.
+pub layer Items.InFirestore(f: Firestore): Items needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Random } {
+    fn get(part: str, id: str) -> Option<Item> fails { Error } { provide { Raw.InFirestore(f) } { get_whole(part, id)? } }
+    fn list(of: Range) -> Vec<Item> fails { Error } { provide { Raw.InFirestore(f) } { all_whole(Raw.list(of)?, of.is_light)? } }
+    fn find(by: Tagged) -> Vec<Item> fails { Error } { provide { Raw.InFirestore(f) } { all_whole(Raw.find(by)?, by.is_light)? } }
+    fn commit(part: str, writes: Vec<Write>) fails { Error } { provide { Raw.InFirestore(f) } { commit_whole(part, writes)? } }
+}

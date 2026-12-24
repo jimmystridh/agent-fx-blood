@@ -1,0 +1,212 @@
+namespace agent.items
+
+/// A container of Cosmos DB for NoSQL. `url` is plain HTTP to a local proxy for the account's address. Without a
+/// `key`, requests are signed in with [[agent.models.Credentials]] for `https://cosmos.azure.com`, and the
+/// container has to be there already.
+pub struct Cosmos { url: str, database: str = "agents", container: str = "items", key: str = "" }
+
+const COSMOS_VERSION: str = "2020-07-15"
+
+fn two(n: i64) -> str { let s = "${100 + n}"; s[1..3].clone() }
+
+/// Like `Thu, 24 Dec 2026 15:04:05 GMT`.
+fn http_date(now_s: i64) -> str {
+    let days = now_s / 86400
+    let date = std.time.format_date(std.time.civil_from_days(days))
+    let parts = date.split("-")
+    let month = (whole_number(parts[1]) ?? 1) * 3
+    let weekday = ((days + 4) % 7).to_u64() * 3
+    let s = now_s % 86400
+    "${"SunMonTueWedThuFriSat"[weekday..weekday + 3]}, ${parts[2]} ${"JanFebMarAprMayJunJulAugSepOctNovDec"[month - 3..month]} ${parts[0]} ${two(s / 3600)}:${two(s / 60 % 60)}:${two(s % 60)} GMT"
+}
+
+fn signature(key: str, verb: str, kind: str, link: str, date: str) -> str fails { Error } {
+    let secret = std.enc.base64_decode_vec(std.bytes.of_str(key), .Standard) catch { _ => fail .Refused { why: "the key of the Cosmos DB account isn't one" } }
+    let signed = std.crypto.hmac_sha256(secret, std.bytes.of_str("${std.text.lower(verb)}\n$kind\n$link\n${std.text.lower(date)}\n\n"))
+    "type=master&ver=1.0&sig=${std.enc.base64_str(signed, .Standard)}"
+}
+
+fn Cosmos.sign_in(c: Cosmos, verb: str, kind: str, link: str, date: str) -> str needs { agent.models.Credentials } fails { Error } {
+    if !c.key.is_empty() { return signature(c.key, verb, kind, link, date)? }
+    let token = agent.models.Credentials.bearer() catch { e => fail .Unreachable { why: "Cosmos DB: ${e.why}" } }
+    "type=aad&ver=1.0&sig=${token ?? ""}"
+}
+
+/// Asks for something of the kind `kind` (`dbs`, `colls` or `docs`). `link` is what the request is about, as
+/// `dbs/NAME/colls/NAME`, and `path` where to send it. The method is `Get` or `Post`.
+pub fn Cosmos.call(c: Cosmos, method: http.Method, kind: str, link: str, path: str, body: str, headers: Vec<(str, str)>) -> Reply
+    needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error }
+{
+    let since = std.sys.Clock.now() / 1000000
+    loop (tries: u64 = 0) {
+        let date = http_date(std.sys.Clock.wall().ns / 1000000000)
+        let signed = ""
+        std.url.encode_component(mut signed, c.sign_in(if method is .Get { "get" } else { "post" }, kind, link, date)?)
+        let request = try {
+            let r = http.ClientRequest.new(method, "${c.url}/$path")
+            if !body.is_empty() { r = r.with_text_body(body).with_header("Content-Type", "application/json")? }
+            r = r.with_header("Authorization", signed)?.with_header("x-ms-date", date)?.with_header("x-ms-version", COSMOS_VERSION)?.with_header("Accept", "application/json")?
+            for (name, value) in headers { r = r.with_header(name, value)? }
+            r
+        } catch { _ => fail .Refused { why: "that can't be asked of Cosmos DB" } }
+        let reply = send(request)?
+        if reply.status != 429 && reply.status != 449 && reply.status != 503 { return reply }
+        wait_again(since, tries, reply.wait_ms)?
+        continue(tries + 1)
+    }
+}
+
+fn Cosmos.here(c: Cosmos) -> str { "dbs/${c.database}/colls/${c.container}" }
+
+fn of_part(part: str) -> (str, str) { ("x-ms-documentdb-partitionkey", "[${json(part)}]") }
+
+/// Makes the database and the container if they aren't there. `policy` is what else to say of the container,
+/// like `,"indexingPolicy":{…}`. Only an account's key may do this, so without one it only looks.
+pub fn Cosmos.set_up(c: Cosmos, policy: str) needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error } {
+    if c.key.is_empty() {
+        let there = c.call(.Get, "colls", c.here(), c.here(), "", [])?
+        if there.status == 404 { fail .Refused { why: "there is no container ${c.container} in the database ${c.database} of the Cosmos DB account, and only somebody with rights to manage it can make one" } }
+        if !there.is_ok() { fail there.refused() }
+        return
+    }
+    let database = c.call(.Post, "dbs", "", "dbs", "{\"id\":${json(c.database)}}", [])?
+    if !database.is_ok() && database.status != 409 { fail database.refused() }
+    let container = c.call(.Post, "colls", "dbs/${c.database}", "dbs/${c.database}/colls", "{\"id\":${json(c.container)},\"partitionKey\":{\"paths\":[\"/part\"],\"kind\":\"Hash\",\"version\":2}$policy}", [])?
+    if !container.is_ok() && container.status != 409 { fail container.refused() }
+}
+
+/// How sure a reader of the account is to see what was written before: `Strong`, `BoundedStaleness`,
+/// `Session`, `ConsistentPrefix` or `Eventual`.
+pub fn Cosmos.consistency(c: Cosmos) -> str needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error } {
+    let account = c.call(.Get, "", "", "", "", [])?
+    if !account.is_ok() { fail account.refused() }
+    text_at(field(account.value()?, "userConsistencyPolicy"), "defaultConsistencyLevel")
+}
+
+/// The documents that a query finds: in one part, or in all if `part` is empty. `values` are JSON, for the
+/// names in the query like `@from`.
+pub fn Cosmos.query(c: Cosmos, part: str, sql: str, values: Vec<(str, str)>, limit: u64) -> Vec<std.json.Value>
+    needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error }
+{
+    let given: Vec<str> = []
+    for (name, value) in values { given.push("{\"name\":${json(name)},\"value\":$value}") }
+    let body = "{\"query\":${json(sql)},\"parameters\":[${std.text.join(given, ",")}]}"
+    let found: Vec<std.json.Value> = []
+    let more = ""
+    loop () {
+        let headers: Vec<(str, str)> = [("x-ms-documentdb-isquery", "True"), ("Content-Type", "application/query+json"), ("x-ms-max-item-count", "${std.num.min(limit - found.len(), 1000)}")]
+        headers.push(if part.is_empty() { ("x-ms-documentdb-query-enablecrosspartition", "True") } else { of_part(part) })
+        if !more.is_empty() { headers.push(("x-ms-continuation", more.clone())) }
+        let reply = c.call(.Post, "docs", c.here(), "${c.here()}/docs", body, headers)?
+        if !reply.is_ok() { fail reply.refused() }
+        for d in list_of(field(reply.value()?, "Documents")) { if found.len() < limit { found.push(d.clone()) } }
+        // A page can be empty and still not be the last.
+        more = reply.more.clone()
+        if more.is_empty() || found.len() >= limit { return found }
+        continue()
+    }
+}
+
+fn cosmos_document(part: str, i: Item) -> str {
+    let tags: Vec<str> = []
+    for t in i.tags { tags.push("${json(t.name)}:${json(t.value)}") }
+    "{\"id\":${json(i.id)},\"part\":${json(part)},\"kind\":${json(i.kind)},\"tags\":{${std.text.join(tags, ",")}},\"size\":${i.size},\"pieces\":${json(i.pieces)},\"body\":${json(i.body)}}"
+}
+
+fn cosmos_item(d: std.json.Value) -> Item {
+    let tags: Vec<Tag> = []
+    for (name, value) in entries_of(field(d, "tags")) { tags.push(Tag { name: name.clone(), value: (value.as_str() ?? "").clone() }) }
+    Item { part: text_at(d, "part"), id: text_at(d, "id"), kind: text_at(d, "kind"), tags, body: text_at(d, "body"), size: field(d, "size").as_u64() ?? 0, etag: text_at(d, "_etag"), pieces: text_at(d, "pieces") }
+}
+
+fn cosmos_operation(part: str, w: Write) -> str {
+    let i = w.item()
+    let only_if = if i.etag.is_empty() { "" } else { ",\"ifMatch\":${json(i.etag)}" }
+    match w {
+        .Create { .. } => "{\"operationType\":\"Create\",\"resourceBody\":${cosmos_document(part, i)}}"
+        .Put { .. } => "{\"operationType\":\"Upsert\",\"resourceBody\":${cosmos_document(part, i)}}"
+        .Replace { .. } => "{\"operationType\":\"Replace\",\"id\":${json(i.id)}$only_if,\"resourceBody\":${cosmos_document(part, i)}}"
+        .Remove { .. } => "{\"operationType\":\"Delete\",\"id\":${json(i.id)}$only_if}"
+    }
+}
+
+fn Cosmos.get(c: Cosmos, part: str, id: str) -> Option<Item> needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error } {
+    let path = "${c.here()}/docs/"
+    std.url.encode_component(mut path, id)
+    let reply = c.call(.Get, "docs", "${c.here()}/docs/$id", path, "", [of_part(part)])?
+    // Without a reason, it's the item that isn't there, and not the whole container.
+    if reply.status == 404 && (reply.reason.is_empty() || reply.reason == "0") { return .None }
+    if !reply.is_ok() { fail reply.refused() }
+    .Some(cosmos_item(reply.value()?))
+}
+
+const COSMOS_LIGHT: str = "c.id, c.part, c.kind, c.tags, c.size, c.pieces, c._etag"
+
+fn Cosmos.list(c: Cosmos, of: Range) -> Vec<Item> needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error } {
+    let kinds: Vec<str> = []
+    for k in of.kinds { kinds.push(json(k)) }
+    if of.with_pieces { kinds.push(json(PIECE)) }
+    let only = if !of.kinds.is_empty() { " AND ARRAY_CONTAINS(@kinds, c.kind)" } else if of.with_pieces { "" } else { " AND c.kind != '$PIECE'" }
+    let values: Vec<(str, str)> = [("@from", json(of.from)), ("@to", json(of.to))]
+    if !of.kinds.is_empty() { values.push(("@kinds", "[${std.text.join(kinds, ",")}]")) }
+    let found: Vec<Item> = []
+    for d in c.query(of.part, "SELECT ${if of.is_light { COSMOS_LIGHT } else { "*" }} FROM c WHERE c.id >= @from AND c.id < @to$only ORDER BY c.id", values, of.limit)? { found.push(cosmos_item(d)) }
+    found
+}
+
+fn Cosmos.find(c: Cosmos, by: Tagged) -> Vec<Item> needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error } {
+    if !is_name(by.tag) { fail .Refused { why: "\"${by.tag}\" can't be the name of a tag" } }
+    let only = if by.from == by.to { "= @from" } else { ">= @from AND c.tags[\"${by.tag}\"] <= @to" }
+    let found: Vec<Item> = []
+    for d in c.query("", "SELECT ${if by.is_light { COSMOS_LIGHT } else { "*" }} FROM c WHERE c.tags[\"${by.tag}\"] $only", [("@from", json(by.from)), ("@to", json(by.to))], by.limit)? { found.push(cosmos_item(d)) }
+    found
+}
+
+fn Cosmos.commit(c: Cosmos, part: str, writes: Vec<Write>) needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error } {
+    let operations: Vec<str> = []
+    for w in writes { operations.push(cosmos_operation(part, w)) }
+    let since = std.sys.Clock.now() / 1000000
+    loop (tries: u64 = 0) {
+        let reply = c.call(.Post, "docs", c.here(), "${c.here()}/docs", "[${std.text.join(operations, ",")}]", [of_part(part), ("x-ms-cosmos-is-batch-request", "True"), ("x-ms-cosmos-batch-atomic", "True"), ("x-ms-cosmos-batch-continue-on-error", "False")])?
+        if reply.status == 413 { fail .TooLarge { why: "Cosmos DB doesn't take that much at once" } }
+        let is_busy = false
+        let results = list_of(reply.value()?)
+        for at in 0..std.num.min(results.len(), writes.len()) {
+            let status = field(results[at], "statusCode").as_u64() ?? 0
+            let is_about_old = writes[at] is .Remove { .. } || writes[at] is .Replace { .. }
+            // 424 is for those that would have worked.
+            if status == 409 || status == 412 || (status == 404 && is_about_old) { fail .Clash }
+            if status == 413 { fail .TooLarge { why: "Cosmos DB doesn't take that much at once" } }
+            if status == 429 || status == 449 || status == 503 { is_busy = true } else if status >= 400 && status != 424 { fail reply.refused() }
+        }
+        if !is_busy { if reply.is_ok() { return }; fail reply.refused() }
+        wait_again(since, tries, reply.wait_ms)?
+        continue(tries + 1)
+    }
+}
+
+/// Bodies are only read, never looked for.
+const COSMOS_INDEX: str = ",\"indexingPolicy\":{\"indexingMode\":\"consistent\",\"automatic\":true,\"includedPaths\":[{\"path\":\"/*\"}],\"excludedPaths\":[{\"path\":\"/body/?\"},{\"path\":\"/\\\"_etag\\\"/?\"}]}"
+
+/// Makes what [[Items.InCosmos]] needs, and checks that readers see what was written before.
+pub fn Cosmos.set_up_items(c: Cosmos) needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error } {
+    c.set_up(COSMOS_INDEX)?
+    let level = c.consistency()?
+    if level != "Strong" && level != "BoundedStaleness" { fail .Refused { why: "the default consistency of the Cosmos DB account is \"$level\". Set it to Strong, or to BoundedStaleness in a single region, because each server has to see what the others wrote" } }
+}
+
+layer Raw.InCosmos(c: Cosmos): Raw needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    fn get(part: str, id: str) -> Option<Item> fails { Error } { c.get(part, id)? }
+    fn list(of: Range) -> Vec<Item> fails { Error } { c.list(of)? }
+    fn find(by: Tagged) -> Vec<Item> fails { Error } { c.find(by)? }
+    fn commit(part: str, writes: Vec<Write>) fails { Error } { c.commit(part, writes)? }
+}
+
+/// Keeps items in Cosmos DB for NoSQL. The account's default consistency has to be Strong, or
+/// BoundedStaleness if it has only one region. See [[Cosmos.set_up_items]].
+pub layer Items.InCosmos(c: Cosmos): Items needs { agent.models.Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Random } {
+    fn get(part: str, id: str) -> Option<Item> fails { Error } { provide { Raw.InCosmos(c) } { get_whole(part, id)? } }
+    fn list(of: Range) -> Vec<Item> fails { Error } { provide { Raw.InCosmos(c) } { all_whole(Raw.list(of)?, of.is_light)? } }
+    fn find(by: Tagged) -> Vec<Item> fails { Error } { provide { Raw.InCosmos(c) } { all_whole(Raw.find(by)?, by.is_light)? } }
+    fn commit(part: str, writes: Vec<Write>) fails { Error } { provide { Raw.InCosmos(c) } { commit_whole(part, writes)? } }
+}

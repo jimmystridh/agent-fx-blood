@@ -1,0 +1,228 @@
+namespace agent.items
+
+/// Something to find an item by without knowing its part, like `open: "queued"`.
+@derive(std.Eq, std.Show)
+pub struct Tag { name: str, value: str }
+
+/// A text with a name. `part` says what it belongs to: only items of one part can be changed together. Both
+/// names are of letters, digits and `:_-.=`, and `size` is the length of the body.
+///
+/// `etag` says which version of the item this is. Databases make a new one with every change.
+@derive(std.Eq, std.Show)
+pub struct Item { part: str = "", id: str, kind: str = "", tags: Vec<Tag> = [], body: str = "", size: u64 = 0, etag: str = "", pieces: str = "" }
+
+pub fn Item.tag(i: Item, name: str) -> str { for t in i.tags { if t.name == name { return t.value.clone() } }; "" }
+
+/// The items of a part with names from `from` up to `to`, which isn't one of them. With `kinds`, only those of
+/// these kinds. If it `is_light`, they come without their bodies.
+@derive(std.Eq, std.Show)
+pub struct Range { part: str, from: str, to: str, kinds: Vec<str> = [], limit: u64 = std.u64.MAX, is_light: bool = false, with_pieces: bool = false }
+
+/// All items of a part whose names begin with `prefix`.
+pub fn under(part: str, prefix: str) -> Range { Range { part: part.clone(), from: prefix.clone(), to: "$prefix~" } }
+
+/// What to ask for after `last`, to go on with a list.
+pub fn after(last: str) -> str { "$last!" }
+
+/// Items of any part whose tag has a value from `from` to `to`, in no particular order.
+@derive(std.Eq, std.Show)
+pub struct Tagged { tag: str, from: str, to: str, limit: u64 = std.u64.MAX, is_light: bool = false }
+
+pub fn tagged(tag: str, value: str) -> Tagged { Tagged { tag: tag.clone(), from: value.clone(), to: value.clone() } }
+
+@derive(std.Eq, std.Show)
+pub enum Write {
+    /// Only if there is no such item.
+    Create { item: Item }
+    /// Only if the item is still the one with this `etag`.
+    Replace { item: Item }
+    /// Whatever is there.
+    Put { item: Item }
+    /// Only if the item is there, and is the one with this `etag` if it has one.
+    Remove { item: Item }
+}
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    /// Something that was to be created is there, or something that was to be changed isn't what it was.
+    /// After an error of another kind, that can be because the change was made after all.
+    Clash
+    /// The database has too much to do.
+    Busy
+    TooLarge { why: str }
+    /// It isn't known whether the database did what it was asked to.
+    Unreachable { why: str }
+    Refused { why: str }
+}
+
+/// A database of items. Whoever reads after a change sees the change.
+pub shareable service Items {
+    fn get(part: str, id: str) -> Option<Item> fails { Error }
+    /// In the order of their names.
+    fn list(of: Range) -> Vec<Item> fails { Error }
+    fn find(by: Tagged) -> Vec<Item> fails { Error }
+    /// Makes all these changes, or none of them. At most a hundred, all to items of `part`.
+    fn commit(part: str, writes: Vec<Write>) fails { Error }
+}
+
+const MOST_WRITES: u64 = 100
+const PIECE: str = "piece"
+
+/// Removes all items in the range, with what is left of bodies that were too long for one item. If
+/// something is added meanwhile, it may stay.
+pub fn sweep(of: Range) needs { Items } fails { Error } {
+    let r = of.clone()
+    r.is_light = true
+    r.with_pieces = true
+    r.limit = MOST_WRITES
+    loop () {
+        let found = Items.list(r)?
+        if found.is_empty() { return }
+        let all: Vec<Write> = []
+        for i in found { all.push(.Remove { item: Item { id: i.id.clone() } }) }
+        if !is_done(r.part, all)? { for one in all { let _ = is_done(r.part, [one.clone()])? } }
+        if found.len() < MOST_WRITES { return }
+        r.from = after(found[found.len() - 1].id)
+        continue()
+    }
+}
+
+/// False if somebody else has removed some of them already.
+fn is_done(part: str, removals: Vec<Write>) -> bool needs { Items } fails { Error } {
+    let done = try Items.commit(part, removals)
+    match done { .Ok(_) => true, .Err(.Clash) => false, .Err(e) => fail e }
+}
+
+fn is_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 400 { return false }
+    for b in std.bytes.of_str(s) {
+        let fits = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == ':' || b == '_' || b == '-' || b == '.' || b == '='
+        if !fits { return false }
+    }
+    true
+}
+
+fn Write.item(w: Write) -> Item { match w { .Create { item } => item.clone(), .Replace { item } => item.clone(), .Put { item } => item.clone(), .Remove { item } => item.clone() } }
+
+fn Write.of(w: Write, item: Item) -> Write { match w { .Create { .. } => .Create { item: item.clone() }, .Replace { .. } => .Replace { item: item.clone() }, .Put { .. } => .Put { item: item.clone() }, .Remove { .. } => .Remove { item: item.clone() } } }
+
+fn acceptable(part: str, writes: Vec<Write>) fails { Error } {
+    if writes.len() > MOST_WRITES { fail .TooLarge { why: "${writes.len()} changes are too many to make together" } }
+    if !is_name(part) { fail .Refused { why: "\"$part\" can't be the name of a part" } }
+    for w in writes {
+        let item = w.item()
+        // Only [[sweep]] names pieces.
+        if !is_name(if w is .Remove { .. } { item.id.replace("!", "") } else { item.id }) { fail .Refused { why: "\"${item.id}\" can't be the name of an item" } }
+        for t in item.tags { if !is_name(t.name) { fail .Refused { why: "\"${t.name}\" can't be the name of a tag" } } }
+        if w is .Replace { .. } && item.etag.is_empty() { fail .Refused { why: "only an item that was read can be replaced" } }
+    }
+}
+
+// ---- Bodies that are too long for one item
+
+/// Databases take one or two million bytes at a time, and a character can take six of them in JSON.
+const LARGEST_TOGETHER: u64 = 250000
+const PIECE_BYTES: u64 = 250000
+
+fn weight(writes: Vec<Write>) -> u64 { let all: u64 = 0; for w in writes { if !(w is .Remove { .. }) { all += w.item().body.len() } }; all }
+
+fn cut(body: str, at_most: u64) -> Vec<str> {
+    let all: Vec<str> = []
+    let from: u64 = 0
+    while from < body.len() {
+        let to = body.floor_char_boundary(std.num.min(from + at_most, body.len()))
+        all.push(body[from..to].clone())
+        from = to
+    }
+    all
+}
+
+fn piece_id(id: str, mark: str, n: u64) -> str { let four = "${10000 + n}"; "$id!$mark:${four[1..5]}" }
+
+/// The same changes, with the longest bodies moved out to pieces until the rest fits into one request.
+fn in_pieces(writes: Vec<Write>, mark: str) -> (Vec<Write>, Vec<Item>) {
+    let left = writes.clone()
+    let pieces: Vec<Item> = []
+    while weight(left) > LARGEST_TOGETHER {
+        let longest: u64 = 0
+        for i in 0..left.len() { if !(left[i] is .Remove { .. }) && left[i].item().body.len() > left[longest].item().body.len() { longest = i } }
+        let item = left[longest].item()
+        let parts = cut(item.body, PIECE_BYTES)
+        for n in 0..parts.len() { pieces.push(Item { id: piece_id(item.id, mark, n), kind: PIECE, body: parts[n].clone(), size: parts[n].len() }) }
+        item.body = ""
+        item.pieces = mark.clone()
+        left[longest] = left[longest].of(item)
+    }
+    (left, pieces)
+}
+
+/// A database as it is: what it's given has to fit into one request.
+shareable service Raw {
+    fn get(part: str, id: str) -> Option<Item> fails { Error }
+    fn list(of: Range) -> Vec<Item> fails { Error }
+    fn find(by: Tagged) -> Vec<Item> fails { Error }
+    fn commit(part: str, writes: Vec<Write>) fails { Error }
+}
+
+fn commit_whole(part: str, writes: Vec<Write>) needs { Raw, std.sys.Random } fails { Error } {
+    acceptable(part, writes)?
+    if writes.is_empty() { return }
+    let old: Vec<(str, str)> = []
+    let sized: Vec<Write> = []
+    for w in writes {
+        let item = w.item()
+        if !item.pieces.is_empty() { old.push((item.id.clone(), item.pieces.clone())) }
+        item.pieces = ""
+        item.size = item.body.len()
+        sized.push(w.of(item))
+    }
+    let (ready, pieces) = in_pieces(sized, new_mark()?)
+    for p in pieces { Raw.commit(part, [.Put { item: p.clone() }])? }
+    try { Raw.commit(part, ready)? } catch {
+        Error.Clash => {
+            // Nothing refers to them, unless an earlier try was made after all, and that had its own.
+            for p in pieces { let _: Option<()> = try Raw.commit(part, [.Remove { item: p.clone() }]) }
+            fail .Clash
+        }
+        e => fail e
+    }
+    for (id, mark) in old { forget_pieces(part, id, mark) }
+}
+
+fn forget_pieces(part: str, id: str, mark: str) needs { Raw } {
+    loop (n: u64 = 0) {
+        let gone: Option<()> = try Raw.commit(part, [.Remove { item: Item { id: piece_id(id, mark, n) } }])
+        if gone.is_none() { return }
+        continue(n + 1)
+    }
+}
+
+fn new_mark() -> str needs { std.sys.Random } fails { Error } {
+    let bytes = std.sys.Random.bytes(8) catch { _ => fail Error.Refused { why: "there is no randomness" } }
+    std.enc.hex_str(bytes)
+}
+
+/// The item with its whole body.
+fn whole(item: Item) -> Item needs { Raw } fails { Error } {
+    if item.pieces.is_empty() { return item.clone() }
+    let all = item.clone()
+    let r = under(item.part, "${item.id}!${item.pieces}:")
+    r.with_pieces = true
+    let body = ""
+    for p in Raw.list(r)? { body.push(p.body) }
+    // Somebody has replaced it since it was read.
+    if body.len() != item.size { fail .Clash }
+    all.body = body
+    all
+}
+
+fn all_whole(items: Vec<Item>, is_light: bool) -> Vec<Item> needs { Raw } fails { Error } {
+    if is_light { return items.clone() }
+    let all: Vec<Item> = []
+    for i in items { all.push(whole(i)?) }
+    all
+}
+
+fn get_whole(part: str, id: str) -> Option<Item> needs { Raw } fails { Error } { if Raw.get(part, id)? is .Some(i) { .Some(whole(i)?) } else { .None } }
+
+fn is_wanted(r: Range, kind: str) -> bool { if kind == PIECE { r.with_pieces } else { r.kinds.is_empty() || r.kinds.contains(kind) } }

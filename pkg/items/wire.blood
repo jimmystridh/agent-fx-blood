@@ -1,0 +1,59 @@
+namespace agent.items
+
+// What both databases have in common: JSON over HTTP, through a local proxy that does the encryption.
+
+const LONGEST_CALL_MS: u64 = 30000
+const LARGEST_ANSWER: u64 = 64000000
+/// How long to go on when the database says that it has too much to do.
+const PATIENCE_MS: u64 = 5000
+
+struct Reply { status: u16, text: str, more: str = "", reason: str = "", wait_ms: u64 = 0 }
+
+fn Reply.is_ok(r: Reply) -> bool { r.status >= 200 && r.status < 300 }
+
+fn Reply.value(r: Reply) -> std.json.Value fails { Error } { std.json.Value.parse(r.text) catch { _ => fail .Refused { why: "the database's answer isn't JSON" } } }
+
+fn Reply.refused(r: Reply) -> Error { .Refused { why: "the database answered ${r.status}: ${r.text[0..r.text.floor_char_boundary(std.num.min(r.text.len(), 400))]}" } }
+
+fn send(request: http.ClientRequest) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error } {
+    provide { http.TlsNone } {
+        try {
+            let limits = http.ClientTimeout { connect_ms: 5000, headers_ms: LONGEST_CALL_MS, idle_ms: LONGEST_CALL_MS, total_ms: LONGEST_CALL_MS }
+            let s = http.HttpStream.open(request.clone().with_timeout(limits).with_max_response_bytes(LARGEST_ANSWER), http.StreamConfig { allow_http: true, allow_private_ips: true })?
+            defer http.HttpStream.close(move s)
+            let text = s.read_all_text()?
+            let wait = if whole_number(s.header("x-ms-retry-after-ms") ?? "") is .Some(ms) { ms } else { (whole_number(s.header("retry-after") ?? "") ?? 0) * 1000 }
+            Reply { status: s.status(), text, more: s.header("x-ms-continuation") ?? "", reason: s.header("x-ms-substatus") ?? "", wait_ms: wait }
+        } catch {
+            e => fail .Unreachable { why: "the database can't be reached: ${e.describe()}" }
+        }
+    }
+}
+
+fn whole_number(s: str) -> Option<u64> { let n: Option<u64> = try std.num.parse_u64(s); n }
+
+/// Waits before trying again, longer each time, or fails if that has gone on for too long.
+fn wait_again(since_ms: u64, tries: u64, asked_ms: u64) needs { std.sys.Clock } fails { Error } {
+    let wait = std.num.max(asked_ms, std.num.min(50 << std.num.min(tries, 5), 1000))
+    if std.sys.Clock.now() / 1000000 + wait > since_ms + PATIENCE_MS { fail .Busy }
+    std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
+}
+
+fn json(s: str) -> str { std.json.encode(s) }
+
+fn field(v: std.json.Value, name: str) -> std.json.Value { if v.get_view(name) is .Some(x) { x.to_owned() } else { std.json.Value.Null } }
+
+fn text_at(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+fn list_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let all: Vec<std.json.Value> = []
+    if v.is_array() { for i in 0..v.len() { if v.at_view(i) is .Some(x) { all.push(x.to_owned()) } } }
+    all
+}
+
+/// The names and values of an object.
+fn entries_of(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let all: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { all.push((keys[i].clone(), values[i].clone())) } }
+    all
+}

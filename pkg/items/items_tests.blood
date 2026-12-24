@@ -1,0 +1,149 @@
+namespace agent.items
+
+fn made(id: str, kind: str, body: str) -> Item { Item { id: id.clone(), kind: kind.clone(), body: body.clone() } }
+
+fn said(r: Result<(), Error>) -> str { match r { .Ok(_) => "done", .Err(e) => "$e" } }
+
+fn brief(all: Vec<Item>) -> str {
+    let lines: Vec<str> = []
+    for i in all { lines.push("${i.part}/${i.id} ${i.kind} ${i.size} ${std.enc.hex_str(std.hash.blake3(std.bytes.of_str(i.body)))[0..8]} ${i.tag("open")}") }
+    std.text.join(lines, "\n")
+}
+
+/// What a database says to a number of changes and questions. All of them have to say the same.
+fn tried(part: str) -> Vec<str> needs { Items } fails { Error } {
+    let all: Vec<str> = []
+    let long = ""
+    for i in 0..60000 { long.push("åäö \"$i\"\n") }
+    let queued = made("s:1:r:1", "run", "{\"a\":\"é\"}")
+    queued.tags = [Tag { name: "open", value: "queued-$part" }, Tag { name: "day", value: "$part-2026-12-24" }]
+    all.push(said(try Items.commit(part, [.Create { item: made("s:1", "session", "") }, .Create { item: queued }])))
+    all.push(said(try Items.commit(part, [.Create { item: made("s:2", "session", "") }, .Create { item: made("s:1", "session", "other") }])))
+    all.push("nothing: ${Items.get(part, "s:2")?.is_none()}")
+    let run = Items.get(part, "s:1:r:1")? ?? made("", "", "")
+    all.push(brief([run.clone()]))
+    let next = run.clone()
+    next.body = "running"
+    next.tags = [Tag { name: "open", value: "running-$part" }, Tag { name: "day", value: "$part-2026-12-24" }]
+    all.push(said(try Items.commit(part, [.Replace { item: next.clone() }, .Put { item: made("s:1:e:001", "event", "one") }])))
+    // Somebody has changed it since.
+    all.push(said(try Items.commit(part, [.Put { item: made("s:1:e:002", "event", "two") }, .Replace { item: next }])))
+    all.push(said(try Items.commit(part, [.Remove { item: run.clone() }])))
+    all.push(said(try Items.commit(part, [.Remove { item: made("s:9", "", "") }])))
+    all.push(said(try Items.commit(part, [.Replace { item: { let gone = run.clone(); gone.id = "s:9"; gone } }])))
+    all.push(brief(Items.find(tagged("open", "queued-$part"))?))
+    all.push(brief(Items.find(tagged("open", "running-$part"))?))
+    all.push(brief(Items.find(Tagged { tag: "day", from: "$part-2026-12-01", to: "$part-2026-12-31", is_light: true })?))
+    // Longer than either database takes in one item.
+    all.push(said(try Items.commit(part, [.Create { item: made("s:1:e:003", "event", long) }, .Create { item: made("s:1:f:x", "file", long) }, .Create { item: made("s:1:e:004", "event", "four") }])))
+    all.push(said(try Items.commit(part, [.Create { item: made("s:1:e:003", "event", long) }])))
+    all.push(brief(Items.list(under(part, "s:1:"))?))
+    all.push(brief(Items.list(Range { part: part.clone(), from: "s:1:e:002", to: "s:1:e:~", kinds: ["event"], is_light: true })?))
+    all.push(brief(Items.list(Range { part: part.clone(), from: after("s:1:e:001"), to: "s:1:~", kinds: ["file", "event"], limit: 2 })?))
+    let file = Items.get(part, "s:1:f:x")? ?? made("", "", "")
+    all.push("whole: ${file.body == long}")
+    file.body = "short now"
+    all.push(said(try Items.commit(part, [.Replace { item: file }])))
+    let pieces = under(part, "s:1:f:x!")
+    pieces.with_pieces = true
+    all.push("pieces left: ${Items.list(pieces)?.len()}")
+    all.push(said(try Items.commit(part, [.Put { item: made("a b", "x", "") }])))
+    let many: Vec<Write> = []
+    for i in 0..100 { many.push(.Put { item: made("n:${1000 + i}", "n", "$i") }) }
+    all.push(said(try Items.commit(part, many)))
+    many.push(.Put { item: made("n:1", "n", "") })
+    all.push(said(try Items.commit(part, many)))
+    for i in 0..30 { Items.commit(part, [.Put { item: made("n:${2000 + i}", "n", "$i") }])? }
+    let listed = Items.list(under(part, "n:"))?
+    all.push("${listed.len()} from ${listed[0].id} to ${listed[listed.len() - 1].id}")
+    all.push("other part: ${Items.list(under("$part.", ""))?.len()}")
+    sweep(under(part, "s:1:"))?
+    sweep(under(part, "n:"))?
+    let left = Range { part: part.clone(), from: "0", to: "~", with_pieces: true }
+    all.push(brief(Items.list(left)?))
+    sweep(left)?
+    all
+}
+
+fn expected() -> Vec<str> fails { Error } { provide { Items.InMemory } { tried("p-1")? } }
+
+/// The same, with what went wrong as the last line.
+fn told(part: str) -> Vec<str> needs { Items } {
+    let all = try tried(part)
+    match all { .Ok(lines) => lines.clone(), .Err(e) => ["$e"] }
+}
+
+/// A new part each time, because the databases stay as they are between tests.
+fn fresh_part() -> str needs { std.sys.Random } fails { Error } { "p-${new_mark()?}" }
+
+fn as_first(all: Vec<str>, part: str) -> Vec<str> { let same: Vec<str> = []; for a in all { same.push(a.replace(part, "p-1")) }; same }
+
+test "items in memory are changed together or not at all" {
+    let all = expected()?
+    assert all[0] == "done"
+    assert all[1] == "Error.Clash"
+    assert all[2] == "nothing: true"
+    assert all[5] == "Error.Clash"
+    assert all[6] == "Error.Clash"
+    assert all[9] == ""
+    assert all[17] == "whole: true"
+    assert all[19] == "pieces left: 0"
+    assert all[22].starts_with("Error.TooLarge")
+    assert all[23] == "130 from n:1000 to n:2029"
+    assert all[25].starts_with("p-1/s:1 session")
+}
+
+/// The databases' own emulators, or nothing if they aren't running.
+fn emulator(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+/// Everybody who has the emulator has this key.
+const EMULATOR_KEY: str = "C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw=="
+
+test "Cosmos DB does with items what memory does" {
+    provide { std.sys.Host, http.LiteralLookup, agent.models.Credentials.AddedByProxy } {
+        let url = emulator("COSMOS_URL")
+        if url.is_empty() { return }
+        let c = Cosmos { url, database: "tests", container: "items", key: EMULATOR_KEY }
+        for _ in 0..2 { assert said(try c.set_up_items()) == "done" }
+        let part = fresh_part()?
+        let all = provide { Items.InCosmos(c) } { told(part) }
+        let same = as_first(all, part)
+        let wanted = expected()?
+        for i in 0..same.len() { assert "$i: ${same[i]}" == "$i: ${wanted[i]}" }
+        assert same.len() == wanted.len()
+        // A container that isn't there is something else than an item that isn't there.
+        let wrong = Cosmos { url: c.url.clone(), database: "tests", container: "nowhere", key: EMULATOR_KEY }
+        let nothing = provide { Items.InCosmos(wrong) } { try Items.commit(part, [.Create { item: made("a", "b", "c") }]) }
+        assert !(nothing is .Ok(_)) && !(nothing is .Err(.Clash))
+        let refused = try Cosmos { url: c.url.clone(), database: "tests", container: "nowhere", key: "" }.set_up_items()
+        assert refused is .Err(.Refused { .. })
+    }
+}
+
+test "Firestore does with items what memory does" {
+    provide { std.sys.Host, http.LiteralLookup, agent.models.Credentials.Fixed("owner") } {
+        let url = emulator("FIRESTORE_URL")
+        if url.is_empty() { return }
+        let part = fresh_part()?
+        let all = provide { Items.InFirestore(Firestore { url, project: "demo", collection: "items_tests" }) } { told(part) }
+        let same = as_first(all, part)
+        let wanted = expected()?
+        for i in 0..same.len() { assert "$i: ${same[i]}" == "$i: ${wanted[i]}" }
+        assert same.len() == wanted.len()
+    }
+}
+
+test "a request to Cosmos DB is signed as Microsoft describes it" {
+    // The example in the documentation of access control in the REST API.
+    let key = "dsZQi3KtZmCv1ljt3VNWNm7sQUF1y5rJfC6kv5JiwvW0EndXdDku/dkKBp8/ufDToSxLzR4y+O/0H/t4bQtVNw=="
+    assert signature(key, "GET", "dbs", "dbs/ToDoList", "Thu, 27 Apr 2017 00:51:12 GMT")? == "type=master&ver=1.0&sig=c09PEVJrgp2uQRkr934kFbTqhByc7TVr3OHyqlu+c+c="
+    assert http_date(1493254272) == "Thu, 27 Apr 2017 00:51:12 GMT"
+    assert http_date(1798124645) == "Thu, 24 Dec 2026 15:04:05 GMT"
+}
+
+test "texts are cut between letters" {
+    let pieces = cut("aåäöb", 3)
+    assert std.text.join(pieces, "") == "aåäöb"
+    assert pieces.len() == 3
+    for p in pieces { assert p.len() <= 3 }
+}

@@ -1,0 +1,11 @@
+/// Texts that are kept under names in a document database: Cosmos DB or Firestore. What belongs together is
+/// changed together, or not at all.
+Package {
+    name: "agent.items"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "agent.models", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

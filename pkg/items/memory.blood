@@ -1,0 +1,60 @@
+namespace agent.items
+
+struct Shelf { all: Vec<Item> = [], changes: u64 = 0 }
+
+fn Shelf.at(s: Shelf, part: str, id: str) -> Option<u64> { s.all.find_index({ i => i.part == part && i.id == id }) }
+
+fn Shelf.fits(s: Shelf, part: str, w: Write) -> bool {
+    let at = s.at(part, w.item().id)
+    match w {
+        .Create { .. } => at.is_none()
+        .Put { .. } => true
+        .Replace { item } => if at is .Some(i) { s.all[i].etag == item.etag } else { false }
+        .Remove { item } => if at is .Some(i) { item.etag.is_empty() || s.all[i].etag == item.etag } else { false }
+    }
+}
+
+fn Shelf.make(mut s: Shelf, part: str, writes: Vec<Write>) -> bool {
+    for w in writes { if !s.fits(part, w) { return false } }
+    for w in writes {
+        let item = w.item()
+        if s.at(part, item.id) is .Some(i) { let _: Option<Item> = try s.all.remove(i) }
+        if w is .Remove { .. } { continue }
+        s.changes += 1
+        item.part = part.clone()
+        item.size = item.body.len()
+        item.etag = "${s.changes}"
+        s.all.push(item)
+    }
+    s.all.sort_by({ (a: Item, b: Item) -> Ordering => if a.part == b.part { a.id.cmp(b.id) } else { a.part.cmp(b.part) } })
+    true
+}
+
+fn light(i: Item, is_light: bool) -> Item { let l = i.clone(); if is_light { l.body = "" }; l }
+
+/// Keeps items as long as the program runs, for tests and for trying things out.
+pub layer Items.InMemory: Items {
+    let shelf: std.sync.Shared<std.sync.Mutex<Shelf>> = std.sync.Shared.new_mutex(Shelf {})
+
+    fn get(part: str, id: str) -> Option<Item> fails { Error } {
+        std.sync.Shared.with_mutex(shelf, { s => if s.at(part, id) is .Some(i) { Option<Item>.Some(s.all[i].clone()) } else { Option<Item>.None } })
+    }
+    fn list(of: Range) -> Vec<Item> fails { Error } {
+        std.sync.Shared.with_mutex(shelf, { s =>
+            let found: Vec<Item> = []
+            for i in s.all { if found.len() < of.limit && i.part == of.part && i.id >= of.from && i.id < of.to && is_wanted(of, i.kind) { found.push(light(i, of.is_light)) } }
+            found
+        })
+    }
+    fn find(by: Tagged) -> Vec<Item> fails { Error } {
+        std.sync.Shared.with_mutex(shelf, { s =>
+            let found: Vec<Item> = []
+            for i in s.all { for t in i.tags { if found.len() < by.limit && t.name == by.tag && t.value >= by.from && t.value <= by.to { found.push(light(i, by.is_light)) } } }
+            found
+        })
+    }
+    fn commit(part: str, writes: Vec<Write>) fails { Error } {
+        acceptable(part, writes)?
+        if !std.sync.Shared.with_mutex(shelf, { mut s => s.make(part, writes) }) { fail .Clash }
+    }
+}
