@@ -179,7 +179,7 @@ fn ranked(records: Vec<Record>, q: Query) -> Vec<Found> {
     let close: Vec<Found> = []
     let worded: Vec<Found> = []
     for r in records {
-        if !q.vector.is_empty() && !r.vector.is_empty() {
+        if !q.vector.is_empty() && r.vector.len() == q.vector.len() {
             let score = closeness(r.vector.view_of(), q.vector.view_of())
             if score >= q.least_score { close.push(Found { record: r.clone(), score }) }
         }

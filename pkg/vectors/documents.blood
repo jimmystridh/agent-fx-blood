@@ -38,6 +38,15 @@ fn in_groups(sizes: Vec<u64>) -> Vec<(u64, u64)> {
 /// How many of the nearest records to rank, and of those with the most words.
 fn enough(q: Query) -> u64 { std.num.max(q.top + q.skip, 200) }
 
+/// The IDs with the highest numbers, without those that are in `near`.
+fn most_first(counted: Vec<(u64, str)>, most: u64, near: Vec<Record>) -> Vec<str> {
+    let all = counted.clone()
+    all.sort_by({ a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { std.text.cmp(a.1, b.1) } })
+    let ids: Vec<str> = []
+    for (_, id) in all.slice(0, std.num.min(most, all.len())) { if !near.any({ r => r.id == id }) { ids.push(id.clone()) } }
+    ids
+}
+
 fn json(s: str) -> str { std.json.encode(s) }
 
 fn text_in(d: std.json.Value, name: str) -> str { if d.get_view(name) is .Some(v) { (v.as_str() ?? "").clone() } else { "" } }

@@ -89,6 +89,31 @@ fn tried() -> Vec<str> needs { agent.vectors.Vectors } fails { agent.vectors.Vec
     agent.vectors.Vectors.drop("houses")?
     out.push("${agent.vectors.Vectors.collections()?} ${agent.vectors.Vectors.list("houses", .None, [], 5, 0)?.len()}")
     agent.vectors.Vectors.drop("others")?
+    out.push("${in_a_crowd()?}")
+    out
+}
+
+/// What only few of many records fit, and none of them is near.
+fn in_a_crowd() -> Vec<str> needs { agent.vectors.Vectors } fails { agent.vectors.VectorError } {
+    let all: Vec<agent.vectors.Record> = []
+    for i in 0..330 {
+        let vector: Vec<f64> = [std.f64.cos(i.to_f64() * 0.004), std.f64.sin(i.to_f64() * 0.004)]
+        for _ in 2..16 { vector.push(0.0) }
+        all.push(agent.vectors.Record { id: "c${1000 + i}", text: "everywhere word${i % 60}", fields: "{\"far\":${i % 300 > 24 && i > 300}}", vector })
+    }
+    for i in 0..4 { agent.vectors.Vectors.put("crowd", all.slice(i * 90, std.num.min(i * 90 + 90, all.len())))? }
+    let far: agent.vectors.Filter = .Is { field: "far", value: value("true") }
+    let forty = "everywhere"
+    for i in 5..45 { forty.push(" word$i") }
+    let out: Vec<str> = []
+    for q in [
+        agent.vectors.Query { vector: all[0].vector.clone(), filter: .Some(far.clone()), top: 10 }
+        agent.vectors.Query { words: "everywhere word7", top: 9 }
+        agent.vectors.Query { words: "everywhere word27", filter: .Some(far.clone()), top: 9 }
+        agent.vectors.Query { words: forty, top: 12 }
+        agent.vectors.Query { words: "word7", vector: [1.0, 0.0], top: 9 }
+    ] { out.push("${found_ids(agent.vectors.Vectors.search("crowd", q)?)}") }
+    agent.vectors.Vectors.drop("crowd")?
     out
 }
 
@@ -98,7 +123,9 @@ test "records are found by their fields, their meaning and their words" {
         assert out[0] == "[r100, r107, r114, r121, r128, r135, r142, r149]"
         assert out[1] == "[]" && out[2] == "[r104, r111, r118, r125, r132, r139, r146, r153]"
         assert out[5] == "[]" && out[12] == "[]" && out[15] == "[]" && out[21] == "[]"
-        assert out[out.len() - 1] == "[others] 0"
+        assert out[out.len() - 2] == "[others] 0"
+        let crowd = in_a_crowd()?
+        assert crowd[0] == "[c1325, c1326, c1327, c1328, c1329]" && crowd[1].starts_with("[c1007, c1067, c1127, c1187, c1247, c1307, c1000,")
     }
 }
 
@@ -148,6 +175,12 @@ test "Cosmos DB finds the same as memory does" {
         provide { agent.vectors.Vectors.InCosmos(at, 16) } {
             let got = tried()?
             for i in 0..expected.len() { assert "$i ${got[i]}" == "$i ${expected[i]}" }
+        }
+        provide { agent.items.Wire.Unsorted } {
+            provide { agent.vectors.Vectors.InCosmos(at, 16) } {
+                let got = tried()?
+                for i in 0..expected.len() { assert "$i ${got[i]}" == "$i ${expected[i]}" }
+            }
         }
     }
 }

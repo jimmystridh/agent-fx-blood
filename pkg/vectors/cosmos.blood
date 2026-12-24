@@ -1,8 +1,8 @@
 namespace agent.vectors
 
-/// Makes the container for [[Vectors.InCosmos]], in an account whose features include vector search for NoSQL. All
-/// its vectors have `length` numbers. `index` is `diskANN`, `quantizedFlat` or `flat`. Without a key, it only looks
-/// whether the container is there.
+/// Makes the container for [[Vectors.InCosmos]]. All its vectors have `length` numbers. `index` is `diskANN`, `quantizedFlat` or `flat`. Without a key, it only looks
+/// whether the container is there. Set `at.throughput` for more than a few hundred records: an account that isn't
+/// serverless gives 400 request units a second by default.
 pub fn set_up_cosmos(at: agent.items.Cosmos, length: u64, index: str) needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
     let vectors = "\"vectorEmbeddingPolicy\":{\"vectorEmbeddings\":[{\"path\":\"/vector\",\"dataType\":\"float32\",\"distanceFunction\":\"cosine\",\"dimensions\":$length}]}"
     let indexes = "\"indexingPolicy\":{\"indexingMode\":\"consistent\",\"automatic\":true,\"includedPaths\":[{\"path\":\"/*\"}],\"excludedPaths\":[{\"path\":\"/vector/*\"},{\"path\":\"/text/?\"},{\"path\":\"/\\\"_etag\\\"/?\"}],\"vectorIndexes\":[{\"path\":\"/vector\",\"type\":${json(index)}}]}"
@@ -10,7 +10,9 @@ pub fn set_up_cosmos(at: agent.items.Cosmos, length: u64, index: str) needs { ag
 }
 
 /// Keeps the records in Cosmos DB for NoSQL, in a container that [[set_up_cosmos]] made for vectors of `length`
-/// numbers. Up to a hundred records at a time are kept together, or none of them.
+/// numbers. Up to a hundred records at a time are kept together, or none of them. Cosmos DB keeps whole numbers in
+/// `fields` exactly up to 2 to the power of 53. Unless the account's consistency is Strong, or BoundedStaleness in one
+/// region, a search right after a change may not show it yet.
 pub layer Vectors.InCosmos(at: agent.items.Cosmos, length: u64): Vectors needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } {
     fn put(collection: str, records: Vec<Record>) fails { VectorError } {
         check(records, length)?
@@ -23,13 +25,16 @@ pub layer Vectors.InCosmos(at: agent.items.Cosmos, length: u64): Vectors needs {
             sizes.push(change.len())
             changes.push(change)
         }
+        // Filling a collection can take all that the container may do for a while.
+        let patient = at.clone()
+        patient.patience_ms = std.num.max(at.patience_ms, 60000)
         try {
-            at.change(NAMES, ["{\"operationType\":\"Upsert\",\"resourceBody\":{\"id\":\"${hashed(collection)}\",\"part\":\"$NAMES\",\"name\":${json(collection)}}}"])?
-            for (from, to) in in_groups(sizes) { at.change(part, changes.slice(from, to))? }
+            patient.change(NAMES, ["{\"operationType\":\"Upsert\",\"resourceBody\":{\"id\":\"${hashed(collection)}\",\"part\":\"$NAMES\",\"name\":${json(collection)}}}"])?
+            for (from, to) in in_groups(sizes) { patient.change(part, changes.slice(from, to))? }
         } catch { e => fail not_there(e) }
     }
     fn get(collection: str, ids: Vec<str>) -> Vec<Record> fails { VectorError } {
-        those(records_in_cosmos(at, collection, "SELECT * FROM c WHERE ARRAY_CONTAINS(@ids, c.name)", [("@ids", std.json.encode(ids))], ids.len())?, ids)
+        those(named_in_cosmos(at, collection, ids)?, ids)
     }
     fn list(collection: str, filter: Option<Filter>, order: Vec<Order>, top: u64, skip: u64) -> Vec<Record> fails { VectorError } {
         let asked = CosmosAsked {}
@@ -37,7 +42,7 @@ pub layer Vectors.InCosmos(at: agent.items.Cosmos, length: u64): Vectors needs {
         let all = records_in_cosmos(at, collection, "SELECT c.name, c.fields FROM c WHERE ${asked.fits(filter)}", asked.values, std.u64.MAX)?
         let ids: Vec<str> = []
         for r in page(all, order, top, skip) { ids.push(r.id.clone()) }
-        those(records_in_cosmos(at, collection, "SELECT * FROM c WHERE ARRAY_CONTAINS(@ids, c.name)", [("@ids", std.json.encode(ids))], ids.len())?, ids)
+        those(named_in_cosmos(at, collection, ids)?, ids)
     }
     fn remove(collection: str, ids: Vec<str>) -> u64 fails { VectorError } {
         let there = records_in_cosmos(at, collection, "SELECT c.name, c.fields FROM c WHERE ARRAY_CONTAINS(@ids, c.name)", [("@ids", std.json.encode(ids))], ids.len())?
@@ -48,26 +53,28 @@ pub layer Vectors.InCosmos(at: agent.items.Cosmos, length: u64): Vectors needs {
         let near: Vec<Record> = []
         // Nothing in the container has the length of another vector.
         if query.vector.len() == length {
-            let asked = CosmosAsked { values: [("@vector", std.json.encode(query.vector))] }
-            near = records_in_cosmos(at, collection, "SELECT TOP ${enough(query)} * FROM c WHERE IS_DEFINED(c.vector) AND ${asked.fits(query.filter)} ORDER BY VectorDistance(c.vector, @vector)", asked.values, enough(query))?
+            near = nearest_in_cosmos(at, collection, query)?
         }
         let words = words_in(query.words)
         if !words.is_empty() {
             let asked = CosmosAsked { values: [("@words", std.json.encode(words))] }
-            let some = "SELECT c.name, (SELECT VALUE COUNT(1) FROM w IN c.words WHERE ARRAY_CONTAINS(@words, w)) AS there FROM c WHERE EXISTS(SELECT VALUE w FROM w IN c.words WHERE ARRAY_CONTAINS(@words, w)) AND ${asked.fits(query.filter)}"
+            let some = "SELECT c.name, ARRAY_LENGTH(SetIntersect(c.words, @words)) AS there FROM c WHERE EXISTS(SELECT VALUE w FROM w IN c.words WHERE ARRAY_CONTAINS(@words, w)) AND ${asked.fits(query.filter)}"
             let worded = (at.query(part_of(collection), some, asked.values, std.u64.MAX) catch { e => fail not_there(e) }).clone()
-            let ids = with_most_words(worded, enough(query), near)
-            for r in records_in_cosmos(at, collection, "SELECT * FROM c WHERE ARRAY_CONTAINS(@ids, c.name)", [("@ids", std.json.encode(ids))], ids.len())? { near.push(r.clone()) }
+            let counted: Vec<(u64, str)> = []
+            for d in worded { counted.push((count_in(d, "there"), text_in(d, "name"))) }
+            let ids = most_first(counted, enough(query), near)
+            for r in named_in_cosmos(at, collection, ids)? { near.push(r.clone()) }
         }
         ranked(near, query)
     }
     fn collections() -> Vec<str> fails { VectorError } {
         try {
             let names: Vec<str> = []
-            for d in at.query(NAMES, "SELECT c.name FROM c ORDER BY c.name", [], std.u64.MAX)? {
+            for d in at.query(NAMES, "SELECT c.name FROM c", [], std.u64.MAX)? {
                 let name = text_in(d, "name")
-                if !at.query(part_of(name), "SELECT TOP 1 c.id FROM c", [], 1)?.is_empty() { names.push(name) }
+                if !at.query(part_of(name), "SELECT c.id FROM c", [], 1)?.is_empty() { names.push(name) }
             }
+            names.sort()
             names
         } catch { e => fail not_there(e) }
     }
@@ -76,14 +83,28 @@ pub layer Vectors.InCosmos(at: agent.items.Cosmos, length: u64): Vectors needs {
     }
 }
 
-/// The IDs of those `worded` that have the most words, without those that are in `near`.
-fn with_most_words(worded: Vec<std.json.Value>, most: u64, near: Vec<Record>) -> Vec<str> {
-    let all: Vec<(u64, str)> = []
-    for d in worded { all.push((count_in(d, "there"), text_in(d, "name"))) }
-    all.sort_by({ a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { std.text.cmp(a.1, b.1) } })
-    let ids: Vec<str> = []
-    for (_, id) in all.slice(0, std.num.min(most, all.len())) { if !near.any({ r => r.id == id }) { ids.push(id.clone()) } }
-    ids
+fn named_in_cosmos(at: agent.items.Cosmos, collection: str, ids: Vec<str>) -> Vec<Record> needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+    records_in_cosmos(at, collection, "SELECT * FROM c WHERE ARRAY_CONTAINS(@ids, c.name)", [("@ids", std.json.encode(ids))], ids.len())?
+}
+
+fn nearest_in_cosmos(at: agent.items.Cosmos, collection: str, query: Query) -> Vec<Record> needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+    let asked = CosmosAsked { values: [("@vector", std.json.encode(query.vector))] }
+    let those_that_fit = "FROM c WHERE IS_DEFINED(c.vector) AND ${asked.fits(query.filter)}"
+    let sorted = try at.query(part_of(collection), "SELECT TOP ${enough(query)} * $those_that_fit ORDER BY VectorDistance(c.vector, @vector)", asked.values, enough(query))
+    match sorted {
+        .Ok(all) => cosmos_records(all)
+        // Without its SDK, Cosmos DB may refuse to sort. Then it says how near each one is, which takes longer.
+        .Err(.Refused { .. }) => {
+            let all = at.query(part_of(collection), "SELECT c.name, VectorDistance(c.vector, @vector) AS near $those_that_fit", asked.values, std.u64.MAX) catch { e => fail not_there(e) }
+            let near: Vec<(f64, str)> = []
+            for d in all { near.push((if d.get_view("near") is .Some(n) { n.as_f64() ?? -2.0 } else { -2.0 }, text_in(d, "name"))) }
+            near.sort_by({ a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { std.text.cmp(a.1, b.1) } })
+            let ids: Vec<str> = []
+            for (_, id) in near.slice(0, std.num.min(enough(query), near.len())) { ids.push(id.clone()) }
+            named_in_cosmos(at, collection, ids)?
+        }
+        .Err(e) => { fail not_there(e.clone()) }
+    }
 }
 
 fn remove_from_cosmos(at: agent.items.Cosmos, collection: str, records: Vec<Record>) needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
@@ -103,9 +124,13 @@ fn cosmos_record(part: str, r: Record) -> str {
 }
 
 fn records_in_cosmos(at: agent.items.Cosmos, collection: str, sql: str, values: Vec<(str, str)>, most: u64) -> Vec<Record> needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+    if most == 0 { return [] }
+    cosmos_records(at.query(part_of(collection), sql, values, most) catch { e => fail not_there(e) })
+}
+
+fn cosmos_records(found: Vec<std.json.Value>) -> Vec<Record> {
     let all: Vec<Record> = []
-    if most == 0 { return all }
-    for d in at.query(part_of(collection), sql, values, most) catch { e => fail not_there(e) } {
+    for d in found {
         let vector: Vec<f64> = if d.get_view("vector") is .Some(v) { std.json.decode<Vec<f64>>(v.encode()) ?? [] } else { [] }
         all.push(Record { id: text_in(d, "name"), text: text_in(d, "text"), fields: if d.get_view("fields") is .Some(f) { f.encode() } else { "{}" }, vector })
     }

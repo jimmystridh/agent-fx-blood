@@ -5,9 +5,10 @@ const MOST_NEAREST: u64 = 1000
 /// How many words it looks for at once.
 const MOST_WORDS: u64 = 30
 
-/// Keeps the records in Firestore. Vectors have at most 2048 numbers, and to find the nearest it needs a vector index
-/// on `part` and `vector` in the collection that `at` names. Up to a hundred records at a time are kept together, or
-/// none of them. A search with a filter that few of the nearest records fit reads the whole collection.
+/// Keeps the records in Firestore. Vectors have at most 2048 numbers, and to find the nearest it needs a composite
+/// index of `part` and the vector in the collection that `at` names, which section 4.20 of SPEC.md shows. Up to a
+/// hundred records at a time are kept together, or none of them. A search with a filter that few of the nearest
+/// records fit reads the whole collection, and a search for words reads the words of each record that has one.
 pub layer Vectors.InFirestore(at: agent.items.Firestore): Vectors needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } {
     fn put(collection: str, records: Vec<Record>) fails { VectorError } {
         check(records, 0)?
@@ -35,7 +36,7 @@ pub layer Vectors.InFirestore(at: agent.items.Firestore): Vectors needs { agent.
     fn get(collection: str, ids: Vec<str>) -> Vec<Record> fails { VectorError } { those(records_by_id(at, collection, ids)?, ids) }
     fn list(collection: str, filter: Option<Filter>, order: Vec<Order>, top: u64, skip: u64) -> Vec<Record> fails { VectorError } {
         let ids: Vec<str> = []
-        for r in page(fitting(all_in_firestore(at, collection, true)?, filter), order, top, skip) { ids.push(r.id.clone()) }
+        for r in page(fitting(all_in_firestore(at, collection)?, filter), order, top, skip) { ids.push(r.id.clone()) }
         those(records_by_id(at, collection, ids)?, ids)
     }
     fn remove(collection: str, ids: Vec<str>) -> u64 fails { VectorError } {
@@ -51,17 +52,9 @@ pub layer Vectors.InFirestore(at: agent.items.Firestore): Vectors needs { agent.
             let nearest = records_in_firestore(at, "\"where\":${agent.items.compare("part", "EQUAL", part)},\"findNearest\":{\"vectorField\":{\"fieldPath\":\"vector\"},\"queryVector\":${firestore_vector(query.vector)},\"distanceMeasure\":\"COSINE\",\"limit\":$most}")?
             near = fitting(nearest, query.filter)
             // There may be more that fit, further away.
-            if nearest.len() == most && near.len() < query.top + query.skip { return ranked(fitting(all_in_firestore(at, collection, false)?, query.filter), query) }
+            if nearest.len() == most && near.len() < query.top + query.skip { near = nearest_of_all(at, collection, query)? }
         }
-        let words = words_in(query.words)
-        loop (from: u64 = 0) {
-            if from >= words.len() { break }
-            let some: Vec<str> = []
-            for w in words.slice(from, std.num.min(from + MOST_WORDS, words.len())) { some.push("{\"stringValue\":${json(w)}}") }
-            let filters = "${agent.items.compare("part", "EQUAL", part)},${agent.items.compare("words", "ARRAY_CONTAINS_ANY", "{\"arrayValue\":{\"values\":[${std.text.join(some, ",")}]}}")}"
-            for r in fitting(records_in_firestore(at, "\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[$filters]}}")?, query.filter) { if !near.any({ n => n.id == r.id }) { near.push(r.clone()) } }
-            continue(from + MOST_WORDS)
-        }
+        for r in most_worded(at, collection, query, near)? { near.push(r.clone()) }
         ranked(near, query)
     }
     fn collections() -> Vec<str> fails { VectorError } {
@@ -70,7 +63,7 @@ pub layer Vectors.InFirestore(at: agent.items.Firestore): Vectors needs { agent.
         names.sort_by({ a, b => std.text.cmp(a, b) })
         names
     }
-    fn drop(collection: str) fails { VectorError } { remove_from_firestore(at, collection, all_in_firestore(at, collection, true)?)? }
+    fn drop(collection: str) fails { VectorError } { remove_from_firestore(at, collection, all_in_firestore(at, collection)?)? }
 }
 
 /// What a collection says about its vectors: how long they are, and when that was said.
@@ -114,9 +107,13 @@ fn firestore_vector(vector: Vec<f64>) -> str {
     "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[${std.text.join(all, ",")}]}}}}}"
 }
 
+/// A word of one collection. Words of all collections are in the same index, since one more filter would need an
+/// index that somebody has to make.
+fn word_in(part: str, word: str) -> str { "{\"stringValue\":${json("${part[0..18]} $word")}}" }
+
 fn firestore_record(part: str, r: Record) -> str {
     let words: Vec<str> = []
-    for w in words_in(r.text) { words.push("{\"stringValue\":${json(w)}}") }
+    for w in words_in(r.text) { words.push(word_in(part, w)) }
     let vector = if r.vector.is_empty() { "" } else { ",\"has_vector\":{\"booleanValue\":true},\"vector\":${firestore_vector(r.vector)}" }
     "{\"part\":{\"stringValue\":\"$part\"},\"name\":{\"stringValue\":${json(r.id)}},\"text\":{\"stringValue\":${json(r.text)}},\"fields\":{\"stringValue\":${json(r.fields)}},\"words\":{\"arrayValue\":{\"values\":[${std.text.join(words, ",")}]}}$vector}"
 }
@@ -156,25 +153,87 @@ fn in_part_after(at: agent.items.Firestore, part: str, last: str) -> str {
     "\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[$from,$to]}},\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}]"
 }
 
-fn records_in_firestore(at: agent.items.Firestore, query: str) -> Vec<Record> needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
-    let all: Vec<Record> = []
+fn documents_in_firestore(at: agent.items.Firestore, query: str) -> Vec<std.json.Value> needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+    let all: Vec<std.json.Value> = []
     let found = at.ask_all("runQuery", "{\"structuredQuery\":{\"from\":[{\"collectionId\":${json(at.collection)}}],$query}}") catch { e => fail not_there(e) }
-    for a in found { if a.get_view("document") is .Some(d) { all.push(record_in_firestore(d.to_owned())) } }
+    for a in found { if a.get_view("document") is .Some(d) { all.push(d.to_owned()) } }
     all
 }
 
-/// Everything in the collection, without the texts and vectors if `is_light`.
-fn all_in_firestore(at: agent.items.Firestore, collection: str, is_light: bool) -> Vec<Record> needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+fn records_in_firestore(at: agent.items.Firestore, query: str) -> Vec<Record> needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+    let all: Vec<Record> = []
+    for d in documents_in_firestore(at, query)? { all.push(record_in_firestore(d)) }
+    all
+}
+
+/// Everything in the collection, without the texts and vectors.
+fn all_in_firestore(at: agent.items.Firestore, collection: str) -> Vec<Record> needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
     let all: Vec<Record> = []
     let last = ""
     loop () {
-        let most: u64 = if is_light { 1000 } else { 100 }
-        let some = records_in_firestore(at, "${if is_light { "${only_names()}," } else { "" }}${in_part_after(at, part_of(collection), last)},\"limit\":$most")?
+        let some = records_in_firestore(at, "${only_names()},${in_part_after(at, part_of(collection), last)},\"limit\":$NAMES_AT_ONCE")?
         for r in some { all.push(r.clone()) }
-        if some.len() < most { return all }
+        if some.len() < NAMES_AT_ONCE { return all }
         last = hashed(some[some.len() - 1].id)
         continue()
     }
+}
+
+const NAMES_AT_ONCE: u64 = 1000
+/// With their vectors or words they are much longer.
+const RECORDS_AT_ONCE: u64 = 100
+
+/// The nearest records that fit the filter, found by reading them all.
+fn nearest_of_all(at: agent.items.Firestore, collection: str, query: Query) -> Vec<Record> needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+    let best: Vec<Found> = []
+    let last = ""
+    loop () {
+        let some = records_in_firestore(at, "${in_part_after(at, part_of(collection), last)},\"limit\":$RECORDS_AT_ONCE")?
+        for r in fitting(some, query.filter) { if r.vector.len() == query.vector.len() { best.push(Found { record: r.clone(), score: closeness(r.vector.view_of(), query.vector.view_of()) }) } }
+        let is_all = some.len() < RECORDS_AT_ONCE
+        if is_all || best.len() > enough(query) * 2 { best_first(mut best); best.truncate(enough(query)) }
+        if is_all { break }
+        last = hashed(some[some.len() - 1].id)
+        continue()
+    }
+    let near: Vec<Record> = []
+    for b in best { near.push(b.record.clone()) }
+    near
+}
+
+/// The records that fit the filter and have the most of the query's words, without those that are in `near`.
+fn most_worded(at: agent.items.Firestore, collection: str, query: Query, near: Vec<Record>) -> Vec<Record> needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
+    let words: Vec<str> = []
+    for w in words_in(query.words) { words.push(word_in(part_of(collection), w)) }
+    let counted: Vec<(u64, str)> = []
+    let seen: Set<str> = Set.new()
+    loop (from: u64 = 0) {
+        if from >= words.len() { break }
+        let has_some = agent.items.compare("words", "ARRAY_CONTAINS_ANY", "{\"arrayValue\":{\"values\":[${std.text.join(words.slice(from, std.num.min(from + MOST_WORDS, words.len())), ",")}]}}")
+        let last = ""
+        loop () {
+            let after = if last.is_empty() { "" } else { ",\"startAt\":{\"values\":[{\"referenceValue\":${json(last)}}],\"before\":false}" }
+            let some = documents_in_firestore(at, "\"select\":{\"fields\":[{\"fieldPath\":\"name\"},{\"fieldPath\":\"fields\"},{\"fieldPath\":\"words\"}]},\"where\":$has_some,\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}]$after,\"limit\":$RECORDS_AT_ONCE")?
+            for d in some {
+                let r = record_in_firestore(d)
+                if seen.insert(r.id.clone()) && !fitting([r.clone()], query.filter).is_empty() { counted.push((words_there(d, words), r.id.clone())) }
+            }
+            if some.len() < RECORDS_AT_ONCE { break }
+            last = text_in(some[some.len() - 1], "name")
+            continue()
+        }
+        continue(from + MOST_WORDS)
+    }
+    records_by_id(at, collection, most_first(counted, enough(query), near))?
+}
+
+/// How many of `words` the document says that it has.
+fn words_there(d: std.json.Value, words: Vec<str>) -> u64 {
+    let all = d.clone()
+    for name in ["fields", "words", "arrayValue", "values"] { all = value_at(all, name) }
+    let n: u64 = 0
+    for i in 0..all.len() { if words.contains("{\"stringValue\":${json(text_in(all.at(i) ?? std.json.Value.Null, "stringValue"))}}") { n += 1 } }
+    n
 }
 
 fn records_by_id(at: agent.items.Firestore, collection: str, ids: Vec<str>) -> Vec<Record> needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } fails { VectorError } {
