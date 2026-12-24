@@ -1,0 +1,835 @@
+namespace agent.code
+
+fn Kind.name(k: Kind) -> str {
+    match k {
+        .Text => "str"
+        .List => "list"
+        .Tuple => "tuple"
+        .Dict => "dict"
+        .Set => "set"
+        .FrozenSet => "frozenset"
+        .Range => "range"
+        .Slice => "slice"
+        .Function => "function"
+        .Method => "builtin_function_or_method"
+        .Iterator => "iterator"
+        .Enumerate => "enumerate"
+        .Zip => "zip"
+        .Generator => "generator"
+        .Coroutine => "coroutine"
+        .ToolCall => "coroutine"
+        .Gather | .Task => "Task"
+        .Exception => "Exception"
+        .Keys => "dict_keys"
+        .Values => "dict_values"
+        .Items => "dict_items"
+        .Date => "date"
+        .TimeOfDay => "time"
+        .DateTime => "datetime"
+        .TimeDelta => "timedelta"
+        .TimeZone => "timezone"
+        .Decimal => "decimal.Decimal"
+        .Pattern => "Pattern"
+        .Match => "Match"
+        .Manager => "Semaphore"
+        .Cell | .Free => "object"
+    }
+}
+
+/// `date` of `datetime.date`
+fn last_part(name: str) -> str { let .Ok(dot) = try name.rfind(".") else { return name.clone() }; name[dot + 1..name.len()].clone() }
+
+fn Machine.type_name(m: Machine, v: Value) -> str {
+    match v {
+        .Unbound | .Nothing => "NoneType"
+        .Truth { .. } => "bool"
+        .Whole { .. } => "int"
+        .Real { .. } => "float"
+        .Native { i } => if m.is_type(i) { "type" } else { "builtin_function_or_method" }
+        .Module { .. } => "module"
+        .Ref { at } => if (m.heap[at].kind is .Exception | .Dict | .List | .Manager) && !m.heap[at].text.is_empty() { last_part(m.heap[at].text) } else { m.heap[at].kind.name() }
+    }
+}
+
+fn whole_of(v: Value) -> Option<i64> { match v { .Whole { n } => .Some(n), .Truth { is_true } => .Some(if is_true { 1 } else { 0 }), _ => .None } }
+fn real_of(v: Value) -> Option<f64> { if v is .Real { x } { .Some(x) } else if whole_of(v) is .Some(n) { .Some(n.to_f64()) } else { .None } }
+
+fn Machine.truth(m: Machine, v: Value) -> bool {
+    match v {
+        .Unbound | .Nothing => false
+        .Truth { is_true } => is_true
+        .Whole { n } => n != 0
+        .Real { x } => x != 0.0
+        .Native { .. } | .Module { .. } => true
+        .Ref { at } => match m.heap[at].kind {
+            .Text => !m.heap[at].text.is_empty()
+            .List | .Tuple => !m.heap[at].items.is_empty()
+            .Dict | .Set | .FrozenSet | .TimeDelta => m.heap[at].n != 0
+            .Range => m.range_len(at) > 0
+            .Decimal => !m.decimal_at(at).is_zero()
+            .Keys | .Values | .Items => m.heap[m.at(m.heap[at].extra)].n != 0
+            _ => true
+        }
+    }
+}
+
+// ---- Comparing
+
+/// The same number, also if it is NaN. Python looks for that before it compares what is inside of something.
+fn is_same_real(a: Value, b: Value) -> bool { a is .Real { x } && b is .Real { x: y } && x.to_bits() == y.to_bits() }
+
+fn Machine.equal_inside(mut m: Machine, a: Value, b: Value, depth: u64) -> bool fails { Trouble } { is_same_real(a, b) || m.equal(a, b, depth)? }
+
+fn Machine.equal(mut m: Machine, a: Value, b: Value, depth: u64) -> bool fails { Trouble } {
+    if a is .Whole { n: x } && b is .Whole { n: y } { return x == y }
+    if depth > DEEPEST_VALUE { fail too_deep() }
+    m.spend(1)?
+    if a is .Ref { at: x } && b is .Ref { at: y } {
+        if x == y { return true }
+        let left = m.heap[x].kind
+        let right = m.heap[y].kind
+        if left is .Text && right is .Text { return m.same_text(x, y)? }
+        if left is .Decimal && right is .Decimal { return m.decimal_order(a, b) is .Some(.Equal) }
+        if left is .Range && right is .Range { return m.same_range(x, y) }
+        if (left is .List && right is .List && m.heap[x].text == m.heap[y].text) || (left is .Tuple && right is .Tuple) {
+            if m.heap[x].items.len() != m.heap[y].items.len() { return false }
+            for i in 0..m.heap[x].items.len() {
+                if i >= m.heap[y].items.len() || !m.equal_inside(m.heap[x].items[i], m.heap[y].items[i], depth + 1)? { return false }
+            }
+            return true
+        }
+        if left is .Dict && right is .Dict {
+            let count = m.heap[x].text == "Counter" && m.heap[y].text == "Counter"
+            if !count && m.heap[x].n != m.heap[y].n { return false }
+            for key in m.keys_at(x) {
+                let own = m.value_of(x, key)? ?? .Nothing
+                let .Some(other) = m.value_of(y, key)? else { if count && m.equal(own, .Whole(0), depth + 1)? { continue }; return false }
+                if !m.equal_inside(own, other, depth + 1)? { return false }
+            }
+            // A Counter has 0 of what isn't in it.
+            if count { for key in m.keys_at(y) { if m.find(x, key)? is .None && !m.equal(m.value_of(y, key)? ?? .Nothing, .Whole(0), depth + 1)? { return false } } }
+            return true
+        }
+        if (left.is_set() || left is .Keys | .Items) && (right.is_set() || right is .Keys | .Items) {
+            let own = m.all_of(a)?
+            if own.len() != m.all_of(b)?.len() { return false }
+            for key in own { if !m.has(b, key)? { return false } }
+            return true
+        }
+        if (left is .Date | .DateTime | .TimeOfDay | .TimeDelta | .TimeZone) && left == right { return (m.heap[x].extra is .Nothing) == (m.heap[y].extra is .Nothing) && m.moment(x) == m.moment(y) }
+        return false
+    }
+    if m.kind(a) is .Decimal || m.kind(b) is .Decimal { return m.decimal_order(a, b) is .Some(.Equal) }
+    if is_number(a) { return is_number(b) && number_order(a, b) is .Some(.Equal) }
+    match a {
+        .Unbound | .Nothing => b is .Nothing
+        .Native { i } => b is .Native { i: j } && i == j
+        .Module { i } => b is .Module { i: j } && i == j
+        _ => false
+    }
+}
+
+fn Machine.same_range(m: Machine, x: u64, y: u64) -> bool {
+    let n = m.range_len(x)
+    if n != m.range_len(y) { return false }
+    let (from, _, step) = m.range_at(x)
+    let (other, _, by) = m.range_at(y)
+    n == 0 || (from == other && (n == 1 || step == by))
+}
+
+fn is_number(v: Value) -> bool { v is .Whole { .. } | .Real { .. } | .Truth { .. } }
+
+/// Exactly, also where a float can't hold the whole number. Nothing if one is NaN.
+fn number_order(a: Value, b: Value) -> Option<Ordering> {
+    if whole_of(a) is .Some(x) {
+        if whole_of(b) is .Some(y) { return .Some(if x < y { .Less } else if x > y { .Greater } else { .Equal }) }
+        return whole_real_order(x, real_of(b) ?? 0.0)
+    }
+    let x = real_of(a) ?? 0.0
+    if whole_of(b) is .Some(y) { return match whole_real_order(y, x) { .Some(.Less) => .Some(.Greater), .Some(.Greater) => .Some(.Less), same => same } }
+    let y = real_of(b) ?? 0.0
+    if x < y { .Some(.Less) } else if x > y { .Some(.Greater) } else if x == y { .Some(.Equal) } else { .None }
+}
+
+const TOO_LARGE_REAL: f64 = 9223372036854775808.0
+
+fn whole_real_order(n: i64, x: f64) -> Option<Ordering> {
+    if x.is_nan() { return .None }
+    if x >= TOO_LARGE_REAL { return .Some(.Less) }
+    if x < -TOO_LARGE_REAL { return .Some(.Greater) }
+    let whole = x.trunc().to_i64()
+    if n != whole { return .Some(if n < whole { .Less } else { .Greater }) }
+    .Some(if x > x.trunc() { .Less } else if x < x.trunc() { .Greater } else { .Equal })
+}
+
+fn CompareOp.holds(op: CompareOp, order: Ordering) -> bool {
+    match op {
+        .Less => order is .Less
+        .LessEqual => !(order is .Greater)
+        .Greater => order is .Greater
+        _ => !(order is .Less)
+    }
+}
+
+fn CompareOp.sign(op: CompareOp) -> str { match op { .Less => "<", .LessEqual => "<=", .Greater => ">", _ => ">=" } }
+
+fn Machine.not_ordered(m: Machine, op: CompareOp, a: Value, b: Value) -> Trouble { wrong("TypeError", "'${op.sign()}' not supported between instances of '${m.type_name(a)}' and '${m.type_name(b)}'") }
+
+/// `<`, `<=`, `>` and `>=`.
+fn Machine.ordered(mut m: Machine, op: CompareOp, a: Value, b: Value, depth: u64) -> bool fails { Trouble } {
+    if is_number(a) && is_number(b) { return number_order(a, b) is .Some(order) && op.holds(order) }
+    if depth > DEEPEST_VALUE { fail too_deep() }
+    m.spend(1)?
+    if (m.kind(a) is .Decimal || m.kind(b) is .Decimal) && m.decimal_order(a, b) is .Some(order) { return op.holds(order) }
+    let .Ref(x) = a else { fail m.not_ordered(op, a, b) }
+    let .Ref(y) = b else { fail m.not_ordered(op, a, b) }
+    let kind = m.heap[x].kind
+    if (kind.is_set() || kind is .Keys) && (m.heap[y].kind.is_set() || m.heap[y].kind is .Keys) { return m.compare_sets(op, a, b)? }
+    if kind != m.heap[y].kind { fail m.not_ordered(op, a, b) }
+    if kind is .Text {
+        m.spend(std.num.min(m.heap[x].text.len(), m.heap[y].text.len()) / 32)?
+        return op.holds(if m.heap[x].text < m.heap[y].text { .Less } else if m.heap[x].text == m.heap[y].text { .Equal } else { .Greater })
+    }
+    if kind is .List | .Tuple {
+        for i in 0..std.num.min(m.heap[x].items.len(), m.heap[y].items.len()) {
+            let left = m.heap[x].items[i]
+            let right = m.heap[y].items[i]
+            m.spend(1)?
+            if !m.equal_inside(left, right, depth + 1)? { return m.ordered(op, left, right, depth + 1)? }
+        }
+        let left = m.heap[x].items.len()
+        let right = m.heap[y].items.len()
+        return op.holds(if left < right { .Less } else if left == right { .Equal } else { .Greater })
+    }
+    if !(kind is .Date | .DateTime | .TimeOfDay | .TimeDelta) { fail m.not_ordered(op, a, b) }
+    if kind is .DateTime && (m.heap[x].extra is .Nothing) != (m.heap[y].extra is .Nothing) { fail wrong("TypeError", "can't compare offset-naive and offset-aware datetimes") }
+    let left = m.moment(x)
+    let right = m.moment(y)
+    op.holds(if left < right { .Less } else if left == right { .Equal } else { .Greater })
+}
+
+fn Machine.compare(mut m: Machine, op: CompareOp, a: Value, b: Value) -> bool fails { Trouble } {
+    match op {
+        .Equal => m.equal(a, b, 0)?
+        .NotEqual => !m.equal(a, b, 0)?
+        .Is => is_identical(a, b)
+        .IsNot => !is_identical(a, b)
+        .In => m.has(b, a)?
+        .NotIn => !m.has(b, a)?
+        .Less | .LessEqual | .Greater | .GreaterEqual => m.ordered(op, a, b, 0)?
+    }
+}
+
+fn Machine.compare_sets(mut m: Machine, op: CompareOp, a: Value, b: Value) -> bool fails { Trouble } {
+    let (small, large) = if op is .Less | .LessEqual { (a, b) } else { (b, a) }
+    let items = m.all_of(small)?
+    if (op is .Less | .Greater) && items.len() == m.all_of(large)?.len() { return false }
+    for item in items { if !m.has(large, item)? { return false } }
+    true
+}
+
+fn is_identical(a: Value, b: Value) -> bool {
+    match a {
+        .Unbound | .Nothing => b is .Nothing
+        .Truth { is_true } => b is .Truth { is_true: other } && is_true == other
+        .Whole { n } => b is .Whole { n: other } && n == other
+        .Real { x } => b is .Real { x: other } && x.to_bits() == other.to_bits()
+        .Native { i } => b is .Native { i: other } && i == other
+        .Module { i } => b is .Module { i: other } && i == other
+        .Ref { at } => b is .Ref { at: other } && at == other
+    }
+}
+
+/// Whether `item` is in `v`.
+fn Machine.has(mut m: Machine, v: Value, item: Value) -> bool fails { Trouble } {
+    if v is .Ref(at) {
+        match m.heap[at].kind {
+            .Text => {
+                if !m.is_text(item) { fail wrong("TypeError", "'in <string>' requires string as left operand, not ${m.type_name(item)}") }
+                m.spend(m.heap[at].text.len() / 16)?
+                return m.heap[at].text.contains(m.chars(item))
+            }
+            .Dict | .Set | .FrozenSet => return m.find(at, item)? is .Some(_)
+            .Keys => { let of = m.at(m.heap[at].extra); return m.find(of, item)? is .Some(_) }
+            .Range => {
+                let n = whole_of(item) ?? 0
+                if whole_of(item) is .None { if item is .Real { x } && x == x.trunc() && x.abs() < 9.0e18 { n = x.to_i64() } else { return false } }
+                let (from, to, step) = m.range_at(at)
+                let is_inside = if step > 0 { n >= from && n < to } else { n <= from && n > to }
+                let far = if step > 0 { distance(from, n) } else { distance(n, from) }
+                return is_inside && far % step.unsigned_abs() == 0
+            }
+            .Iterator | .Enumerate | .Zip => {
+                while m.next_of(at)? is .Some(other) { m.spend(1)?; if m.equal_inside(other, item, 0)? { return true } }
+                return false
+            }
+            _ => {}
+        }
+    }
+    for other in m.all_of(v)? { if m.equal_inside(other, item, 0)? { return true } }
+    false
+}
+
+/// How far it is from `a` up to `b`.
+@overflow(wrap)
+fn distance(a: i64, b: i64) -> u64 { b.cast_unsigned() - a.cast_unsigned() }
+
+// ---- Arithmetic
+
+fn overflow() -> Trouble { wrong("OverflowError", "$TOO_LARGE. Use floats, such as 1.0 * x") }
+
+fn Machine.unary(mut m: Machine, op: UnaryOp, v: Value) -> Value fails { Trouble } {
+    if op is .Not { return .Truth(!m.truth(v)) }
+    if v is .Real { x } && !(op is .Invert) { return .Real(if op is .Minus { -x } else { x }) }
+    if whole_of(v) is .Some(n) {
+        return match op { .Minus => .Whole(try { n.checked_neg()? } catch { _ => fail overflow() }), .Invert => .Whole(-1 - n), _ => .Whole(n) }
+    }
+    if v is .Ref(at) && m.heap[at].kind is .TimeDelta { return m.add(Object { kind: .TimeDelta, n: if op is .Minus { try { m.heap[at].n.checked_neg()? } catch { _ => fail wrong("OverflowError", "timedelta out of range") } } else { m.heap[at].n } }) }
+    if v is .Ref(at) && m.heap[at].kind is .Decimal && !(op is .Invert) { let d = m.decimal_at(at); return m.new_decimal(if op is .Minus { d.neg() } else { d }) }
+    let sign = match op { .Minus => "-", .Plus => "+", _ => "~" }
+    fail wrong("TypeError", "bad operand type for unary $sign: '${m.type_name(v)}'")
+}
+
+fn BinaryOp.sign(op: BinaryOp) -> str {
+    match op {
+        .Add => "+"
+        .Subtract => "-"
+        .Multiply => "*"
+        .Divide => "/"
+        .FloorDivide => "//"
+        .Remainder => "%"
+        .Power => "** or pow()"
+        .And => "&"
+        .Or => "|"
+        .Xor => "^"
+        .Left => "<<"
+        .Right => ">>"
+        .MatrixMultiply => "@"
+    }
+}
+
+fn whole_result(op: BinaryOp, a: i64, b: i64) -> Value fails { Trouble } {
+    if (op is .Divide | .FloorDivide | .Remainder) && b == 0 { fail wrong("ZeroDivisionError", "division by zero") }
+    if op is .Divide { return .Real(a.to_f64() / b.to_f64()) }
+    if op is .Power && b < 0 { return real_result(op, a.to_f64(), b.to_f64())? }
+    if (op is .Left | .Right) && b < 0 { fail wrong("ValueError", "negative shift count") }
+    if op is .MatrixMultiply { fail wrong("TypeError", "unsupported operand type(s) for @: 'int' and 'int'") }
+    let n = try {
+        match op {
+            .Add => a.checked_add(b)?
+            .Subtract => a.checked_sub(b)?
+            .Multiply => a.checked_mul(b)?
+            .FloorDivide => if b == -1 { a.checked_neg()? } else { a.div_floor(b) }
+            .Remainder => if b == -1 { 0i64 } else { a.rem_floor(b) }
+            .Power => power(a, b)?
+            .And => a & b
+            .Or => a | b
+            .Xor => a ^ b
+            .Right => a >> std.num.min(b, 63)
+            _ => if a == 0 { 0i64 } else { a.checked_mul(power(2, b)?)? }
+        }
+    } catch { std.Overflow { .. } => fail overflow() }
+    .Whole(n)
+}
+
+fn power(base: i64, exponent: i64) -> i64 fails { std.Overflow } {
+    if base == 0 || base == 1 { return if exponent == 0 { 1 } else { base } }
+    if base == -1 { return if exponent & 1 == 0 { 1 } else { -1 } }
+    let out: i64 = 1
+    for _i in 0..exponent { out = out.checked_mul(base)? }
+    out
+}
+
+/// What Python's `%` does: the result has the sign of `b`.
+fn real_remainder(a: f64, b: f64) -> f64 {
+    let r = a % b
+    if r == 0.0 { return std.f64.copysign(0.0, b) }
+    if (b < 0.0) != (r < 0.0) { r + b } else { r }
+}
+
+fn real_floor(a: f64, b: f64) -> f64 {
+    let whole = (a - real_remainder(a, b)) / b
+    if whole == 0.0 { return std.f64.copysign(0.0, a / b) }
+    let down = whole.floor()
+    if whole - down > 0.5 { down + 1.0 } else { down }
+}
+
+fn real_result(op: BinaryOp, a: f64, b: f64) -> Value fails { Trouble } {
+    match op {
+        .Add => .Real(a + b)
+        .Subtract => .Real(a - b)
+        .Multiply => .Real(a * b)
+        .Divide => { if b == 0.0 { fail wrong("ZeroDivisionError", "division by zero") }; .Real(a / b) }
+        .FloorDivide => { if b == 0.0 { fail wrong("ZeroDivisionError", "division by zero") }; .Real(real_floor(a, b)) }
+        .Remainder => { if b == 0.0 { fail wrong("ZeroDivisionError", "division by zero") }; .Real(real_remainder(a, b)) }
+        .Power => {
+            if a == 0.0 && b < 0.0 { fail wrong("ZeroDivisionError", "zero to a negative power") }
+            if a < 0.0 && b != b.trunc() { fail wrong("ValueError", "a negative number can't be raised to a fraction here") }
+            let x = a.pow(b)
+            if x.is_infinite() && a.is_finite() && b.is_finite() { fail wrong("OverflowError", "(34, 'Result too large')") }
+            .Real(x)
+        }
+        _ => fail wrong("TypeError", "unsupported operand type(s) for ${op.sign()}: 'float' and 'float'")
+    }
+}
+
+fn Machine.binary(mut m: Machine, op: BinaryOp, a: Value, b: Value, in_place: bool) -> Value fails { Trouble } {
+    if a is .Whole { n: x } && b is .Whole { n: y } { return whole_result(op, x, y)? }
+    if a is .Truth { is_true: x } && b is .Truth { is_true: y } && (op is .And | .Or | .Xor) {
+        return .Truth(match op { .And => x && y, .Or => x || y, _ => x != y })
+    }
+    if real_of(a) is .Some(x) && real_of(b) is .Some(y) {
+        if a is .Real { .. } || b is .Real { .. } {
+            if op is .And | .Or | .Xor | .Left | .Right | .MatrixMultiply { fail m.not_supported(op, a, b, in_place) }
+            return real_result(op, x, y)?
+        }
+        return whole_result(op, whole_of(a) ?? 0, whole_of(b) ?? 0)?
+    }
+    // `int | None`, as in `isinstance(x, int | float)`
+    if op is .Or && (a is .Native { .. } || m.kind(a) is .Tuple) && (b is .Native { .. } || b is .Nothing) {
+        let kinds: Vec<Value> = if a is .Native { .. } { [a] } else { m.heap[m.at(a)].items.clone() }
+        kinds.push(if b is .Nothing { m.type_named("NoneType") } else { b })
+        return m.tuple(kinds)
+    }
+    let left = m.kind(a)
+    let right = m.kind(b)
+    if op is .Remainder && left is .Text { return m.percent(a, b)? }
+    if op is .Add && left is .Text && right is .Text {
+        m.room(m.chars(a).len() + m.chars(b).len())?
+        let s = str_with_room(m.chars(a).len() + m.chars(b).len())
+        s.push(m.chars(a))
+        s.push(m.chars(b))
+        let n = m.heap[m.at(a)].n + m.heap[m.at(b)].n
+        return m.add(Object { kind: .Text, n, text: s })
+    }
+    if op is .Add && left is .List && in_place { let more = m.all_of(b)?; m.extend(m.at(a), more)?; return a }
+    if op is .Add && left == right && (left is .List | .Tuple) {
+        let items = m.heap[m.at(a)].items.clone()
+        m.room((items.len() + m.heap[m.at(b)].items.len()) * VALUE_BYTES)?
+        items.append_copy(m.heap[m.at(b)].items)
+        return m.add(Object { kind: left, items })
+    }
+    if op is .Multiply {
+        if whole_of(b) is .Some(n) && (left is .Text | .List | .Tuple) { return m.repeated(a, n, in_place)? }
+        if whole_of(a) is .Some(n) && (right is .Text | .List | .Tuple) { return m.repeated(b, n, false)? }
+    }
+    if left is .Dict && right is .Dict {
+        if m.heap[m.at(a)].text == "Counter" && (op is .Add | .Subtract | .And | .Or) { return m.count_result(op, a, b)? }
+        if op is .Or {
+            let to = if in_place { m.at(a) } else { m.at(m.copy_of(a)?) }
+            m.merge(to, m.at(b))?
+            return .Ref(to)
+        }
+    }
+    if (op is .And | .Or | .Xor | .Subtract) && (left.is_set() || left is .Keys | .Items) && (right.is_set() || right is .Keys | .Items) { return m.set_result(op, a, b)? }
+    if left is .Date | .DateTime | .TimeDelta || right is .Date | .DateTime | .TimeDelta { if m.time_result(op, a, b)? is .Some(v) { return v } }
+    if (left is .Decimal || right is .Decimal) && m.decimal_result(op, a, b)? is .Some(v) { return v }
+    if op is .Multiply && (left is .Text | .List | .Tuple || right is .Text | .List | .Tuple) { fail wrong("TypeError", "can't multiply sequence by non-int of type '${m.type_name(if left is .Text | .List | .Tuple { b } else { a })}'") }
+    if op is .Add && left is .Text { fail wrong("TypeError", "can only concatenate str (not \"${m.type_name(b)}\") to str") }
+    if op is .Add && (left is .List | .Tuple) { fail wrong("TypeError", "can only concatenate ${left.name()} (not \"${m.type_name(b)}\") to ${left.name()}") }
+    fail m.not_supported(op, a, b, in_place)
+}
+
+fn str_with_room(bytes: u64) -> str { std.text.with_capacity(bytes) }
+
+fn Machine.not_supported(m: Machine, op: BinaryOp, a: Value, b: Value, in_place: bool) -> Trouble {
+    let sign = if in_place { if op is .Power { "**=" } else { "${op.sign()}=" } } else { op.sign() }
+    wrong("TypeError", "unsupported operand type(s) for $sign: '${m.type_name(a)}' and '${m.type_name(b)}'")
+}
+
+fn Machine.repeated(mut m: Machine, v: Value, times: i64, in_place: bool) -> Value fails { Trouble } {
+    let n = if times < 0 { 0 } else { times.to_u64() }
+    let at = m.at(v)
+    if m.heap[at].kind is .Text {
+        let one = m.heap[at].text.clone()
+        if one.is_empty() || n == 0 { return m.text("") }
+        if n > m.limits.bytes { fail out_of_memory() }
+        m.room(one.len().saturating_mul(n))?
+        let out = str_with_room(one.len() * n)
+        out.push(one)
+        while out.len() * 2 <= one.len() * n { let so_far = out.clone(); out.push(so_far) }
+        if out.len() < one.len() * n { let rest = out[0..one.len() * n - out.len()].clone(); out.push(rest) }
+        let count = m.heap[at].n * n.to_i64()
+        return m.add(Object { kind: .Text, n: count, text: out })
+    }
+    let own = m.heap[at].items.clone()
+    if own.is_empty() { n = 0 }
+    if n > m.limits.bytes { fail out_of_memory() }
+    m.room((own.len() * VALUE_BYTES).saturating_mul(n))?
+    let items: Vec<Value> = Vec.with_capacity(own.len() * n)
+    if n > 0 { items.append_copy(own) }
+    while items.len() > 0 && items.len() * 2 <= own.len() * n { let so_far = items.clone(); items.append_copy(so_far) }
+    if items.len() < own.len() * n { let rest = items.slice(0, own.len() * n - items.len()); items.append_copy(rest) }
+    if in_place && m.heap[at].kind is .List { m.heap[at].items = items; m.grew(own.len() * n)?; return v }
+    m.add(Object { kind: m.heap[at].kind, items })
+}
+
+fn Machine.extend(mut m: Machine, at: u64, items: Vec<Value>) fails { Trouble } {
+    m.room(items.len() * VALUE_BYTES)?
+    m.heap[at].items.append_copy(items)
+    m.grew(items.len())?
+}
+
+fn Machine.merge(mut m: Machine, to: u64, from: u64) fails { Trouble } {
+    for key in m.keys_at(from) { let value = m.value_of(from, key)? ?? .Nothing; m.put(to, key, value)? }
+}
+
+fn Machine.copy_of(mut m: Machine, v: Value) -> Value fails { Trouble } {
+    let at = m.at(v)
+    m.room(m.heap[at].bytes())?
+    let o = m.heap[at].clone()
+    m.add(o)
+}
+
+fn Machine.set_of(mut m: Machine, kind: Kind, items: Vec<Value>) -> Value fails { Trouble } {
+    let made = m.add(Object { kind })
+    for item in items { m.put(m.at(made), item, .Nothing)? }
+    made
+}
+
+fn Machine.set_result(mut m: Machine, op: BinaryOp, a: Value, b: Value) -> Value fails { Trouble } {
+    let made = m.add(Object { kind: if m.kind(a) is .FrozenSet { .FrozenSet } else { .Set } })
+    let to = m.at(made)
+    for item in m.all_of(a)? {
+        let is_in_both = !(op is .Or) && m.has(b, item)?
+        if match op { .And => is_in_both, .Or => true, _ => !is_in_both } { m.put(to, item, .Nothing)? }
+    }
+    if op is .Or | .Xor { for item in m.all_of(b)? { if op is .Or || !m.has(a, item)? { m.put(to, item, .Nothing)? } } }
+    made
+}
+
+fn Machine.count_result(mut m: Machine, op: BinaryOp, a: Value, b: Value) -> Value fails { Trouble } {
+    let made = m.add(Object { kind: .Dict, text: "Counter" })
+    let keys = m.keys_at(m.at(a))
+    if op is .Add | .Or { for key in m.keys_at(m.at(b)) { if !m.has(a, key)? { keys.push(key) } } }
+    for key in keys {
+        let x = m.value_of(m.at(a), key)? ?? .Whole(0)
+        let y = m.value_of(m.at(b), key)? ?? .Whole(0)
+        let v = match op {
+            .Add | .Subtract => m.binary(op, x, y, false)?
+            .And => if m.ordered(.Less, x, y, 0)? { x } else { y }
+            _ => if m.ordered(.Less, x, y, 0)? { y } else { x }
+        }
+        if m.ordered(.Less, .Whole(0), v, 0)? { m.put(m.at(made), key, v)? }
+    }
+    made
+}
+
+// ---- Ranges and slices
+
+fn Machine.range_at(m: Machine, at: u64) -> (i64, i64, i64) {
+    (whole_of(m.heap[at].items[0]) ?? 0, whole_of(m.heap[at].items[1]) ?? 0, whole_of(m.heap[at].items[2]) ?? 1)
+}
+
+fn Machine.range_len(m: Machine, at: u64) -> i64 {
+    let (from, to, step) = m.range_at(at)
+    let far = if step > 0 { to.saturating_sub(from) } else { from.saturating_sub(to) }
+    if far <= 0 { return 0 }
+    let by = if step > 0 { step } else { 0i64.saturating_sub(step) }
+    (far - 1) / by + 1
+}
+
+/// Where a slice of something with `n` items starts and ends, how far it goes each time and how many it takes.
+@derive(Copy)
+struct Cut { from: i64, to: i64, step: i64, count: u64 }
+
+fn Machine.cut(m: Machine, slice: u64, n: i64) -> Cut fails { Trouble } {
+    let parts: Vec<Option<i64>> = []
+    for v in m.heap[slice].items {
+        if v is .Nothing { parts.push(.None); continue }
+        let .Some(i) = whole_of(v) else { fail wrong("TypeError", "slice indices must be integers or None or have an __index__ method") }
+        parts.push(.Some(i))
+    }
+    let step = parts[2] ?? 1
+    if step == 0 { fail wrong("ValueError", "slice step cannot be zero") }
+    let low: i64 = if step > 0 { 0 } else { -1 }
+    let high = if step > 0 { n } else { n - 1 }
+    let from = clamped(parts[0], n, low, high, if step > 0 { low } else { high })
+    let to = clamped(parts[1], n, low, high, if step > 0 { high } else { low })
+    let far = if step > 0 { to - from } else { from - to }
+    Cut { from, to, step, count: if far <= 0 { 0 } else { (far - 1).to_u64() / step.unsigned_abs() + 1 } }
+}
+
+fn clamped(i: Option<i64>, n: i64, low: i64, high: i64, otherwise: i64) -> i64 {
+    let .Some(x) = i else { return otherwise }
+    let y = if x < 0 { x.saturating_add(n) } else { x }
+    std.num.max(low, std.num.min(high, y))
+}
+
+/// Which item `v` means, if there are `n`.
+fn Machine.place(m: Machine, v: Value, n: u64, kind: str) -> u64 fails { Trouble } {
+    let .Some(i) = whole_of(v) else { fail wrong("TypeError", if kind == "string" { "string indices must be integers, not '${m.type_name(v)}'" } else { "$kind indices must be integers or slices, not ${m.type_name(v)}" }) }
+    let at = if i < 0 { i.saturating_add(n.to_i64()) } else { i }
+    if at < 0 || at >= n.to_i64() { fail wrong("IndexError", "$kind index out of range") }
+    at.to_u64()
+}
+
+/// The part of a text between two places that count characters.
+fn Machine.piece(mut m: Machine, at: u64, from: u64, count: u64) -> str {
+    if m.heap[at].n.to_u64() == m.heap[at].text.len() { return m.heap[at].text[from..from + count].clone() }
+    let start = m.byte_of(at, from)
+    let end = m.byte_of(at, from + count)
+    m.heap[at].text[start..end].clone()
+}
+
+/// Which byte comes `count` characters after the byte `from`.
+fn byte_of(s: str, from: u64, count: u64) -> u64 {
+    let at = from
+    for _i in 0..count { at += std.text.decode_char(s, at).len }
+    at
+}
+
+/// How many characters come before a byte.
+fn Machine.character_at(mut m: Machine, at: u64, byte: u64) -> u64 {
+    if m.heap[at].n.to_u64() == m.heap[at].text.len() { return byte }
+    let i = m.heap[at].first.to_u64()
+    let known = m.heap[at].used.to_u64()
+    if byte < known / 2 { i = 0; known = 0 }
+    m.steps += (if byte > known { byte - known } else { known - byte }) / 16
+    while known < byte { known += std.text.decode_char(m.heap[at].text, known).len; i += 1 }
+    while known > byte { known = m.heap[at].text.floor_char_boundary(known - 1); i -= 1 }
+    m.heap[at].first = i.to_u32()
+    m.heap[at].used = known.to_u32()
+    i
+}
+
+/// Which byte a character starts at. It looks from the last that was asked for, since that is often near.
+fn Machine.byte_of(mut m: Machine, at: u64, character: u64) -> u64 {
+    let i = m.heap[at].first.to_u64()
+    let byte = m.heap[at].used.to_u64()
+    if character < i / 2 { i = 0; byte = 0 }
+    m.steps += (if character > i { character - i } else { i - character }) / 16
+    while i < character { byte += std.text.decode_char(m.heap[at].text, byte).len; i += 1 }
+    while i > character { byte = m.heap[at].text.floor_char_boundary(byte - 1); i -= 1 }
+    m.heap[at].first = i.to_u32()
+    m.heap[at].used = byte.to_u32()
+    byte
+}
+
+fn Machine.index(mut m: Machine, v: Value, i: Value) -> Value fails { Trouble } {
+    let .Ref(at) = v else { if v is .Native { .. } { return v }; fail m.not_subscriptable(v) }
+    let kind = m.heap[at].kind
+    let is_slice = m.kind(i) is .Slice
+    match kind {
+        .List | .Tuple => {
+            if !is_slice { return m.heap[at].items[m.place(i, m.heap[at].items.len(), kind.name())?] }
+            let cut = m.cut(m.at(i), m.heap[at].items.len().to_i64())?
+            m.room(cut.count * VALUE_BYTES)?
+            let items: Vec<Value> = Vec.with_capacity(cut.count)
+            let from = cut.from
+            for _k in 0..cut.count { items.push(m.heap[at].items[from.to_u64()]); from = from.saturating_add(cut.step) }
+            m.add(Object { kind, items })
+        }
+        .Text => {
+            let n = m.heap[at].n
+            if !is_slice {
+                let place = m.place(i, n.to_u64(), "string")?
+                let one = m.piece(at, place, 1)
+                return m.add(Object { kind: .Text, n: 1, text: one })
+            }
+            let cut = m.cut(m.at(i), n)?
+            m.room(m.heap[at].text.len())?
+            if cut.count == 0 { return m.text("") }
+            if cut.step == 1 { let part = m.piece(at, cut.from.to_u64(), cut.count); return m.text(part) }
+            let starts: Vec<u64> = []
+            let byte: u64 = 0
+            while byte < m.heap[at].text.len() { starts.push(byte); byte += std.text.decode_char(m.heap[at].text, byte).len }
+            let out = ""
+            let from = cut.from
+            for _k in 0..cut.count {
+                let start = starts[from.to_u64()]
+                out.push(m.heap[at].text[start..start + std.text.decode_char(m.heap[at].text, start).len])
+                from = from.saturating_add(cut.step)
+            }
+            m.text(out)
+        }
+        .Dict => {
+            if m.value_of(at, i)? is .Some(found) { return found }
+            if m.heap[at].text == "Counter" { return .Whole(0) }
+            if m.heap[at].text == "defaultdict" && m.heap[at].extra is .Native { i: made } {
+                let value = if made >= NATIVES.len() { m.call_tool(made - NATIVES.len(), [], [])? } else { m.call_native(made, [], [])? }
+                m.put(at, i, value)?
+                return value
+            }
+            fail m.key_error(i)
+        }
+        .Range => {
+            let (from, _, step) = m.range_at(at)
+            let n = m.range_len(at)
+            if !is_slice { return .Whole(range_item(from, m.place(i, n.to_u64(), "range object")?.to_i64(), step)) }
+            let cut = m.cut(m.at(i), n)?
+            let parts: Vec<Value> = [.Whole(from.saturating_add(cut.from.saturating_mul(step))), .Whole(from.saturating_add(cut.to.saturating_mul(step))), .Whole(cut.step.saturating_mul(step))]
+            m.add(Object { kind: .Range, items: parts })
+        }
+        .Match => m.group_of(at, i)?
+        _ => fail m.not_subscriptable(v)
+    }
+}
+
+fn Machine.not_subscriptable(m: Machine, v: Value) -> Trouble { wrong("TypeError", "'${m.type_name(v)}' object is not subscriptable") }
+
+fn Machine.key_error(mut m: Machine, key: Value) -> Trouble { .Raised(m.add(Object { kind: .Exception, text: "KeyError", items: [key] })) }
+
+fn Machine.set_index(mut m: Machine, v: Value, i: Value, to: Value) fails { Trouble } {
+    let kind = m.kind(v)
+    let at = m.at(v)
+    if kind is .Dict { return m.put(at, i, to)? }
+    if !(kind is .List) { fail wrong("TypeError", "'${m.type_name(v)}' object does not support item assignment") }
+    if !(m.kind(i) is .Slice) { let place = m.place(i, m.heap[at].items.len(), "list assignment")?; m.heap[at].items[place] = to; return }
+    let cut = m.cut(m.at(i), m.heap[at].items.len().to_i64())?
+    let new = m.all_of(to)?
+    if cut.step != 1 {
+        if new.len() != cut.count { fail wrong("ValueError", "attempt to assign sequence of size ${new.len()} to extended slice of size ${cut.count}") }
+        let from = cut.from
+        for item in new { m.heap[at].items[from.to_u64()] = item; from = from.saturating_add(cut.step) }
+        return
+    }
+    let from = cut.from.to_u64()
+    let items: Vec<Value> = Vec.with_capacity(m.heap[at].items.len() + new.len())
+    items.append_copy(m.heap[at].items.slice(0, from))
+    items.append_copy(new)
+    items.append_copy(m.heap[at].items.slice(from + cut.count, m.heap[at].items.len()))
+    m.room(items.len() * VALUE_BYTES)?
+    m.heap[at].items = items
+    m.grew(new.len())?
+}
+
+fn Machine.drop_index(mut m: Machine, v: Value, i: Value) fails { Trouble } {
+    let kind = m.kind(v)
+    let at = m.at(v)
+    if kind is .Dict { if m.take(at, i)? is .None { fail m.key_error(i) }; return }
+    if !(kind is .List) { fail wrong("TypeError", "'${m.type_name(v)}' object doesn't support item deletion") }
+    if !(m.kind(i) is .Slice) { let place = m.place(i, m.heap[at].items.len(), "list assignment")?; m.spend((m.heap[at].items.len() - place) / 16)?; let _ = m.heap[at].items.remove(place) ?? .Nothing; return }
+    let cut = m.cut(m.at(i), m.heap[at].items.len().to_i64())?
+    m.spend(m.heap[at].items.len() / 4)?
+    let gone: Vec<bool> = Vec.filled(m.heap[at].items.len(), false)
+    let from = cut.from
+    for _k in 0..cut.count { gone[from.to_u64()] = true; from = from.saturating_add(cut.step) }
+    let kept: Vec<Value> = []
+    for k in 0..gone.len() { if !gone[k] { kept.push(m.heap[at].items[k]) } }
+    m.heap[at].items = kept
+}
+
+// ---- Going through things
+
+fn Machine.not_iterable(m: Machine, v: Value) -> Trouble { wrong("TypeError", "'${m.type_name(v)}' object is not iterable") }
+
+fn Machine.iterate(mut m: Machine, v: Value) -> Value fails { Trouble } {
+    let .Ref(at) = v else { fail m.not_iterable(v) }
+    match m.heap[at].kind {
+        .Iterator | .Enumerate | .Zip | .Generator => v
+        .List | .Tuple | .Text | .Range => m.add(Object { kind: .Iterator, extra: v })
+        .Dict | .Set | .FrozenSet => m.add(Object { kind: .Iterator, extra: v, items: [.Whole(m.heap[at].n)] })
+        .Keys | .Values | .Items => m.add(Object { kind: .Iterator, extra: v, items: [.Whole(m.heap[m.at(m.heap[at].extra)].n)] })
+        _ => fail m.not_iterable(v)
+    }
+}
+
+/// The item of a range at `i`, if it has that many.
+@overflow(wrap)
+fn range_item(from: i64, i: i64, step: i64) -> i64 { from + i * step }
+
+/// Something that goes through the iterators in `items` side by side.
+fn Machine.new_joint(mut m: Machine, kind: Kind, move many: Vec<Value>, n: i64, is_strict: bool) -> Value fails { Trouble } {
+    let depth: u32 = 0
+    let items: Vec<Value> = []
+    for v in many {
+        let it = m.iterate(v)?
+        if m.kind(it) is .Enumerate | .Zip { depth = std.num.max(depth, m.heap[m.at(it)].used) }
+        items.push(it)
+    }
+    if depth >= DEEPEST_WAIT { fail too_deep() }
+    m.add(Object { kind, items, n, used: depth + 1, extra: .Truth(is_strict) })
+}
+
+fn those_before(k: u64) -> str { if k == 1 { " 1" } else { "s 1-$k" } }
+
+fn Machine.next_joint(mut m: Machine, it: u64) -> Option<Value> fails { Trouble } {
+    let row: Vec<Value> = []
+    let count = m.heap[it].items.len()
+    m.spend(count)?
+    for i in 0..count {
+        let of = m.at(m.heap[it].items[i])
+        if m.next_of(of)? is .Some(v) { row.push(v); continue }
+        if m.truth(m.heap[it].extra) {
+            if i > 0 { fail wrong("ValueError", "zip() argument ${i + 1} is shorter than argument${those_before(i)}") }
+            for k in 1..count { let other = m.at(m.heap[it].items[k]); if m.next_of(other)? is .Some(_) { fail wrong("ValueError", "zip() argument ${k + 1} is longer than argument${those_before(k)}") } }
+        }
+        m.heap[it].items.clear()
+        return .None
+    }
+    if row.is_empty() { return .None }
+    if m.heap[it].kind is .Zip { return .Some(m.tuple(row)) }
+    let n = m.heap[it].n
+    m.heap[it].n = try { n.checked_add(1)? } catch { _ => fail overflow() }
+    .Some(m.tuple([.Whole(n), row[0]]))
+}
+
+/// The next item of an iterator that isn't a generator.
+fn Machine.next_of(mut m: Machine, it: u64) -> Option<Value> fails { Trouble } {
+    if m.heap[it].kind is .Enumerate | .Zip { return m.next_joint(it)? }
+    let i = m.heap[it].n.to_u64()
+    let .Ref(at) = m.heap[it].extra else { return .None }
+    let kind = m.heap[at].kind
+    match kind {
+        .List | .Tuple => {
+            if i >= m.heap[at].items.len() { return m.ended(it) }
+            m.heap[it].n += 1
+            .Some(m.heap[at].items[i])
+        }
+        .Range => {
+            if m.heap[it].n >= m.range_len(at) { return m.ended(it) }
+            m.heap[it].n += 1
+            let (from, _, step) = m.range_at(at)
+            .Some(.Whole(range_item(from, i.to_i64(), step)))
+        }
+        .Text => {
+            if i >= m.heap[at].text.len() { return m.ended(it) }
+            let size = std.text.decode_char(m.heap[at].text, i).len
+            m.heap[it].n += size.to_i64()
+            let one = m.heap[at].text[i..i + size].clone()
+            .Some(m.add(Object { kind: .Text, n: 1, text: one }))
+        }
+        .Dict | .Set | .FrozenSet | .Keys | .Values | .Items => {
+            let of = if kind is .Keys | .Values | .Items { m.at(m.heap[at].extra) } else { at }
+            if !is_identical(m.heap[it].items[0], .Whole(m.heap[of].n)) {
+                m.heap[it].extra = .Nothing
+                fail wrong("RuntimeError", if m.heap[of].kind is .Dict { "dictionary changed size during iteration" } else { "Set changed size during iteration" })
+            }
+            let width = m.heap[of].width()
+            i = std.num.max(i, m.heap[of].first.to_u64() * width)
+            while i < m.heap[of].items.len() && m.heap[of].items[i] is .Unbound { i += width; m.spend(1)? }
+            if i >= m.heap[of].items.len() { return m.ended(it) }
+            m.heap[it].n = (i + width).to_i64()
+            let key = m.heap[of].items[i]
+            if kind is .Values { return .Some(m.heap[of].items[i + 1]) }
+            if kind is .Items { let value = m.heap[of].items[i + 1]; return .Some(m.tuple([key, value])) }
+            .Some(key)
+        }
+        _ => .None
+    }
+}
+
+fn Machine.ended(mut m: Machine, it: u64) -> Option<Value> { m.heap[it].extra = .Nothing; .None }
+
+/// All that something can be gone through for. Generators have to be made into lists before.
+fn Machine.all_of(mut m: Machine, v: Value) -> Vec<Value> fails { Trouble } {
+    let .Ref(at) = v else { fail m.not_iterable(v) }
+    let kind = m.heap[at].kind
+    match kind {
+        .List | .Tuple => { m.room(m.heap[at].items.len() * VALUE_BYTES)?; return m.heap[at].items.clone() }
+        .Dict | .Set | .FrozenSet => { m.room(m.heap[at].items.len() * VALUE_BYTES)?; return m.keys_at(at) }
+        .Range => m.room(m.range_len(at).to_u64().saturating_mul(VALUE_BYTES))?
+        .Text => m.room(m.heap[at].n.to_u64() * OBJECT_BYTES)?
+        .Generator => fail wrong("TypeError", "a generator can't be used here. Make a list of it first")
+        _ => {}
+    }
+    let it = m.at(m.iterate(v)?)
+    let all: Vec<Value> = []
+    while m.next_of(it)? is .Some(item) {
+        m.spend(1)?
+        all.push(item)
+        if m.bytes + all.len() * VALUE_BYTES > m.limits.bytes * 2 { fail out_of_memory() }
+    }
+    all
+}

@@ -1,0 +1,537 @@
+namespace agent.code
+
+const SECOND: i64 = 1000000
+const DAY: i64 = 86400000000
+
+/// What dates and times are compared by.
+fn Machine.moment(m: Machine, at: u64) -> i64 { m.heap[at].n - (whole_of(m.heap[at].extra) ?? 0) * SECOND }
+
+fn too_far() -> Trouble { wrong("OverflowError", "date value out of range") }
+
+/// 1 January of the year 1, and of the year 10000.
+const FIRST_DAY: i64 = -719162
+const END_OF_DAYS: i64 = 2932897
+
+fn Machine.new_date(mut m: Machine, days: i64) -> Value fails { Trouble } {
+    if days < FIRST_DAY || days >= END_OF_DAYS { fail too_far() }
+    m.add(Object { kind: .Date, n: days })
+}
+
+fn Machine.new_datetime(mut m: Machine, n: i64, offset: Value) -> Value fails { Trouble } {
+    if n < FIRST_DAY * DAY || n >= END_OF_DAYS * DAY { fail too_far() }
+    m.add(Object { kind: .DateTime, n, extra: offset })
+}
+
+/// Adds or multiplies spans of time, if the result isn't too long.
+fn span(op: BinaryOp, a: i64, b: i64) -> i64 fails { Trouble } { if whole_result(op, a, b)? is .Whole(n) { n } else { fail too_far() } }
+
+fn Machine.new_delta(mut m: Machine, n: i64) -> Value fails { Trouble } {
+    if n == std.i64.MIN { fail too_far() }
+    m.add(Object { kind: .TimeDelta, n })
+}
+
+fn shown_number(n: i64, width: u64, is_bare: bool) -> str { if is_bare { "$n" } else { wide(n, width) } }
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+fn wide(n: i64, width: u64) -> str { let s = "$n"; "${zeros(if s.len() < width { width - s.len() } else { 0 })}$s" }
+
+fn date_text(days: i64) -> str { let d = std.time.civil_from_days(days); "${wide(d.year.to_i64(), 4)}-${two(d.month.to_i64())}-${two(d.day.to_i64())}" }
+
+fn clock_text(n: i64) -> str {
+    let part = n % SECOND
+    let seconds = n / SECOND
+    "${two(seconds / 3600)}:${two(seconds / 60 % 60)}:${two(seconds % 60)}${if part == 0 { "" } else { ".${wide(part, 6)}" }}"
+}
+
+fn offset_text(seconds: i64, colon: str) -> str {
+    let size = if seconds < 0 { 0 - seconds } else { seconds }
+    "${if seconds < 0 { "-" } else { "+" }}${two(size / 3600)}$colon${two(size / 60 % 60)}"
+}
+
+/// How a date or time is shown by `str` and `repr`.
+fn Machine.time_text(m: Machine, at: u64, is_exact: bool) -> str {
+    let n = m.heap[at].n
+    let days = n.div_floor(DAY)
+    let rest = n.rem_floor(DAY)
+    match m.heap[at].kind {
+        .Date => { if !is_exact { return date_text(n) }; let d = std.time.civil_from_days(n); "datetime.date(${d.year}, ${d.month.to_i64()}, ${d.day.to_i64()})" }
+        .TimeOfDay => if is_exact { "datetime.time(${rest / SECOND / 3600}, ${rest / SECOND / 60 % 60}${seconds_shown(rest)})" } else { clock_text(rest) }
+        .DateTime => {
+            let offset = whole_of(m.heap[at].extra)
+            if !is_exact { return "${date_text(days)} ${clock_text(rest)}${if offset is .Some(s) { offset_text(s, ":") } else { "" }}" }
+            let d = std.time.civil_from_days(days)
+            let zone = if offset is .Some(s) { ", tzinfo=${zone_shown(s)}" } else { "" }
+            "datetime.datetime(${d.year}, ${d.month.to_i64()}, ${d.day.to_i64()}, ${rest / SECOND / 3600}, ${rest / SECOND / 60 % 60}${seconds_shown(rest)}$zone)"
+        }
+        .TimeZone => if is_exact { zone_shown(n) } else if n == 0 { "UTC" } else { "UTC${offset_text(n, ":")}" }
+        _ => {
+            if is_exact {
+                let parts: Vec<str> = []
+                if days != 0 { parts.push("days=$days") }
+                if rest / SECOND != 0 { parts.push("seconds=${rest / SECOND}") }
+                if rest % SECOND != 0 { parts.push("microseconds=${rest % SECOND}") }
+                return "datetime.timedelta(${if parts.is_empty() { "0" } else { std.text.join(parts, ", ") }})"
+            }
+            let clock = "${rest / SECOND / 3600}:${two(rest / SECOND / 60 % 60)}:${two(rest / SECOND % 60)}${if rest % SECOND == 0 { "" } else { ".${wide(rest % SECOND, 6)}" }}"
+            if days == 0 { clock } else { "$days day${if days == 1 || days == -1 { "" } else { "s" }}, $clock" }
+        }
+    }
+}
+
+fn seconds_shown(rest: i64) -> str {
+    let seconds = rest / SECOND % 60
+    let part = rest % SECOND
+    if part != 0 { ", $seconds, $part" } else if seconds != 0 { ", $seconds" } else { "" }
+}
+
+fn zone_shown(seconds: i64) -> str {
+    if seconds == 0 { return "datetime.timezone.utc" }
+    if seconds > 0 { "datetime.timezone(datetime.timedelta(seconds=$seconds))" } else { "datetime.timezone(datetime.timedelta(days=-1, seconds=${86400 + seconds}))" }
+}
+
+fn Machine.time_field(mut m: Machine, at: u64, name: str) -> Option<Value> {
+    let n = m.heap[at].n
+    let kind = m.heap[at].kind
+    let days = if kind is .Date { n } else { n.div_floor(DAY) }
+    let rest = n.rem_floor(DAY)
+    if kind is .TimeDelta { return match name { "days" => .Some(.Whole(days)), "seconds" => .Some(.Whole(rest / SECOND)), "microseconds" => .Some(.Whole(rest % SECOND)), _ => .None } }
+    if kind is .Date | .DateTime {
+        let d = std.time.civil_from_days(days)
+        match name { "year" => return .Some(.Whole(d.year.to_i64())), "month" => return .Some(.Whole(d.month.to_i64())), "day" => return .Some(.Whole(d.day.to_i64())), _ => {} }
+    }
+    if kind is .Date { return .None }
+    match name {
+        "hour" => .Some(.Whole(rest / SECOND / 3600))
+        "minute" => .Some(.Whole(rest / SECOND / 60 % 60))
+        "second" => .Some(.Whole(rest / SECOND % 60))
+        "microsecond" => .Some(.Whole(rest % SECOND))
+        "tzinfo" => .Some(if whole_of(m.heap[at].extra) is .Some(s) { m.add(Object { kind: .TimeZone, n: s }) } else { .Nothing })
+        _ => .None
+    }
+}
+
+/// Adding, subtracting and dividing dates and spans of time. Nothing if they don't go together.
+fn Machine.time_result(mut m: Machine, op: BinaryOp, a: Value, b: Value) -> Option<Value> fails { Trouble } {
+    let left = m.kind(a)
+    let right = m.kind(b)
+    let x = if a is .Ref { at } { m.heap[at].n } else { 0i64 }
+    let y = if b is .Ref { at } { m.heap[at].n } else { 0i64 }
+    if left is .TimeDelta && right is .TimeDelta {
+        return match op {
+            .Add => .Some(m.new_delta(span(op, x, y)?)?)
+            .Subtract => .Some(m.new_delta(span(op, x, y)?)?)
+            .Divide => { if y == 0 { fail wrong("ZeroDivisionError", "division by zero") }; .Some(.Real(x.to_f64() / y.to_f64())) }
+            .FloorDivide => { if y == 0 { fail wrong("ZeroDivisionError", "division by zero") }; .Some(.Whole(x.div_floor(y))) }
+            .Remainder => { if y == 0 { fail wrong("ZeroDivisionError", "division by zero") }; .Some(m.new_delta(x.rem_floor(y))?) }
+            _ => .None
+        }
+    }
+    if left is .TimeDelta && real_of(b) is .Some(by) {
+        match op {
+            .Multiply => return .Some(m.new_delta(if whole_of(b) is .Some(n) { span(op, x, n)? } else { m.micros(x.to_f64() * by)? })?)
+            .Divide | .FloorDivide => {
+                if by == 0.0 { fail wrong("ZeroDivisionError", "division by zero") }
+                if op is .FloorDivide && whole_of(b) is .Some(n) { return .Some(m.new_delta(x.div_floor(n))?) }
+                return .Some(m.new_delta(m.micros(x.to_f64() / by)?)?)
+            }
+            _ => return .None
+        }
+    }
+    if right is .TimeDelta && real_of(a) is .Some(_) && op is .Multiply { return m.time_result(op, b, a)? }
+    if op is .Add && left is .TimeDelta && (right is .Date | .DateTime) { return m.time_result(op, b, a)? }
+    if (op is .Add | .Subtract) && right is .TimeDelta {
+        let by = if op is .Add { y } else { 0 - y }
+        if left is .Date { return .Some(m.new_date(x + by.div_floor(DAY))?) }
+        if left is .DateTime { return .Some(m.new_datetime(x.saturating_add(by), m.heap[m.at(a)].extra)?) }
+    }
+    if op is .Subtract && left == right {
+        if left is .Date { return .Some(m.new_delta((x - y) * DAY)?) }
+        if left is .DateTime {
+            if (m.heap[m.at(a)].extra is .Nothing) != (m.heap[m.at(b)].extra is .Nothing) { fail wrong("TypeError", "can't subtract offset-naive and offset-aware datetimes") }
+            return .Some(m.new_delta(m.moment(m.at(a)) - m.moment(m.at(b)))?)
+        }
+    }
+    .None
+}
+
+fn Machine.micros(_m: Machine, x: f64) -> i64 fails { Trouble } {
+    if !x.is_finite() || x.abs() > 8.0e18 { fail wrong("OverflowError", "date value out of range") }
+    x.round_ties_even().to_i64()
+}
+
+fn weekday_of(days: i64) -> i64 { (days + 3).rem_floor(7) }
+
+fn day_of_year(days: i64) -> i64 { days - std.time.days_from_civil(std.time.Date { year: std.time.civil_from_days(days).year, month: 1, day: 1 }) + 1 }
+
+/// The year, week and weekday that a date has by ISO 8601.
+fn iso_week(days: i64) -> (i64, i64, i64) {
+    let thursday = days - weekday_of(days) + 3
+    (std.time.civil_from_days(thursday).year.to_i64(), (day_of_year(thursday) - 1) / 7 + 1, weekday_of(days) + 1)
+}
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const DAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+fn Machine.time_formatted(m: Machine, at: u64, format: str) -> str fails { Trouble } {
+    let kind = m.heap[at].kind
+    let n = m.heap[at].n
+    let days = if kind is .Date { n } else if kind is .TimeOfDay { -25567i64 } else { n.div_floor(DAY) }
+    let rest = if kind is .Date { 0i64 } else { n.rem_floor(DAY) }
+    let offset = whole_of(m.heap[at].extra)
+    let d = std.time.civil_from_days(days)
+    let hour = rest / SECOND / 3600
+    let twelve = if hour % 12 == 0 { 12i64 } else { hour % 12 }
+    let out = ""
+    let i: u64 = 0
+    while i < format.len() {
+        if format.byte(i) != '%' || i + 1 >= format.len() { let size = std.text.decode_char(format, i).len; out.push(format[i..i + size]); i += size; continue }
+        i += 1
+        let bare = format.byte(i) == '-' && i + 1 < format.len()
+        if bare { i += 1 }
+        let code = format.byte(i)
+        match code {
+            'Y' => out.push(wide(d.year.to_i64(), 4))
+            'y' => out.push(shown_number(d.year.to_i64() % 100, 2, bare))
+            'm' => out.push(shown_number(d.month.to_i64(), 2, bare))
+            'd' => out.push(shown_number(d.day.to_i64(), 2, bare))
+            'e' => { let day = "${d.day.to_i64()}"; if day.len() < 2 && !bare { out.push(" ") }; out.push(day) }
+            'H' => out.push(shown_number(hour, 2, bare))
+            'I' => out.push(shown_number(twelve, 2, bare))
+            'M' => out.push(shown_number(rest / SECOND / 60 % 60, 2, bare))
+            'S' => out.push(shown_number(rest / SECOND % 60, 2, bare))
+            'f' => out.push(wide(rest % SECOND, 6))
+            'j' => out.push(shown_number(day_of_year(days), 3, bare))
+            'B' => out.push(MONTHS[d.month.to_u64() - 1])
+            'b' | 'h' => out.push(MONTHS[d.month.to_u64() - 1][0..3])
+            'A' => out.push(DAYS[weekday_of(days).to_u64()])
+            'a' => out.push(DAYS[weekday_of(days).to_u64()][0..3])
+            'p' => out.push(if hour < 12 { "AM" } else { "PM" })
+            'u' => out.push("${weekday_of(days) + 1}")
+            'w' => out.push("${(weekday_of(days) + 1) % 7}")
+            'V' => { let (_, week, _) = iso_week(days); out.push(shown_number(week, 2, bare)) }
+            'G' => { let (year, _, _) = iso_week(days); out.push(wide(year, 4)) }
+            'U' => out.push(shown_number((day_of_year(days) + 6 - (weekday_of(days) + 1) % 7) / 7, 2, bare))
+            'W' => out.push(shown_number((day_of_year(days) + 6 - weekday_of(days)) / 7, 2, bare))
+            'F' => out.push(date_text(days))
+            'T' | 'X' => out.push(clock_text(rest - rest % SECOND))
+            'R' => out.push("${two(hour)}:${two(rest / SECOND / 60 % 60)}")
+            'D' | 'x' => out.push("${two(d.month.to_i64())}/${two(d.day.to_i64())}/${two(d.year.to_i64() % 100)}")
+            'c' => out.push("${DAYS[weekday_of(days).to_u64()][0..3]} ${MONTHS[d.month.to_u64() - 1][0..3]} ${if d.day < 10 { " " } else { "" }}${d.day.to_i64()} ${clock_text(rest - rest % SECOND)} ${wide(d.year.to_i64(), 4)}")
+            'z' => if offset is .Some(s) { out.push(offset_text(s, "")) }
+            'Z' => if offset is .Some(s) { out.push(if s == 0 { "UTC" } else { "UTC${offset_text(s, ":")}" }) }
+            's' => out.push("${m.moment(at) / SECOND}")
+            '%' => out.push("%")
+            _ => { out.push("%"); if bare { out.push("-") }; let size = std.text.decode_char(format, i).len; out.push(format[i..i + size]); i += size; continue }
+        }
+        i += 1
+    }
+    out
+}
+
+fn Machine.iso_text(m: Machine, at: u64, sep: str, parts: str) -> str fails { Trouble } {
+    let n = m.heap[at].n
+    let rest = n.rem_floor(DAY)
+    let clock = match parts {
+        "auto" => clock_text(rest)
+        "seconds" => clock_text(rest - rest % SECOND)
+        "minutes" => "${two(rest / SECOND / 3600)}:${two(rest / SECOND / 60 % 60)}"
+        "hours" => two(rest / SECOND / 3600)
+        "milliseconds" => "${clock_text(rest - rest % SECOND)}.${wide(rest % SECOND / 1000, 3)}"
+        "microseconds" => "${clock_text(rest - rest % SECOND)}.${wide(rest % SECOND, 6)}"
+        _ => fail wrong("ValueError", "Unknown timespec value")
+    }
+    match m.heap[at].kind {
+        .Date => date_text(n)
+        .TimeOfDay => clock
+        _ => "${date_text(n.div_floor(DAY))}$sep$clock${if whole_of(m.heap[at].extra) is .Some(s) { offset_text(s, ":") } else { "" }}"
+    }
+}
+
+/// The offset of a time zone, or nothing.
+fn Machine.offset_of(m: Machine, v: Value) -> Value fails { Trouble } {
+    if v is .Unbound | .Nothing { return .Nothing }
+    if !(m.kind(v) is .TimeZone) { fail wrong("TypeError", "tzinfo argument must be None or of a tzinfo subclass, not type '${m.type_name(v)}'") }
+    .Whole(m.heap[m.at(v)].n)
+}
+
+/// The first day of a month, which may be after December.
+fn month_start(year: i64, month: i64) -> i64 {
+    std.time.days_from_civil(std.time.add_months(std.time.Date { year: year.to_i32(), month: 1, day: 1 }, month - 1))
+}
+
+fn month_length(year: i64, month: i64) -> i64 { month_start(year, month + 1) - month_start(year, month) }
+
+fn days_of(year: i64, month: i64, day: i64) -> i64 fails { Trouble } {
+    if year < 1 || year > 9999 { fail wrong("ValueError", "year must be in 1..9999, not $year") }
+    if month < 1 || month > 12 { fail wrong("ValueError", "month must be in 1..12, not $month") }
+    let most = month_length(year, month)
+    if day < 1 || day > most { fail wrong("ValueError", "day ${if day < 1 || day > 31 { "" } else { "$day " }}must be in range 1..$most for month $month in year $year") }
+    month_start(year, month) + day - 1
+}
+
+fn clock_of(hour: i64, minute: i64, second: i64, micro: i64) -> i64 fails { Trouble } {
+    if hour < 0 || hour > 23 { fail wrong("ValueError", "hour must be in 0..23, not $hour") }
+    if minute < 0 || minute > 59 { fail wrong("ValueError", "minute must be in 0..59, not $minute") }
+    if second < 0 || second > 59 { fail wrong("ValueError", "second must be in 0..59, not $second") }
+    if micro < 0 || micro > 999999 { fail wrong("ValueError", "microsecond must be in 0..999999, not $micro") }
+    ((hour * 60 + minute) * 60 + second) * SECOND + micro
+}
+
+fn Machine.time_method(mut m: Machine, at: u64, name: str, move args: Vec<Value>, move kw: Vec<Named>) -> Value fails { Trouble } {
+    let kind = m.heap[at].kind
+    let n = m.heap[at].n
+    let days = if kind is .Date { n } else { n.div_floor(DAY) }
+    match name {
+        "total_seconds" => .Real(n.to_f64() / 1000000.0)
+        "isoformat" => {
+            let given = m.fitted(name, args, kw, if kind is .TimeOfDay { "timespec" } else { "sep timespec" }, 0)?
+            let sep = if kind is .TimeOfDay || given[0] is .Unbound { "T" } else { m.text_arg(given[0], "sep")?.clone() }
+            let last = given[given.len() - 1]
+            let parts = if last is .Unbound { "auto" } else { m.text_arg(last, "timespec")?.clone() }
+            let out = m.iso_text(at, sep, parts)?
+            m.text(out)
+        }
+        "strftime" => { let given = m.fitted(name, args, kw, "format", 1)?; let format = m.text_arg(given[0], "strftime() argument 1")?.clone(); m.room(format.len() * 16)?; let out = m.time_formatted(at, format)?; m.text(out) }
+        "weekday" => .Whole(weekday_of(days))
+        "isoweekday" => .Whole(weekday_of(days) + 1)
+        "isocalendar" => { let (year, week, day) = iso_week(days); m.tuple([.Whole(year), .Whole(week), .Whole(day)]) }
+        "toordinal" => .Whole(days - FIRST_DAY + 1)
+        "date" => m.new_date(days)?
+        "time" => m.add(Object { kind: .TimeOfDay, n: n.rem_floor(DAY) })
+        "timestamp" => .Real(m.moment(at).to_f64() / 1000000.0)
+        "utcoffset" => if whole_of(m.heap[at].extra) is .Some(s) { m.new_delta(s * SECOND)? } else { .Nothing }
+        "astimezone" => {
+            let given = m.fitted(name, args, kw, "tz", 0)?
+            let to: Value = if given[0] is .Unbound | .Nothing { .Whole(0) } else { m.offset_of(given[0])? }
+            m.new_datetime(m.moment(at) + (whole_of(to) ?? 0) * SECOND, to)?
+        }
+        "replace" => {
+            let d = std.time.civil_from_days(days)
+            let rest = n.rem_floor(DAY)
+            let own: Vec<i64> = [d.year.to_i64(), d.month.to_i64(), d.day.to_i64(), rest / SECOND / 3600, rest / SECOND / 60 % 60, rest / SECOND % 60, rest % SECOND]
+            let names = match kind { .Date => "year month day", .TimeOfDay => "hour minute second microsecond", _ => "year month day hour minute second microsecond tzinfo" }
+            let given = m.fitted(name, args, kw, names, 0)?
+            let first: u64 = if kind is .TimeOfDay { 3 } else { 0 }
+            for i in 0..std.num.min(given.len(), 7) { if !(given[i] is .Unbound) { own[first + i] = m.whole_arg(given[i])? } }
+            let clock = clock_of(own[3], own[4], own[5], own[6])?
+            if kind is .TimeOfDay { return m.add(Object { kind, n: clock }) }
+            let new = days_of(own[0], own[1], own[2])?
+            if kind is .Date { return m.new_date(new)? }
+            let offset = if given[7] is .Unbound { m.heap[at].extra } else { m.offset_of(given[7])? }
+            m.new_datetime(new * DAY + clock, offset)?
+        }
+        _ => fail m.no_attribute(.Ref(at), name)
+    }
+}
+
+/// Reads whole numbers and signs in a text one after the other.
+struct Reader { text: str, at: u64 = 0 }
+
+fn Reader.digits(mut r: Reader, least: u64, most: u64) -> Option<i64> {
+    let start = r.at
+    while r.at < r.text.len() && r.at - start < most && std.text.is_ascii_digit(r.text.byte(r.at)) { r.at += 1 }
+    if r.at - start < least { return .None }
+    .Some(std.num.parse_i64(r.text[start..r.at].clone()) ?? 0)
+}
+
+fn has_at(text: str, at: u64, s: str) -> bool {
+    if at + s.len() > text.len() { return false }
+    for i in 0..s.len() { if text.byte(at + i) != s.byte(i) { return false } }
+    true
+}
+
+/// Whether a word is there, in small or capital letters.
+fn has_word_at(text: str, at: u64, word: str) -> bool {
+    if at + word.len() > text.len() { return false }
+    for i in 0..word.len() { if std.text.ascii_lower(text.byte(at + i)) != std.text.ascii_lower(word.byte(i)) { return false } }
+    true
+}
+
+fn Reader.skips(mut r: Reader, s: str) -> bool {
+    if s.is_empty() || !has_at(r.text, r.at, s) { return false }
+    r.at += s.len()
+    true
+}
+
+fn Reader.offset(mut r: Reader) -> Option<i64> {
+    if r.skips("Z") || r.skips("z") { return .Some(0) }
+    let sign: i64 = if r.skips("+") { 1 } else if r.skips("-") { -1 } else { return .None }
+    let hours = r.digits(2, 2)?
+    let _ = r.skips(":")
+    let minutes = r.digits(2, 2)?
+    if hours > 23 || minutes > 59 { return .None }
+    .Some(sign * (hours * 3600 + minutes * 60))
+}
+
+/// Up to six digits after the point, as microseconds.
+fn Reader.fraction(mut r: Reader) -> Option<i64> {
+    let start = r.at
+    let part = r.digits(1, 6)?
+    for _i in 0..6 - (r.at - start) { part *= 10 }
+    while r.at < r.text.len() && std.text.is_ascii_digit(r.text.byte(r.at)) { r.at += 1 }
+    .Some(part)
+}
+
+fn Machine.not_iso(m: Machine, s: str) -> Trouble { wrong("ValueError", "Invalid isoformat string: ${quoted(s)}") }
+
+/// `date.fromisoformat` and `datetime.fromisoformat`
+fn Machine.from_iso(mut m: Machine, s: str, kind: Kind) -> Value fails { Trouble } {
+    let r = Reader { text: s.clone() }
+    let bad = m.not_iso(s)
+    let days: i64 = 0
+    if !(kind is .TimeOfDay) {
+        let .Some(year) = r.digits(4, 4) else { fail bad }
+        let dashes = r.skips("-")
+        let .Some(month) = r.digits(2, 2) else { fail bad }
+        if r.skips("-") != dashes { fail bad }
+        let .Some(day) = r.digits(2, 2) else { fail bad }
+        days = days_of(year, month, day)?
+        if kind is .Date { if r.at < s.len() { fail bad }; return m.new_date(days)? }
+        if r.at == s.len() { return m.new_datetime(days * DAY, .Nothing)? }
+        r.at += std.text.decode_char(s, r.at).len
+    }
+    let .Some(hour) = r.digits(2, 2) else { fail bad }
+    let parts: Vec<i64> = [0, 0]
+    for i in 0..2 {
+        if !r.skips(":") && !(r.at < s.len() && std.text.is_ascii_digit(s.byte(r.at))) { break }
+        let .Some(part) = r.digits(2, 2) else { fail bad }
+        parts[i] = part
+    }
+    let micro: i64 = 0
+    if r.skips(".") || r.skips(",") { let .Some(part) = r.fraction() else { fail bad }; micro = part }
+    let clock = clock_of(hour, parts[0], parts[1], micro)?
+    let offset: Value = .Nothing
+    if r.at < s.len() { let .Some(seconds) = r.offset() else { fail bad }; offset = .Whole(seconds) }
+    if r.at < s.len() { fail bad }
+    if kind is .TimeOfDay { return m.add(Object { kind, n: clock }) }
+    m.new_datetime(days * DAY + clock, offset)?
+}
+
+fn Reader.word(mut r: Reader, words: [str], is_short: bool) -> Option<i64> {
+    for i in 0..words.len {
+        let word = if is_short { words[i][0..3].clone() } else { words[i].clone() }
+        if has_word_at(r.text, r.at, word) { r.at += word.len(); return .Some(i.to_i64()) }
+    }
+    .None
+}
+
+fn Machine.parsed_time(mut m: Machine, s: str, format: str) -> Value fails { Trouble } {
+    m.spend(s.len() + format.len() * 2)?
+    let bad = wrong("ValueError", "time data ${quoted(s)} does not match format ${quoted(format)}")
+    let r = Reader { text: s.clone() }
+    let year: i64 = 1900
+    let month: i64 = 1
+    let day: i64 = 1
+    let hour: i64 = 0
+    let minute: i64 = 0
+    let second: i64 = 0
+    let micro: i64 = 0
+    let is_twelve = false
+    let is_afternoon = false
+    let of_year: Option<i64> = .None
+    let offset: Value = .Nothing
+    let full = format.replace("%F", "%Y-%m-%d").replace("%T", "%H:%M:%S").replace("%R", "%H:%M").replace("%D", "%m/%d/%y").replace("%-", "%")
+    let i: u64 = 0
+    while i < full.len() {
+        let c = std.text.decode_char(full, i)
+        if is_space(c.c) {
+            while r.at < s.len() && is_space(std.text.decode_char(s, r.at).c) { r.at += std.text.decode_char(s, r.at).len }
+            i += c.len
+            continue
+        }
+        if c.c != 37 || i + 1 >= full.len() { if !r.skips(full[i..i + c.len].clone()) { fail bad }; i += c.len; continue }
+        let read: Option<i64> = match full.byte(i + 1) {
+            'Y' => { let v = r.digits(4, 4); year = v ?? 0; v }
+            'y' => { let v = r.digits(2, 2); let two_digits = v ?? 0; year = if two_digits < 69 { 2000 + two_digits } else { 1900 + two_digits }; v }
+            'm' => { let v = r.digits(1, 2); month = v ?? 0; v }
+            'd' | 'e' => { let v = r.digits(1, 2); day = v ?? 0; v }
+            'H' => { let v = r.digits(1, 2); hour = v ?? 0; v }
+            'I' => { let v = r.digits(1, 2); hour = v ?? 0; is_twelve = true; if hour < 1 || hour > 12 { fail bad }; v }
+            'M' => { let v = r.digits(1, 2); minute = v ?? 0; v }
+            'S' => { let v = r.digits(1, 2); second = v ?? 0; v }
+            'f' => { let v = r.fraction(); micro = v ?? 0; v }
+            'j' => { let v = r.digits(1, 3); of_year = v; v }
+            'B' => { let v = r.word(MONTHS, false); month = (v ?? 0) + 1; v }
+            'b' | 'h' => { let v = r.word(MONTHS, true); month = (v ?? 0) + 1; v }
+            'A' => r.word(DAYS, false)
+            'a' => r.word(DAYS, true)
+            'p' => { if r.skips("PM") || r.skips("pm") { is_afternoon = true; .Some(1) } else if r.skips("AM") || r.skips("am") { .Some(0) } else { .None } }
+            'z' => { let v = r.offset(); offset = .Whole(v ?? 0); v }
+            'Z' => if r.skips("UTC") || r.skips("GMT") { .Some(0) } else { .None }
+            '%' => if r.skips("%") { .Some(0) } else { .None }
+            other => fail wrong("ValueError", "'${std.text.from_scalar(other.to_u32())}' is a bad directive in format ${quoted(format)}")
+        }
+        if read is .None { fail bad }
+        i += 2
+    }
+    if r.at < s.len() { fail wrong("ValueError", "unconverted data remains: ${s[r.at..s.len()]}") }
+    if is_twelve { hour = hour % 12 + if is_afternoon { 12 } else { 0 } }
+    if month > 12 || month < 1 || hour > 23 || minute > 59 || second > 61 { fail bad }
+    let last = month_length(year, month)
+    if of_year is .None && (day < 1 || day > last) { fail wrong("ValueError", "day is out of range for month") }
+    let days = if of_year is .Some(nth) { days_of(year, 1, 1)? + nth - 1 } else { days_of(year, month, day)? }
+    m.new_datetime(days * DAY + clock_of(hour, minute, second, micro)?, offset)?
+}
+
+/// The types of the module `datetime`, and their class methods.
+fn Machine.call_time(mut m: Machine, name: str, move args: Vec<Value>, move kw: Vec<Named>) -> Value fails { Trouble } {
+    let own = name[9..name.len()].clone()
+    match own {
+        "date" => { let g = m.fitted("date", args, kw, "year month day", 3)?; let days = days_of(m.whole_arg(g[0])?, m.whole_arg(g[1])?, m.whole_arg(g[2])?)?; m.new_date(days)? }
+        "datetime" => {
+            let g = m.fitted("datetime", args, kw, "year month day hour minute second microsecond tzinfo", 3)?
+            let days = days_of(m.whole_arg(g[0])?, m.whole_arg(g[1])?, m.whole_arg(g[2])?)?
+            let parts: Vec<i64> = []
+            for i in 3..7 { parts.push(if g[i] is .Unbound { 0 } else { m.whole_arg(g[i])? }) }
+            m.new_datetime(days * DAY + clock_of(parts[0], parts[1], parts[2], parts[3])?, m.offset_of(g[7])?)?
+        }
+        "time" => {
+            let g = m.fitted("time", args, kw, "hour minute second microsecond", 0)?
+            let parts: Vec<i64> = []
+            for i in 0..4 { parts.push(if g[i] is .Unbound { 0 } else { m.whole_arg(g[i])? }) }
+            m.add(Object { kind: .TimeOfDay, n: clock_of(parts[0], parts[1], parts[2], parts[3])? })
+        }
+        "timedelta" => {
+            let g = m.fitted("timedelta", args, kw, "days seconds microseconds milliseconds minutes hours weeks", 0)?
+            let sizes: Vec<i64> = [DAY, SECOND, 1, 1000, 60 * SECOND, 3600 * SECOND, 7 * DAY]
+            let whole: i64 = 0
+            let part: f64 = 0.0
+            for i in 0..7 {
+                if g[i] is .Unbound { continue }
+                if whole_of(g[i]) is .Some(n) { if whole_result(.Multiply, n, sizes[i])? is .Whole { n: made } { if whole_result(.Add, whole, made)? is .Whole { n: sum } { whole = sum } } } else { part += m.real_arg(g[i])? * sizes[i].to_f64() }
+            }
+            if whole_result(.Add, whole, m.micros(part)?)? is .Whole { n } { m.new_delta(n)? } else { .Nothing }
+        }
+        "timezone" => {
+            let g = m.fitted("timezone", args, kw, "offset name", 1)?
+            if !(m.kind(g[0]) is .TimeDelta) { fail wrong("TypeError", "timezone() argument 1 must be datetime.timedelta, not ${m.type_name(g[0])}") }
+            let n = m.heap[m.at(g[0])].n
+            if n <= 0 - DAY || n >= DAY { fail wrong("ValueError", "offset must be a timedelta strictly between -timedelta(hours=24) and timedelta(hours=24)") }
+            m.add(Object { kind: .TimeZone, n: n / SECOND })
+        }
+        "date.today" => { let now = m.time()?; m.new_date(now.div_floor(DAY))? }
+        "datetime.today" | "datetime.utcnow" => { let now = m.time()?; m.new_datetime(now, .Nothing)? }
+        "datetime.now" => { let g = m.fitted("now", args, kw, "tz", 0)?; let zone = m.offset_of(g[0])?; let now = m.time()?; m.new_datetime(now + (whole_of(zone) ?? 0) * SECOND, zone)? }
+        "date.fromisoformat" | "datetime.fromisoformat" | "time.fromisoformat" => {
+            let g = m.fitted("fromisoformat", args, kw, "date_string", 1)?
+            let s = m.text_arg(g[0], "fromisoformat: argument")?.clone()
+            m.from_iso(s, if own.starts_with("datetime") { .DateTime } else if own.starts_with("date") { .Date } else { .TimeOfDay })?
+        }
+        "datetime.strptime" => { let g = m.fitted("strptime", args, kw, "date_string format", 2)?; let s = m.text_arg(g[0], "strptime() argument 1")?.clone(); let format = m.text_arg(g[1], "strptime() argument 2")?.clone(); m.parsed_time(s, format)? }
+        "datetime.fromtimestamp" | "datetime.utcfromtimestamp" | "date.fromtimestamp" => {
+            let g = m.fitted("fromtimestamp", args, kw, "timestamp tz", 1)?
+            let n = m.micros(m.real_arg(g[0])? * 1000000.0)?
+            if own.starts_with("date.") { return m.new_date(n.div_floor(DAY))? }
+            let zone = m.offset_of(g[1])?
+            m.new_datetime(n + (whole_of(zone) ?? 0) * SECOND, zone)?
+        }
+        "date.fromordinal" => { let g = m.fitted("fromordinal", args, kw, "n", 1)?; m.new_date(m.whole_arg(g[0])?.saturating_add(FIRST_DAY - 1))? }
+        "datetime.combine" => {
+            let g = m.fitted("combine", args, kw, "date time tzinfo", 2)?
+            if !(m.kind(g[0]) is .Date | .DateTime) || !(m.kind(g[1]) is .TimeOfDay) { fail wrong("TypeError", "combine() needs a date and a time") }
+            let day = m.heap[m.at(g[0])].n
+            if m.kind(g[0]) is .DateTime { day = day.div_floor(DAY) }
+            m.new_datetime(day * DAY + m.heap[m.at(g[1])].n, m.offset_of(g[2])?)?
+        }
+        _ => fail wrong("AttributeError", "datetime.$own isn't supported here")
+    }
+}

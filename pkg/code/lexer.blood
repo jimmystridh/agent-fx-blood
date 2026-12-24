@@ -1,0 +1,366 @@
+namespace agent.code
+
+/// What is wrong with a program that can't be read.
+pub struct BadCode { why: str, line: u64 }
+
+@derive(Copy, Eq, Show)
+enum TokenKind { Name, Whole, Real, Text, Format, Sign, Newline, Indent, Dedent, End }
+
+struct Token { kind: TokenKind, text: str, line: u64, pieces: Vec<Piece> = [] }
+
+/// A part of an f-string: text as it is, or an expression with how to show it.
+struct Piece {
+    text: str = ""
+    is_expression: bool = false
+    conversion: str = ""
+    /// The format, which can hold expressions too.
+    format: Vec<Piece> = []
+}
+
+struct Lexer { source: str, at: u64 = 0, line: u64 = 1, brackets: u64 = 0, indents: Vec<u64> = [], tokens: Vec<Token> = [] }
+
+const LONGEST_SOURCE: u64 = 100000
+const DEEPEST_INDENT: u64 = 40
+const SIGNS: [str; 47] = [
+    "**=", "//=", ">>=", "<<=", "...", "**", "//", ">>", "<<", "<=", ">=", "==", "!=", "->", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ":=", "@=",
+    "+", "-", "*", "/", "%", "&", "|", "^", "~", "<", ">", "(", ")", "[", "]", "{", "}", ",", ":", ".", ";", "=", "@",
+]
+
+fn Lexer.bad(l: Lexer, why: str) -> BadCode { BadCode { why: why.clone(), line: l.line } }
+fn Lexer.byte(l: Lexer, at: u64) -> u8 { if at < l.source.len() { l.source.byte(at) } else { 0 } }
+fn Lexer.has(l: Lexer, text: str) -> bool { l.at + text.len() <= l.source.len() && matches_at(l.source, l.at, text) }
+
+fn matches_at(s: str, at: u64, text: str) -> bool {
+    for i in 0..text.len() { if s.byte(at + i) != text.byte(i) { return false } }
+    true
+}
+
+fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b >= 128 }
+
+fn tokens_of(source: str) -> Vec<Token> fails { BadCode } {
+    if source.len() > LONGEST_SOURCE { fail BadCode { why: "the program is too long", line: 1 } }
+    let l = Lexer { source: source.replace("\r\n", "\n"), indents: [0] }
+    l.lines()?
+    std.mem.take(mut l.tokens)
+}
+
+fn Lexer.add(mut l: Lexer, kind: TokenKind, text: str) { l.tokens.push(Token { kind, text: text.clone(), line: l.line }) }
+
+fn Lexer.lines(mut l: Lexer) fails { BadCode } {
+    let fresh = true
+    while l.at < l.source.len() {
+        if fresh && l.brackets == 0 {
+            fresh = false
+            if l.indentation()? { fresh = true; continue }
+        }
+        let b = l.byte(l.at)
+        match b {
+            ' ' | '\t' | '\r' | 12 => l.at += 1
+            '#' => while l.at < l.source.len() && l.byte(l.at) != '\n' { l.at += 1 }
+            '\\' => {
+                if l.byte(l.at + 1) != '\n' { fail l.bad("unexpected character after line continuation character") }
+                l.at += 2
+                l.line += 1
+            }
+            '\n' => {
+                if l.brackets == 0 { l.add(.Newline, ""); fresh = true }
+                l.at += 1
+                l.line += 1
+            }
+            _ => l.token(b)?
+        }
+    }
+    if l.brackets > 0 { fail l.bad("a bracket was never closed") }
+    if !fresh { l.add(.Newline, "") }
+    while l.indents.len() > 1 { let _ = l.indents.pop() ?? 0; l.add(.Dedent, "") }
+    l.add(.End, "")
+}
+
+/// Reads the spaces at the start of a line. True if there is nothing else on it.
+fn Lexer.indentation(mut l: Lexer) -> bool fails { BadCode } {
+    let width: u64 = 0
+    while l.byte(l.at) == ' ' || l.byte(l.at) == '\t' {
+        width = if l.byte(l.at) == '\t' { (width / 8 + 1) * 8 } else { width + 1 }
+        l.at += 1
+    }
+    let b = l.byte(l.at)
+    if b == '#' { while l.at < l.source.len() && l.byte(l.at) != '\n' { l.at += 1 } }
+    if l.at >= l.source.len() { return true }
+    if l.byte(l.at) == '\n' { l.at += 1; l.line += 1; return true }
+    if l.byte(l.at) == '\r' { l.at += 1; return true }
+    if width > l.indents[l.indents.len() - 1] {
+        if l.indents.len() >= DEEPEST_INDENT { fail l.bad("too many indentation levels") }
+        l.indents.push(width)
+        l.add(.Indent, "")
+    }
+    while width < l.indents[l.indents.len() - 1] { let _ = l.indents.pop() ?? 0; l.add(.Dedent, "") }
+    if width != l.indents[l.indents.len() - 1] { fail l.bad("unindent does not match any outer indentation level") }
+    false
+}
+
+fn Lexer.token(mut l: Lexer, b: u8) fails { BadCode } {
+    if std.text.is_ascii_digit(b) || (b == '.' && std.text.is_ascii_digit(l.byte(l.at + 1))) { return l.number()? }
+    if b == '"' || b == '\'' { return l.text("")? }
+    if is_name_byte(b) {
+        let from = l.at
+        while is_name_byte(l.byte(l.at)) { l.at += 1 }
+        let name = l.source[from..l.at].clone()
+        let next = l.byte(l.at)
+        if (next == '"' || next == '\'') && name.len() <= 2 {
+            let prefix = std.text.lower(name)
+            if prefix == "b" || prefix == "rb" || prefix == "br" { fail l.bad("bytes aren't supported here, only text") }
+            if prefix == "r" || prefix == "f" || prefix == "u" || prefix == "rf" || prefix == "fr" { return l.text(prefix)? }
+        }
+        return l.add(.Name, name)
+    }
+    for s in SIGNS {
+        if l.has(s) {
+            if s == "(" || s == "[" || s == "{" { l.brackets += 1 }
+            if s == ")" || s == "]" || s == "}" {
+                if l.brackets == 0 { fail l.bad("unmatched '$s'") }
+                l.brackets -= 1
+            }
+            l.add(.Sign, s)
+            l.at += s.len()
+            return
+        }
+    }
+    let c = std.text.decode_char(l.source, l.at)
+    fail l.bad("invalid character '${std.text.from_scalar(c.c)}'")
+}
+
+fn Lexer.digits(mut l: Lexer, radix: u8) -> str {
+    let out = ""
+    loop {
+        let b = l.byte(l.at)
+        let is_digit = if radix == 16 { std.text.is_ascii_hexdigit(b) } else { b >= '0' && b < '0' + radix }
+        if !is_digit && b != '_' { return out }
+        if is_digit { out.push(std.text.from_scalar(b.to_u32())) }
+        l.at += 1
+    }
+}
+
+const TOO_LARGE: str = "whole numbers can only have 64 bits here"
+
+fn Lexer.number(mut l: Lexer) fails { BadCode } {
+    let second = std.text.ascii_lower(l.byte(l.at + 1))
+    if l.byte(l.at) == '0' && (second == 'x' || second == 'o' || second == 'b') {
+        l.at += 2
+        let radix: u8 = if second == 'x' { 16 } else if second == 'o' { 8 } else { 2 }
+        let n = try { std.num.parse_i64_radix(l.digits(radix), radix)? } catch { _ => fail l.bad(TOO_LARGE) }
+        return l.add(.Whole, "$n")
+    }
+    let text = l.digits(10)
+    let is_real = false
+    if l.byte(l.at) == '.' {
+        is_real = true
+        l.at += 1
+        text.push(".")
+        text.push(l.digits(10))
+    }
+    if std.text.ascii_lower(l.byte(l.at)) == 'e' {
+        let sign = l.byte(l.at + 1)
+        let has_sign = sign == '+' || sign == '-'
+        if std.text.is_ascii_digit(l.byte(l.at + (if has_sign { 2 } else { 1 }))) {
+            is_real = true
+            text.push("e")
+            if sign == '-' { text.push("-") }
+            l.at += if has_sign { 2 } else { 1 }
+            text.push(l.digits(10))
+        }
+    }
+    if std.text.is_ascii_alpha(l.byte(l.at)) && !l.has("if") && !l.has("else") && !l.has("in") && !l.has("and") && !l.has("or") && !l.has("for") && !l.has("is") {
+        fail l.bad(if l.byte(l.at) == 'j' { "complex numbers aren't supported here" } else { "invalid decimal literal" })
+    }
+    if !is_real {
+        let n = try { std.num.parse_i64(text)? } catch { _ => fail l.bad(TOO_LARGE) }
+        text = "$n"
+    }
+    l.add(if is_real { .Real } else { .Whole }, text)
+}
+
+fn Lexer.text(mut l: Lexer, prefix: str) fails { BadCode } {
+    let line = l.line
+    let quote = l.byte(l.at)
+    let is_long = l.byte(l.at + 1) == quote && l.byte(l.at + 2) == quote
+    let marks: u64 = if is_long { 3 } else { 1 }
+    let is_raw = prefix.contains("r")
+    let is_format = prefix.contains("f")
+    l.at += marks
+    let from = l.at
+    let depth: u64 = 0
+    loop {
+        if l.at >= l.source.len() { fail BadCode { why: "unterminated string literal", line } }
+        let b = l.byte(l.at)
+        if b == '\n' {
+            if !is_long && depth == 0 { fail BadCode { why: "unterminated string literal", line } }
+            l.line += 1
+        }
+        if is_format && b == '{' { if l.byte(l.at + 1) == '{' && depth == 0 { l.at += 2; continue }; depth += 1 }
+        if is_format && b == '}' && depth > 0 { depth -= 1 }
+        if b == '\\' && depth == 0 { if l.byte(l.at + 1) == '\n' { l.line += 1 }; l.at += 2; continue }
+        if depth > 0 && (b == '"' || b == '\'') && !(b == quote && !is_long && !l.is_quoted_inside(b)) {
+            l.skip_inner(b, line)?
+            continue
+        }
+        if b == quote && (!is_long || (l.byte(l.at + 1) == quote && l.byte(l.at + 2) == quote)) { break }
+        l.at += 1
+    }
+    let raw = l.source[from..l.at].clone()
+    l.at += marks
+    if is_format { l.tokens.push(Token { kind: .Format, text: "", line, pieces: pieces_of(raw, is_raw, line, 0)? }) }
+    else { l.tokens.push(Token { kind: .Text, text: if is_raw { raw } else { unescaped(raw, line)? }, line }) }
+}
+
+/// Whether the same quote comes again on this line, so that it can be a text inside of an expression.
+fn Lexer.is_quoted_inside(l: Lexer, quote: u8) -> bool {
+    let at = l.at + 1
+    while at < l.source.len() && l.byte(at) != '\n' { if l.byte(at) == quote { return true }; at += 1 }
+    false
+}
+
+fn Lexer.skip_inner(mut l: Lexer, quote: u8, line: u64) fails { BadCode } {
+    l.at += 1
+    while l.byte(l.at) != quote {
+        if l.at >= l.source.len() || l.byte(l.at) == '\n' { fail BadCode { why: "unterminated string literal", line } }
+        l.at += if l.byte(l.at) == '\\' { 2 } else { 1 }
+    }
+    l.at += 1
+}
+
+fn unescaped(raw: str, line: u64) -> str fails { BadCode } {
+    if !raw.contains("\\") { return raw.clone() }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at: u64 = 0
+    while at < raw.len() {
+        let b = raw.byte(at)
+        if b != '\\' || at + 1 >= raw.len() { out.push_byte(b); at += 1; continue }
+        let e = raw.byte(at + 1)
+        at += 2
+        match e {
+            'n' => out.push_byte('\n')
+            't' => out.push_byte('\t')
+            'r' => out.push_byte('\r')
+            'a' => out.push_byte(7)
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'v' => out.push_byte(11)
+            '\\' | '\'' | '"' => out.push_byte(e)
+            '\n' => {}
+            'x' | 'u' | 'U' => {
+                let count: u64 = if e == 'x' { 2 } else if e == 'u' { 4 } else { 8 }
+                let end = std.num.min(at + count, raw.len())
+                let code = if raw.is_char_boundary(end) { std.num.parse_u64_radix(raw[at..end].clone(), 16) ?? std.u64.MAX } else { std.u64.MAX }
+                at = end
+                // Half of a pair can't be kept in UTF-8. Both halves together are one character.
+                if code >= 0xD800 && code < 0xDC00 && at + 6 <= raw.len() && raw.byte(at) == '\\' && raw.byte(at + 1) == 'u' && raw.is_char_boundary(at + 6) {
+                    let low = std.num.parse_u64_radix(raw[at + 2..at + 6].clone(), 16) ?? 0
+                    if low >= 0xDC00 && low < 0xE000 { code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00); at += 6 }
+                }
+                if code > 0x10FFFF || (code >= 0xD800 && code < 0xE000) { fail BadCode { why: "a \\${std.text.from_scalar(e.to_u32())} escape isn't a character", line } }
+                out.push_str(std.text.from_scalar(code.to_u32()))
+            }
+            'N' => fail BadCode { why: "characters by name aren't supported here", line }
+            '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+                let code = (e - '0').to_u32()
+                let n: u64 = 1
+                while n < 3 && at < raw.len() && raw.byte(at) >= '0' && raw.byte(at) <= '7' { code = code * 8 + (raw.byte(at) - '0').to_u32(); at += 1; n += 1 }
+                out.push_str(std.text.from_scalar(code))
+            }
+            _ => { out.push_byte('\\'); at -= 1 }
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => fail BadCode { why: "the text isn't valid", line } }
+}
+
+/// Takes the inside of an f-string apart, or the format in one of its expressions.
+fn pieces_of(raw: str, is_raw: bool, line: u64, depth: u64) -> Vec<Piece> fails { BadCode } {
+    if depth > 2 { fail BadCode { why: "f-string: expressions nested too deeply", line } }
+    let pieces: Vec<Piece> = []
+    let plain = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < raw.len() {
+        let b = raw.byte(at)
+        let is_twice = at + 1 < raw.len() && raw.byte(at + 1) == b
+        if b == '\\' && !is_raw { at += if at + 1 < raw.len() { 2 } else { 1 }; continue }
+        if b != '{' && b != '}' { at += 1; continue }
+        plain.push(raw[from..at])
+        if is_twice && (b == '{' || depth == 0) { plain.push(if b == '{' { "{" } else { "}" }); at += 2; from = at; continue }
+        if b == '}' { fail BadCode { why: "f-string: single '}' is not allowed", line } }
+        if !plain.is_empty() { pieces.push(Piece { text: if is_raw { plain.clone() } else { unescaped(plain, line)? } }); plain = "" }
+        let end = end_of_field(raw, at + 1, line)?
+        for p in field_of(raw[at + 1..end].clone(), is_raw, line, depth)? { pieces.push(p.clone()) }
+        at = end + 1
+        from = at
+    }
+    plain.push(raw[from..raw.len()])
+    if !plain.is_empty() { pieces.push(Piece { text: if is_raw { plain.clone() } else { unescaped(plain, line)? } }) }
+    pieces
+}
+
+fn end_of_field(raw: str, from: u64, line: u64) -> u64 fails { BadCode } {
+    let depth: u64 = 1
+    let quote: u8 = 0
+    let at = from
+    while at < raw.len() {
+        let b = raw.byte(at)
+        if quote != 0 {
+            if b == '\\' { at += 2; continue }
+            if b == quote { quote = 0 }
+        } else {
+            if b == '"' || b == '\'' { quote = b }
+            if b == '{' || b == '[' || b == '(' { depth += 1 }
+            if b == '}' || b == ']' || b == ')' { depth -= 1; if depth == 0 { return at } }
+        }
+        at += 1
+    }
+    fail BadCode { why: "f-string: expecting '}'", line }
+}
+
+/// `x!r:>10` as an expression, a conversion and a format. `x=` also shows the expression itself.
+fn field_of(field: str, is_raw: bool, line: u64, depth: u64) -> Vec<Piece> fails { BadCode } {
+    let nested: u64 = 0
+    let quote: u8 = 0
+    let end = field.len()
+    let shown = ""
+    let at: u64 = 0
+    while at < field.len() {
+        let b = field.byte(at)
+        let next: u8 = if at + 1 < field.len() { field.byte(at + 1) } else { 0 }
+        if quote != 0 { if b == quote { quote = 0 } }
+        else if b == '"' || b == '\'' { quote = b }
+        else if b == '(' || b == '[' || b == '{' { nested += 1 }
+        else if b == ')' || b == ']' || b == '}' { nested -= std.num.min(nested, 1) }
+        else if nested == 0 && (b == '=' || b == '!' || b == '<' || b == '>') && next == '=' { at += 1 }
+        else if nested == 0 && b == '=' {
+            let after = field[at + 1..field.len()].clone().trim()
+            if after.is_empty() || after.starts_with("!") || after.starts_with(":") {
+                shown = field[0..at + 1].clone()
+                while at + 1 < field.len() && field.byte(at + 1) == ' ' { at += 1; shown.push(" ") }
+                end = shown.trim_end().len() - 1
+                at += 1
+                break
+            }
+        }
+        else if nested == 0 && (b == ':' || b == '!') { end = at; break }
+        at += 1
+    }
+    let rest = field[std.num.min(at, field.len())..field.len()].clone()
+    let piece = Piece { text: field[0..end].clone().trim(), is_expression: true }
+    if piece.text.is_empty() { fail BadCode { why: "f-string: valid expression required before '}'", line } }
+    if rest.starts_with("!") {
+        if rest.len() < 2 || !(rest.byte(1) == 'r' || rest.byte(1) == 's' || rest.byte(1) == 'a') { fail BadCode { why: "f-string: invalid conversion character", line } }
+        piece.conversion = rest[1..2].clone()
+        rest = rest[2..rest.len()].clone()
+    }
+    if rest.starts_with(":") { piece.format = pieces_of(rest[1..rest.len()].clone(), is_raw, line, depth + 1)? }
+    else if !rest.trim().is_empty() { fail BadCode { why: "f-string: expecting '}'", line } }
+    let pieces: Vec<Piece> = []
+    if !shown.is_empty() {
+        pieces.push(Piece { text: shown })
+        if piece.conversion.is_empty() && piece.format.is_empty() { piece.conversion = "r" }
+    }
+    pieces.push(piece)
+    pieces
+}

@@ -17,6 +17,10 @@ if [ $# = 0 ]; then
   blood test --all-reaching
 fi
 blood build testbed.main -o "$work/testbed"
+if [ $# = 0 ]; then
+  blood build python.main -o "$work/python"
+  python3 tools/compare_python.py "$work/python"
+fi
 
 failed=0
 # Runs suites side by side.

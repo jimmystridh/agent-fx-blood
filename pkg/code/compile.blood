@@ -1,0 +1,966 @@
+namespace agent.code
+
+@derive(Copy, Eq, Show)
+enum UnaryOp { Minus, Plus, Invert, Not }
+
+@derive(Copy, Eq, Show)
+enum BinaryOp { Add, Subtract, Multiply, Divide, FloorDivide, Remainder, Power, And, Or, Xor, Left, Right, MatrixMultiply }
+
+@derive(Copy, Eq, Show)
+enum CompareOp { Less, LessEqual, Greater, GreaterEqual, Equal, NotEqual, Is, IsNot, In, NotIn }
+
+/// What the machine does. Most of them take values from the top of the stack and put one there.
+@derive(Copy, Show)
+enum Op {
+    Literal { i: u64 }
+    Nothing
+    Truth { is_true: bool }
+    Pop
+    /// Puts the value that is `back` below the top there again.
+    Again { back: u64 }
+    /// Moves the top below the next `depth` values.
+    Under { depth: u64 }
+    Local { i: u64 }
+    SetLocal { i: u64 }
+    ClearLocal { i: u64 }
+    /// Cells hold the variables that inner functions use too.
+    Cell { i: u64 }
+    SetCell { i: u64 }
+    ClearCell { i: u64 }
+    /// A comprehension has its own cells each time.
+    NewCell { i: u64 }
+    Global { i: u64 }
+    SetGlobal { i: u64 }
+    ClearGlobal { i: u64 }
+    Group { kind: GroupKind, n: u64 }
+    /// Adds the top to the group that is `back` below it.
+    Add { kind: GroupKind, back: u64 }
+    /// Adds all that is in the top to the group below it.
+    AddAll { kind: GroupKind }
+    ToTuple
+    Unary { op: UnaryOp }
+    Binary { op: BinaryOp, in_place: bool }
+    Compare { op: CompareOp }
+    Attribute { name: u64 }
+    Slice
+    Index
+    SetIndex
+    DropIndex
+    Unpack { n: u64 }
+    UnpackAround { before: u64, after: u64 }
+    Iterate
+    /// Puts the next item on top of the iterator, or takes the iterator away and jumps. A loop can only
+    /// begin with an item that has come, other than a comprehension.
+    Next { to: u64, is_loop: bool }
+    Function { code: u64 }
+    /// `named` tells which of the program's lists of names goes with the last of the `n` arguments.
+    Call { n: u64, named: u64 }
+    Method { name: u64, n: u64, named: u64 }
+    /// Puts the arguments in a list and a dict on the stack one by one, for the call that comes next.
+    Spread
+    CallSpread
+    Return
+    Yield
+    YieldFrom
+    Await
+    /// Waits for calls that were made without `await`. See [[Machine.settle]].
+    Settle
+    /// Waits for all calls of tools that nobody has waited for.
+    SettleAll
+    Show { conversion: u8, has_format: bool }
+    Join { n: u64 }
+    Jump { to: u64 }
+    JumpIf { to: u64 }
+    JumpUnless { to: u64 }
+    /// These two take the value only if they don't jump.
+    KeepIf { to: u64 }
+    KeepUnless { to: u64 }
+    Try { to: u64 }
+    EndTry
+    Raise { has_cause: bool }
+    RaiseAgain
+    /// Whether the exception below is one of a kind.
+    IsKind
+    FailAssert { has_message: bool }
+    Import { name: u64 }
+    ImportFrom { module: u64, name: u64 }
+    Enter
+    Leave
+    Suppresses
+    Result
+}
+
+enum Literal { Whole { n: i64 }, Real { x: f64 }, Text { text: str } }
+
+struct ParamInfo { name: str, kind: ArgKind, has_default: bool }
+
+struct Code {
+    name: str
+    ops: Vec<Op> = []
+    lines: Vec<u64> = []
+    /// In the order of their places: those by position, by name only, `*args` and `**kwargs`.
+    params: Vec<ParamInfo> = []
+    places: u64 = 0
+    place_names: Vec<str> = []
+    /// Places of cells to make, and of cells that come with the function.
+    cells: Vec<u64> = []
+    brought: Vec<u64> = []
+    brought_names: Vec<str> = []
+    is_generator: bool = false
+    is_async: bool = false
+    /// Whether it belongs to this library and not to the program.
+    is_ours: bool = false
+}
+
+struct Place { name: str, at: u64 }
+
+fn names_of(places: Vec<Place>) -> Vec<str> { let names: Vec<str> = []; for p in places { names.push(p.name.clone()) }; names }
+
+/// What has to be done when a statement leaves a `try` block. `loops` is how many loops are around that.
+enum Exit { Try, Last { body: Vec<u64>, loops: u64 } }
+/// `above` is how many values are on the stack above the iterator that `break` and `continue` have to drop.
+struct Loop { start: u64, breaks: Vec<u64>, has_iterator: bool, exits: u64, above: u64 = 0 }
+
+/// A function while it is compiled.
+struct Scope {
+    code: Code
+    is_top: bool = false
+    own: Set<str>
+    /// Names that inner functions use.
+    shared: Set<str>
+    globals: Set<str>
+    places: Vec<Place> = []
+    place_of: Map<str, u64>
+    /// The variables of the comprehensions that it is in.
+    inner: Vec<Place> = []
+    brought: Vec<Place> = []
+    exits: Vec<Exit> = []
+    loops: Vec<Loop> = []
+    /// Where the exceptions are kept that are being handled.
+    handled: Vec<u64> = []
+}
+
+struct Compiler {
+    nodes: Vec<Node>
+    scope: Scope
+    outer: Vec<Scope> = []
+    codes: Vec<Code> = []
+    literals: Vec<Literal> = []
+    names: Vec<str> = []
+    index: Map<str, u64>
+    /// Lists of the names that arguments are given by. The first is empty.
+    named: Vec<Vec<str>> = [[]]
+    globals: Map<str, u64>
+    /// How many codes, literals and so on there are already.
+    past: Past
+    line: u64 = 1
+    size: u64 = 0
+}
+
+/// What the machine has already. `library` are the names in its modules, such as `math.sqrt`.
+struct Past { codes: u64 = 0, literals: u64 = 0, names: u64 = 0, named: u64 = 0, globals: u64 = 0, library: Vec<str> = [] }
+
+/// A program ready to run. The first of its codes is the program itself.
+struct Compiled { codes: Vec<Code>, literals: Vec<Literal>, names: Vec<str>, named: Vec<Vec<str>>, globals: Vec<str>, top: u64 }
+
+const MOST_OPS: u64 = 200000
+const MOST_BYTES: u64 = 200000
+
+fn compiled(source: str, move past: Past, is_ours: bool) -> Compiled fails { BadCode } {
+    if !is_ours && source.len() > MOST_BYTES { fail BadCode { why: "the program is too long", line: 1 } }
+    let tree = parsed(source, std.mem.take(mut past.library))?
+    let top = Scope { code: Code { name: "<module>", is_ours }, is_top: true, own: Set.new(), shared: Set.new(), globals: Set.new(), place_of: Map.new() }
+    let c = Compiler { nodes: move tree.nodes, scope: top, index: Map.new(), globals: Map.new(), past }
+    let shared: Set<str> = Set.new()
+    c.used_inside(tree.body, mut shared)
+    c.scope.shared = shared
+    for i in 0..tree.body.len() {
+        let at = tree.body[i]
+        if i + 1 == tree.body.len() && c.nodes[at].what is .Do { x } {
+            c.line = c.nodes[at].line
+            c.value(x)?
+            c.emit(.Settle)?
+            c.emit(.Result)?
+        } else { c.statement(at)? }
+    }
+    c.emit(.SettleAll)?
+    c.emit(.Nothing)?
+    c.emit(.Return)?
+    let code = std.mem.replace(mut c.scope.code, Code { name: "" })
+    code.places = c.scope.places.len()
+    code.place_names = names_of(c.scope.places)
+    c.codes.push(code)
+    let globals: Vec<str> = []
+    for name in c.globals.keys_view() { globals.push(name.clone()) }
+    Compiled { top: c.past.codes + c.codes.len() - 1, codes: std.mem.take(mut c.codes), literals: std.mem.take(mut c.literals), names: std.mem.take(mut c.names), named: std.mem.take(mut c.named), globals }
+}
+
+fn Compiler.bad(c: Compiler, why: str) -> BadCode { BadCode { why: why.clone(), line: c.line } }
+
+fn Compiler.emit(mut c: Compiler, op: Op) fails { BadCode } {
+    c.size += 1
+    if c.size > MOST_OPS { fail c.bad("the program is too long") }
+    c.scope.code.ops.push(op)
+    c.scope.code.lines.push(c.line)
+}
+
+fn Compiler.here(c: Compiler) -> u64 { c.scope.code.ops.len() }
+
+/// Has the jump at `at` go to what comes next.
+fn Compiler.land(mut c: Compiler, at: u64) {
+    let to = c.here()
+    c.scope.code.ops[at] = match c.scope.code.ops[at] {
+        .Jump { .. } => .Jump { to }
+        .JumpIf { .. } => .JumpIf { to }
+        .JumpUnless { .. } => .JumpUnless { to }
+        .KeepIf { .. } => .KeepIf { to }
+        .KeepUnless { .. } => .KeepUnless { to }
+        .Next { is_loop, .. } => .Next { to, is_loop }
+        .Try { .. } => .Try { to }
+        op => op
+    }
+}
+
+/// Emits a jump whose aim isn't known yet, and tells where it is.
+fn Compiler.jump(mut c: Compiler, op: Op) -> u64 fails { BadCode } { c.emit(op)?; c.here() - 1 }
+
+fn Compiler.literal(mut c: Compiler, move l: Literal) fails { BadCode } { c.literals.push(l); c.emit(.Literal { i: c.past.literals + c.literals.len() - 1 })? }
+
+fn Compiler.name_at(mut c: Compiler, name: str) -> u64 {
+    if c.index.get_cloned(name) is .Some(at) { return at }
+    let at = c.past.names + c.names.len()
+    c.names.push(name.clone())
+    c.index.insert(name.clone(), at)
+    at
+}
+
+// ---- Which names belong to which function
+
+fn Compiler.names_in(c: Compiler, target: u64, mut into: Set<str>) {
+    match c.nodes[target].what {
+        .Name { name } => { let _ = into.insert(name.clone()) }
+        .Group { items, .. } => for i in items { c.names_in(i, mut into) }
+        .Star { x } => c.names_in(x, mut into)
+        _ => {}
+    }
+}
+
+/// The names that these statements assign to, without those of inner functions.
+fn Compiler.assigned_in(c: Compiler, body: Vec<u64>, mut into: Set<str>, mut elsewhere: Set<str>, mut globals: Set<str>) {
+    for at in body {
+        let what = c.nodes[at].what.clone()
+        match what {
+            .Assign { targets, .. } => for t in targets { c.names_in(t, mut into) }
+            .Change { target, .. } | .For { target, .. } => c.names_in(target, mut into)
+            .Walrus { name, .. } => { let _ = into.insert(name.clone()) }
+            .Def { function, .. } => { let _ = into.insert(function.name.clone()) }
+            .Delete { targets } => for t in targets { c.names_in(t, mut into) }
+            .Import { modules } => for m in modules { let _ = into.insert(if m.called.is_empty() { m.name.split(".")[0].clone() } else { m.called.clone() }) }
+            .ImportFrom { names, .. } => for m in names { let _ = into.insert(if m.called.is_empty() { m.name.clone() } else { m.called.clone() }) }
+            .With { entered, .. } => for e in entered { if e.target is .Some(t) { c.names_in(t, mut into) } }
+            .Try { handlers, .. } => for h in handlers { if !h.name.is_empty() { let _ = into.insert(h.name.clone()) } }
+            .Nonlocal { names } => for n in names { let _ = elsewhere.insert(n.clone()) }
+            .Global { names } => for n in names { let _ = globals.insert(n.clone()) }
+            _ => {}
+        }
+        c.assigned_in(what.children(), mut into, mut elsewhere, mut globals)
+    }
+}
+
+/// All names that these nodes mention, also in functions inside of them unless they are their own there.
+fn Compiler.used_in(c: Compiler, body: Vec<u64>, mut into: Set<str>) {
+    for at in body {
+        let what = c.nodes[at].what.clone()
+        if what is .Name { name } { let _ = into.insert(name.clone()) }
+        if what is .Walrus { name, .. } { let _ = into.insert(name.clone()) }
+        c.used_in(outside_of(what), mut into)
+        c.used_by_function(what, mut into)
+    }
+}
+
+/// The names that functions inside of these nodes take from outside.
+fn Compiler.used_inside(c: Compiler, body: Vec<u64>, mut into: Set<str>) {
+    for at in body {
+        let what = c.nodes[at].what.clone()
+        c.used_inside(outside_of(what), mut into)
+        c.used_by_function(what, mut into)
+    }
+}
+
+/// The parts that aren't inside of a function of their own. A generator is one, except for what its first loop goes through.
+fn outside_of(what: What) -> Vec<u64> { if what is .Each { kind, clauses, .. } && kind is .Generator { [clauses[0].source] } else { what.children() } }
+
+fn Compiler.used_by_function(c: Compiler, what: What, mut into: Set<str>) {
+    let used: Set<str> = Set.new()
+    let own: Set<str> = Set.new()
+    let elsewhere: Set<str> = Set.new()
+    match what {
+        .Def { function, .. } | .Lambda { function } => {
+            c.used_in(function.body, mut used)
+            for p in function.params { let _ = own.insert(p.name.clone()) }
+            let globals: Set<str> = Set.new()
+            c.assigned_in(function.body, mut own, mut elsewhere, mut globals)
+            for g in globals.items_view() { let _ = used.remove(g) }
+        }
+        .Each { kind, clauses, .. } => {
+            if !(kind is .Generator) { return }
+            c.used_in(what.children().filter({ i => i != clauses[0].source }), mut used)
+            for clause in clauses { c.names_in(clause.target, mut own) }
+        }
+        _ => return
+    }
+    for name in used.items_view() { if !own.contains(name) || elsewhere.contains(name) { let _ = into.insert(name.clone()) } }
+}
+
+/// Whether something is called in these nodes, not counting what is only defined there.
+fn Compiler.has_call(c: Compiler, body: Vec<u64>) -> bool {
+    for at in body {
+        if c.nodes[at].what is .Call { .. } { return true }
+        if c.has_call(c.nodes[at].what.children()) { return true }
+    }
+    false
+}
+
+/// Ends a statement that calculates `xs`: see [[Machine.settle]].
+fn Compiler.settle(mut c: Compiler, xs: Vec<u64>) fails { BadCode } { if c.has_call(xs) { c.emit(.Settle)? } }
+
+fn Compiler.has_yield(c: Compiler, body: Vec<u64>) -> bool {
+    for at in body {
+        if c.nodes[at].what is .Yield { .. } | .YieldFrom { .. } { return true }
+        if c.has_yield(c.nodes[at].what.children()) { return true }
+    }
+    false
+}
+
+// ---- Variables
+
+/// A new place for a variable. One of a comprehension can't be found by its name afterwards.
+fn Scope.add_place(mut s: Scope, name: str, is_inner: bool = false) -> u64 {
+    let at = s.places.len()
+    s.places.push(Place { name: if is_inner { "" } else { name.clone() }, at })
+    if !is_inner { s.place_of.insert(name.clone(), at) }
+    if s.shared.contains(name) { s.code.cells.push(at) }
+    at
+}
+
+fn Scope.is_cell(s: Scope, at: u64) -> bool { s.code.cells.contains(at) || s.code.brought.contains(at) }
+
+fn found(places: Vec<Place>, name: str) -> Option<u64> {
+    let i = places.len()
+    while i > 0 { i -= 1; if places[i].name == name { return .Some(places[i].at) } }
+    .None
+}
+
+/// Where the function itself keeps a variable, if it's one of its own.
+fn Scope.own_place(mut s: Scope, name: str) -> Option<u64> {
+    if found(s.inner, name) is .Some(at) { return .Some(at) }
+    if s.is_top || s.globals.contains(name) || !s.own.contains(name) { return .None }
+    .Some(s.place_of.get_cloned(name) ?? s.add_place(name))
+}
+
+/// Where the function at `depth` keeps a variable of a function around it, which it is brought then.
+fn Compiler.brought_place(mut c: Compiler, depth: u64, name: str) -> Option<u64> {
+    if depth == 0 || c.scope_at(depth).globals.contains(name) { return .None }
+    if found(c.scope_at(depth).brought, name) is .Some(at) { return .Some(at) }
+    let is_around = c.outer[depth - 1].own_place(name) is .Some(_) || c.brought_place(depth - 1, name) is .Some(_)
+    if !is_around { return .None }
+    if depth == c.outer.len() { c.scope.bring(name) } else { c.outer[depth].bring(name) }
+    found(c.scope_at(depth).brought, name)
+}
+
+fn Compiler.scope_at(c: Compiler, depth: u64) -> view Scope { if depth == c.outer.len() { c.scope } else { c.outer[depth] } }
+
+fn Scope.bring(mut s: Scope, name: str) {
+    let at = s.places.len()
+    s.places.push(Place { name: "", at })
+    s.brought.push(Place { name: name.clone(), at })
+    s.code.brought.push(at)
+    s.code.brought_names.push(name.clone())
+}
+
+@derive(Copy)
+enum Use { Load, Store, Clear }
+
+fn Compiler.variable(mut c: Compiler, name: str, use: Use) fails { BadCode } {
+    let place = c.scope.own_place(name)
+    if place is .None { place = c.brought_place(c.outer.len(), name) }
+    if place is .Some(i) {
+        let is_cell = c.scope.is_cell(i)
+        return c.emit(match use {
+            .Load => if is_cell { .Cell { i } } else { .Local { i } }
+            .Store => if is_cell { .SetCell { i } } else { .SetLocal { i } }
+            .Clear => if is_cell { .ClearCell { i } } else { .ClearLocal { i } }
+        })?
+    }
+    if !c.globals.contains(name) { c.globals.insert(name.clone(), c.globals.len()) }
+    let i = c.past.globals + (c.globals.get(name) ?? 0)
+    c.emit(match use { .Load => .Global { i }, .Store => .SetGlobal { i }, .Clear => .ClearGlobal { i } })?
+}
+
+fn Scope.hidden(mut s: Scope) -> u64 { let at = s.places.len(); s.places.push(Place { name: "", at }); at }
+
+// ---- Expressions
+
+fn binary_op(sign: str) -> BinaryOp {
+    match sign {
+        "+" => .Add
+        "-" => .Subtract
+        "*" => .Multiply
+        "/" => .Divide
+        "//" => .FloorDivide
+        "%" => .Remainder
+        "**" => .Power
+        "&" => .And
+        "|" => .Or
+        "^" => .Xor
+        "<<" => .Left
+        ">>" => .Right
+        _ => .MatrixMultiply
+    }
+}
+
+fn compare_op(sign: str) -> CompareOp {
+    match sign {
+        "<" => .Less
+        "<=" => .LessEqual
+        ">" => .Greater
+        ">=" => .GreaterEqual
+        "==" => .Equal
+        "!=" => .NotEqual
+        "is" => .Is
+        "is not" => .IsNot
+        "in" => .In
+        _ => .NotIn
+    }
+}
+
+fn Compiler.value(mut c: Compiler, at: u64) fails { BadCode } {
+    let before = c.line
+    c.line = c.nodes[at].line
+    let what = c.nodes[at].what.clone()
+    match what {
+        .Nothing => c.emit(.Nothing)?
+        .Truth { is_true } => c.emit(.Truth { is_true })?
+        .Whole { n } => c.literal(.Whole(n))?
+        .Real { x } => c.literal(.Real(x))?
+        .Text { text } => c.literal(.Text(text.clone()))?
+        .Name { name } => c.variable(name, .Load)?
+        .Group { kind, items } => c.group(kind, items)?
+        .Dict { pairs } => c.dict(pairs)?
+        .Unary { sign, x } => { c.value(x)?; c.emit(.Unary { op: match sign { "-" => .Minus, "+" => .Plus, "~" => .Invert, _ => .Not } })? }
+        .Binary { sign, left, right } => { c.value(left)?; c.value(right)?; c.emit(.Binary { op: binary_op(sign), in_place: false })? }
+        .Compare { first, rest } => c.comparison(first, rest)?
+        .Either { is_and, left, right } => {
+            c.value(left)?
+            let done = c.jump(if is_and { .KeepUnless { to: 0 } } else { .KeepIf { to: 0 } })?
+            c.value(right)?
+            c.land(done)
+        }
+        .IfElse { cond, yes, no } => {
+            c.value(cond)?
+            let otherwise = c.jump(.JumpUnless { to: 0 })?
+            c.value(yes)?
+            let done = c.jump(.Jump { to: 0 })?
+            c.land(otherwise)
+            c.value(no)?
+            c.land(done)
+        }
+        .Attribute { x, name } => { c.value(x)?; let name = c.name_at(name); c.emit(.Attribute { name })? }
+        .Subscript { x, index } => { c.value(x)?; c.value(index)?; c.emit(.Index)? }
+        .Slice { from, to, step } => { c.maybe(from)?; c.maybe(to)?; c.maybe(step)?; c.emit(.Slice)? }
+        .Call { f, args } => c.call(f, args)?
+        .Star { .. } => fail c.bad("can't use starred expression here")
+        .Lambda { function } => c.function(function)?
+        .Each { kind, item, value, clauses } => c.each(kind, item, value, clauses)?
+        .Joined { pieces } => c.joined(pieces)?
+        .Await { x } => { c.value(x)?; c.emit(.Await)? }
+        .Yield { x } => { c.can_yield()?; c.maybe(x)?; if x is .Some(y) && !c.scope.code.is_ours { c.settle([y])? }; c.emit(.Yield)? }
+        .YieldFrom { x } => { c.can_yield()?; c.value(x)?; c.settle([x])?; c.emit(.Iterate)?; c.emit(.YieldFrom)? }
+        .Walrus { name, x } => { c.value(x)?; c.settle([x])?; c.emit(.Again { back: 0 })?; c.walrus(name)? }
+        _ => fail c.bad("invalid syntax")
+    }
+    c.line = before
+}
+
+/// A name that `:=` gives inside of a comprehension belongs to the function around that.
+fn Compiler.walrus(mut c: Compiler, name: str) fails { BadCode } {
+    let inner = std.mem.take(mut c.scope.inner)
+    c.variable(name, .Store)?
+    c.scope.inner = move inner
+}
+
+fn Compiler.can_yield(c: Compiler) fails { BadCode } {
+    if c.scope.is_top { fail c.bad("'yield' outside function") }
+    if c.scope.code.is_async { fail c.bad("async generators aren't supported here. Collect the results in a list instead") }
+}
+
+fn Compiler.maybe(mut c: Compiler, x: Option<u64>) fails { BadCode } { if x is .Some(at) { c.value(at)? } else { c.emit(.Nothing)? } }
+
+fn Compiler.group(mut c: Compiler, kind: GroupKind, items: Vec<u64>) fails { BadCode } {
+    if !items.any({ i => c.nodes[i].what is .Star { .. } }) {
+        for i in items { c.value(i)? }
+        return c.emit(.Group { kind, n: items.len() })?
+    }
+    let made: GroupKind = if kind is .Set { .Set } else { .List }
+    c.emit(.Group { kind: made, n: 0 })?
+    for i in items {
+        if c.nodes[i].what is .Star { x } { c.value(x)?; c.emit(.AddAll { kind: made })? }
+        else { c.value(i)?; c.emit(.Add { kind: made, back: 0 })? }
+    }
+    if kind is .Tuple { c.emit(.ToTuple)? }
+}
+
+fn Compiler.dict(mut c: Compiler, pairs: Vec<Pair>) fails { BadCode } {
+    let is_plain = !pairs.any({ p => p.key is .None })
+    if !is_plain { c.emit(.Group { kind: .Dict, n: 0 })? }
+    for p in pairs {
+        if p.key is .Some(key) {
+            c.value(key)?
+            c.value(p.value)?
+            if !is_plain { c.emit(.Add { kind: .Dict, back: 0 })? }
+        } else { c.value(p.value)?; c.emit(.AddAll { kind: .Dict })? }
+    }
+    if is_plain { c.emit(.Group { kind: .Dict, n: pairs.len() })? }
+}
+
+fn Compiler.comparison(mut c: Compiler, first: u64, rest: Vec<Step>) fails { BadCode } {
+    c.value(first)?
+    let stops: Vec<u64> = []
+    for i in 0..rest.len() {
+        c.value(rest[i].x)?
+        let is_last = i + 1 == rest.len()
+        if !is_last { c.emit(.Again { back: 0 })?; c.emit(.Under { depth: 2 })? }
+        c.emit(.Compare { op: compare_op(rest[i].sign) })?
+        if !is_last { stops.push(c.jump(.KeepUnless { to: 0 })?) }
+    }
+    if stops.is_empty() { return }
+    let done = c.jump(.Jump { to: 0 })?
+    for s in stops { c.land(s) }
+    c.emit(.Under { depth: 1 })?
+    c.emit(.Pop)?
+    c.land(done)
+}
+
+fn Compiler.joined(mut c: Compiler, pieces: Vec<Shown>) fails { BadCode } {
+    for p in pieces {
+        let .Some(x) = p.x else { c.literal(.Text(p.text.clone()))?; continue }
+        c.value(x)?
+        if !p.format.is_empty() { c.joined(p.format)? }
+        c.emit(.Show { conversion: if p.conversion.is_empty() { 0 } else { p.conversion.byte(0) }, has_format: !p.format.is_empty() })?
+    }
+    c.emit(.Join { n: pieces.len() })?
+}
+
+fn Compiler.call(mut c: Compiler, f: u64, args: Vec<Arg>) fails { BadCode } {
+    if args.any({ a => a.kind is .Star | .Stars }) {
+        c.value(f)?
+        c.emit(.Group { kind: .List, n: 0 })?
+        for a in args {
+            if a.kind is .Star { c.value(a.x)?; c.emit(.AddAll { kind: .List })? }
+            if a.kind is .Plain { c.value(a.x)?; c.emit(.Add { kind: .List, back: 0 })? }
+        }
+        c.emit(.Group { kind: .Dict, n: 0 })?
+        for a in args {
+            if a.kind is .Stars { c.value(a.x)?; c.emit(.AddAll { kind: .Dict })? }
+            if a.kind is .Named { c.literal(.Text(a.name.clone()))?; c.value(a.x)?; c.emit(.Add { kind: .Dict, back: 0 })? }
+        }
+        c.emit(.Spread)?
+        return c.emit(.CallSpread)?
+    }
+    let method: Option<u64> = if c.nodes[f].what is .Attribute { x, .. } { .Some(x) } else { .None }
+    c.value(method ?? f)?
+    let names: Vec<str> = []
+    for a in args { c.value(a.x)?; if a.kind is .Named { names.push(a.name.clone()) } }
+    let named: u64 = 0
+    if !names.is_empty() { c.named.push(names); named = c.past.named + c.named.len() - 1 }
+    if c.nodes[f].what is .Attribute { name, .. } { let name = c.name_at(name); return c.emit(.Method { name, n: args.len(), named })? }
+    c.emit(.Call { n: args.len(), named })?
+}
+
+/// The loops of a comprehension, from the clause at `i` on. What they make is added to the group below
+/// their iterators.
+fn Compiler.clauses(mut c: Compiler, kind: GroupKind, item: u64, value: Option<u64>, clauses: Vec<Clause>, i: u64) fails { BadCode } {
+    if i == clauses.len() {
+        c.value(item)?
+        if value is .Some(v) { c.value(v)? }
+        if kind is .Generator { c.emit(.Yield)?; return c.emit(.Pop)? }
+        return c.emit(.Add { kind, back: i })?
+    }
+    if i > 0 { c.value(clauses[i].source)?; c.emit(.Iterate)? }
+    let start = c.here()
+    let done = c.jump(.Next { to: 0, is_loop: false })?
+    c.store(clauses[i].target)?
+    for cond in clauses[i].conds { c.value(cond)?; c.emit(.JumpUnless { to: start })? }
+    c.clauses(kind, item, value, clauses, i + 1)?
+    c.emit(.Jump { to: start })?
+    c.land(done)
+}
+
+fn Compiler.each(mut c: Compiler, kind: GroupKind, item: u64, value: Option<u64>, clauses: Vec<Clause>) fails { BadCode } {
+    let targets: Set<str> = Set.new()
+    for clause in clauses { c.names_in(clause.target, mut targets) }
+    if kind is .Generator {
+        c.value(clauses[0].source)?
+        c.emit(.Iterate)?
+        let own = targets.clone()
+        let _ = own.insert(".0")
+        let shared: Set<str> = Set.new()
+        let inside: Vec<u64> = [item]
+        for clause in clauses { inside.append_copy(clause.conds) }
+        for clause in clauses[1..] { inside.push(clause.source) }
+        c.used_inside(inside, mut shared)
+        c.open(Code { name: "<genexpr>", is_generator: true, is_ours: c.scope.code.is_ours, params: [ParamInfo { name: ".0", kind: .Plain, has_default: false }] }, own, shared, Set.new())
+        let source = c.scope.add_place(".0")
+        c.emit(.Local { i: source })?
+        c.clauses(kind, item, value, clauses, 0)?
+        let code = c.close()?
+        c.with_cells(code)?
+        c.emit(.Under { depth: 1 })?
+        return c.emit(.Call { n: 1, named: 0 })?
+    }
+    c.emit(.Group { kind, n: 0 })?
+    c.value(clauses[0].source)?
+    c.emit(.Iterate)?
+    let before = c.scope.inner.len()
+    for name in targets.items_view() {
+        let at = c.scope.add_place(name, true)
+        c.scope.inner.push(Place { name: name.clone(), at })
+        if c.scope.is_cell(at) { c.emit(.NewCell { i: at })? }
+    }
+    c.clauses(kind, item, value, clauses, 0)?
+    c.scope.inner.truncate(before)
+}
+
+// ---- Functions
+
+fn Compiler.open(mut c: Compiler, move code: Code, move own: Set<str>, move shared: Set<str>, move globals: Set<str>) {
+    let scope = std.mem.replace(mut c.scope, Scope { code, own, shared, globals, place_of: Map.new() })
+    c.outer.push(scope)
+}
+
+/// Ends the function that is being compiled. Returns which of the codes it is.
+fn Compiler.close(mut c: Compiler) -> u64 fails { BadCode } {
+    c.emit(.Nothing)?
+    c.emit(.Return)?
+    let outer = c.outer.pop() catch { std.NotFound {} => fail c.bad("invalid syntax") }
+    let scope = std.mem.replace(mut c.scope, move outer)
+    let code = move scope.code
+    code.places = scope.places.len()
+    code.place_names = names_of(scope.places)
+    c.codes.push(code)
+    c.past.codes + c.codes.len() - 1
+}
+
+/// Makes a function out of a code and the variables around it that it uses. Its defaults are on the stack.
+fn Compiler.with_cells(mut c: Compiler, code: u64) fails { BadCode } {
+    let names = c.codes[code - c.past.codes].brought_names.clone()
+    for name in names {
+        let place = c.scope.own_place(name)
+        if place is .None { place = c.brought_place(c.outer.len(), name) }
+        c.emit(.Local { i: place ?? 0 })?
+    }
+    c.emit(.Function { code })?
+}
+
+fn Compiler.function(mut c: Compiler, f: Function) fails { BadCode } {
+    let params: Vec<ParamInfo> = []
+    for kind in [ArgKind.Plain, ArgKind.Named, ArgKind.Star, ArgKind.Stars] {
+        for p in f.params {
+            if p.kind != kind { continue }
+            if p.default is .Some(x) { c.value(x)? }
+            params.push(ParamInfo { name: p.name.clone(), kind, has_default: p.default is .Some(_) })
+        }
+    }
+    let own: Set<str> = Set.new()
+    let elsewhere: Set<str> = Set.new()
+    let globals: Set<str> = Set.new()
+    for p in params { let _ = own.insert(p.name.clone()) }
+    c.assigned_in(f.body, mut own, mut elsewhere, mut globals)
+    for name in elsewhere.items_view() { let _ = own.remove(name) }
+    let shared: Set<str> = Set.new()
+    c.used_inside(f.body, mut shared)
+    c.open(Code { name: f.name.clone(), params: params.clone(), is_async: f.is_async, is_generator: c.has_yield(f.body), is_ours: c.scope.code.is_ours }, own, shared, globals)
+    for p in params { let _ = c.scope.add_place(p.name) }
+    if f.is_lambda { c.value(f.body[0])?; c.emit(.Return)? } else { for at in f.body { c.statement(at)? } }
+    let code = c.close()?
+    c.with_cells(code)?
+}
+
+// ---- Statements
+
+fn Compiler.store(mut c: Compiler, target: u64) fails { BadCode } {
+    let what = c.nodes[target].what.clone()
+    match what {
+        .Name { name } => c.variable(name, .Store)?
+        .Subscript { x, index } => { c.value(x)?; c.value(index)?; c.emit(.SetIndex)? }
+        .Group { items, .. } => {
+            let star: Option<u64> = items.find_index({ i => c.nodes[i].what is .Star { .. } })
+            if star is .Some(at) { c.emit(.UnpackAround { before: at, after: items.len() - at - 1 })? } else { c.emit(.Unpack { n: items.len() })? }
+            for i in items { if c.nodes[i].what is .Star { x } { c.store(x)? } else { c.store(i)? } }
+        }
+        .Attribute { .. } => fail c.bad("attributes can't be set here. Keep values in a dict instead")
+        _ => fail c.bad("cannot assign to this expression")
+    }
+}
+
+fn Compiler.body(mut c: Compiler, body: Vec<u64>) fails { BadCode } { for at in body { c.statement(at)? } }
+
+/// Leaves the `try` blocks that were entered after there were `down_to` of them. `held` is how many values
+/// the statement that leaves them has on the stack.
+fn Compiler.leave(mut c: Compiler, down_to: u64, held: u64) fails { BadCode } {
+    let exits = c.scope.exits.clone()
+    let i = exits.len()
+    while i > down_to {
+        i -= 1
+        c.emit(.EndTry)?
+        let .Last { body, loops } = exits[i] else { continue }
+        c.scope.exits.truncate(i)
+        // For the `finally` block, the loops inside of the `try` block are over.
+        let inner: Vec<Loop> = []
+        let above = held
+        while c.scope.loops.len() > loops {
+            let own = c.scope.loops.pop() catch { std.NotFound {} => break }
+            if own.has_iterator { above += 1 }
+            inner.push(move own)
+        }
+        for k in 0..c.scope.loops.len() { c.scope.loops[k].above += above }
+        c.body(body)?
+        for k in 0..c.scope.loops.len() { c.scope.loops[k].above -= above }
+        while !inner.is_empty() { c.scope.loops.push(inner.pop() catch { std.NotFound {} => break }) }
+    }
+    c.scope.exits = exits
+}
+
+fn Compiler.statement(mut c: Compiler, at: u64) fails { BadCode } {
+    c.line = c.nodes[at].line
+    let what = c.nodes[at].what.clone()
+    match what {
+        .Do { x } => { c.value(x)?; c.settle([x])?; c.emit(.Pop)? }
+        .Assign { targets, x } => {
+            c.value(x)?
+            c.settle([x])?
+            for i in 0..targets.len() { if i + 1 < targets.len() { c.emit(.Again { back: 0 })? }; c.store(targets[i])? }
+        }
+        .Change { target, sign, x } => { c.change(target, sign, x)?; c.settle([x, target])? }
+        .Return { x } => {
+            if c.scope.is_top { fail c.bad("'return' outside function") }
+            c.maybe(x)?
+            // Outside of a `try` block, whoever called the function can wait as well.
+            if x is .Some(y) && !c.scope.exits.is_empty() { c.settle([y])? }
+            c.leave(0, 1)?
+            c.emit(.Return)?
+        }
+        .If { branches, otherwise } => {
+            let ends: Vec<u64> = []
+            for i in 0..branches.len() {
+                c.value(branches[i].cond)?
+                c.settle([branches[i].cond])?
+                let next = c.jump(.JumpUnless { to: 0 })?
+                c.body(branches[i].body)?
+                if i + 1 < branches.len() || !otherwise.is_empty() { ends.push(c.jump(.Jump { to: 0 })?) }
+                c.land(next)
+            }
+            c.body(otherwise)?
+            for e in ends { c.land(e) }
+        }
+        .While { cond, body, otherwise } => {
+            let start = c.here()
+            c.value(cond)?
+            c.settle([cond])?
+            let done = c.jump(.JumpUnless { to: 0 })?
+            c.repeated(start, false, body)?
+            c.land(done)
+            c.end_loop(otherwise)?
+        }
+        .For { target, source, body, otherwise } => {
+            c.value(source)?
+            c.settle([source])?
+            c.emit(.Iterate)?
+            let start = c.here()
+            let done = c.jump(.Next { to: 0, is_loop: true })?
+            c.store(target)?
+            c.repeated(start, true, body)?
+            c.land(done)
+            c.end_loop(otherwise)?
+        }
+        .Break | .Continue => {
+            if c.scope.loops.is_empty() { fail c.bad("'break' or 'continue' outside loop") }
+            let i = c.scope.loops.len() - 1
+            c.leave(c.scope.loops[i].exits, 0)?
+            for _k in 0..c.scope.loops[i].above { c.emit(.Pop)? }
+            if what is .Continue { return c.emit(.Jump { to: c.scope.loops[i].start })? }
+            if c.scope.loops[i].has_iterator { c.emit(.Pop)? }
+            let jump = c.jump(.Jump { to: 0 })?
+            c.scope.loops[i].breaks.push(jump)
+        }
+        .Pass | .Global { .. } | .Nonlocal { .. } => {}
+        .Def { function, decorators } => {
+            for d in decorators { c.value(d)? }
+            c.function(function)?
+            for _d in decorators { c.emit(.Call { n: 1, named: 0 })? }
+            c.variable(function.name, .Store)?
+        }
+        .Raise { x, cause } => {
+            let .Some(e) = x else {
+                if c.scope.handled.is_empty() { fail c.bad("No active exception to reraise") }
+                c.emit(.Local { i: c.scope.handled[c.scope.handled.len() - 1] })?
+                return c.emit(.RaiseAgain)?
+            }
+            c.value(e)?
+            if cause is .Some(y) { c.value(y)? }
+            c.settle([e])?
+            c.emit(.Raise { has_cause: cause is .Some(_) })?
+        }
+        .Try { body, handlers, otherwise, last } => c.trying(body, handlers, otherwise, last)?
+        .Delete { targets } => for t in targets {
+            match c.nodes[t].what.clone() {
+                .Name { name } => c.variable(name, .Clear)?
+                .Subscript { x, index } => { c.value(x)?; c.value(index)?; c.emit(.DropIndex)? }
+                _ => fail c.bad("cannot delete this expression")
+            }
+            c.settle([t])?
+        }
+        .Assert { cond, message } => {
+            c.value(cond)?
+            let fine = c.jump(.JumpIf { to: 0 })?
+            if message is .Some(m) { c.value(m)?; c.settle([m])? }
+            c.emit(.FailAssert { has_message: message is .Some(_) })?
+            c.land(fine)
+        }
+        .Import { modules } => for m in modules {
+            let name = c.name_at(m.name)
+            c.emit(.Import { name })?
+            if !m.called.is_empty() { c.variable(m.called, .Store)? }
+            else {
+                // `import a.b` gives the name of the first.
+                if m.name.contains(".") { fail c.bad("import ${m.name} with a name, as in 'import ${m.name} as x'") }
+                c.variable(m.name, .Store)?
+            }
+        }
+        .ImportFrom { module, names } => for m in names {
+            let from = c.name_at(module)
+            let name = c.name_at(m.name)
+            c.emit(.ImportFrom { module: from, name })?
+            c.variable(if m.called.is_empty() { m.name } else { m.called }, .Store)?
+        }
+        .With { entered, body } => c.with(entered, body, 0)?
+        _ => fail c.bad("invalid syntax")
+    }
+}
+
+fn Compiler.repeated(mut c: Compiler, start: u64, has_iterator: bool, body: Vec<u64>) fails { BadCode } {
+    c.scope.loops.push(Loop { start, breaks: [], has_iterator, exits: c.scope.exits.len() })
+    c.body(body)?
+    c.emit(.Jump { to: start })?
+}
+
+fn Compiler.end_loop(mut c: Compiler, otherwise: Vec<u64>) fails { BadCode } {
+    let ended = c.scope.loops.pop() catch { std.NotFound {} => return }
+    c.body(otherwise)?
+    for b in ended.breaks { c.land(b) }
+}
+
+fn Compiler.change(mut c: Compiler, target: u64, sign: str, x: u64) fails { BadCode } {
+    let op: Op = .Binary { op: binary_op(sign), in_place: true }
+    match c.nodes[target].what.clone() {
+        .Name { name } => { c.variable(name, .Load)?; c.value(x)?; c.emit(op)?; c.variable(name, .Store)? }
+        .Subscript { x: of, index } => {
+            c.value(of)?
+            c.value(index)?
+            c.emit(.Again { back: 1 })?
+            c.emit(.Again { back: 1 })?
+            c.emit(.Index)?
+            c.value(x)?
+            c.emit(op)?
+            c.emit(.Under { depth: 2 })?
+            c.emit(.SetIndex)?
+        }
+        .Attribute { .. } => fail c.bad("attributes can't be set here. Keep values in a dict instead")
+        _ => fail c.bad("illegal expression for augmented assignment")
+    }
+}
+
+fn Compiler.trying(mut c: Compiler, body: Vec<u64>, handlers: Vec<Handler>, otherwise: Vec<u64>, last: Vec<u64>) fails { BadCode } {
+    let whole: Option<u64> = .None
+    if !last.is_empty() {
+        whole = .Some(c.jump(.Try { to: 0 })?)
+        c.scope.exits.push(.Last { body: last.clone(), loops: c.scope.loops.len() })
+    }
+    if handlers.is_empty() { c.body(body)?; c.emit(.SettleAll)? }
+    else {
+        let failed = c.jump(.Try { to: 0 })?
+        c.scope.exits.push(.Try)
+        c.body(body)?
+        c.emit(.SettleAll)?
+        c.emit(.EndTry)?
+        let _ = c.scope.exits.pop() ?? .Try
+        c.body(otherwise)?
+        let ends: Vec<u64> = [c.jump(.Jump { to: 0 })?]
+        c.land(failed)
+        let kept = c.scope.hidden()
+        c.emit(.SetLocal { i: kept })?
+        for h in handlers {
+            c.line = h.line
+            let next: Option<u64> = .None
+            if h.kind is .Some(kind) {
+                c.emit(.Local { i: kept })?
+                c.value(kind)?
+                c.emit(.IsKind)?
+                next = .Some(c.jump(.JumpUnless { to: 0 })?)
+            }
+            if !h.name.is_empty() { c.emit(.Local { i: kept })?; c.variable(h.name, .Store)? }
+            c.scope.handled.push(kept)
+            c.body(h.body)?
+            let _ = c.scope.handled.pop() ?? 0
+            if !h.name.is_empty() { c.emit(.Nothing)?; c.variable(h.name, .Store)?; c.variable(h.name, .Clear)? }
+            ends.push(c.jump(.Jump { to: 0 })?)
+            if next is .Some(at) { c.land(at) }
+        }
+        c.emit(.Local { i: kept })?
+        c.emit(.RaiseAgain)?
+        for e in ends { c.land(e) }
+    }
+    if whole is .Some(failed) {
+        c.emit(.EndTry)?
+        let _ = c.scope.exits.pop() ?? .Try
+        c.body(last)?
+        let done = c.jump(.Jump { to: 0 })?
+        c.land(failed)
+        let kept = c.scope.hidden()
+        c.emit(.SetLocal { i: kept })?
+        c.body(last)?
+        c.emit(.Local { i: kept })?
+        c.emit(.RaiseAgain)?
+        c.land(done)
+    }
+}
+
+/// What can be entered never has to be left when something returns from the block: see [[Machine.leave]].
+fn Compiler.with(mut c: Compiler, entered: Vec<Entered>, body: Vec<u64>, i: u64) fails { BadCode } {
+    if i == entered.len() { return c.body(body)? }
+    let manager = c.scope.hidden()
+    c.value(entered[i].x)?
+    c.emit(.Again { back: 0 })?
+    c.emit(.SetLocal { i: manager })?
+    c.emit(.Enter)?
+    if entered[i].target is .Some(t) { c.store(t)? } else { c.emit(.Pop)? }
+    let failed = c.jump(.Try { to: 0 })?
+    c.scope.exits.push(.Try)
+    c.with(entered, body, i + 1)?
+    c.emit(.Local { i: manager })?
+    c.emit(.Leave)?
+    c.emit(.EndTry)?
+    let _ = c.scope.exits.pop() ?? .Try
+    let done = c.jump(.Jump { to: 0 })?
+    c.land(failed)
+    let kept = c.scope.hidden()
+    c.emit(.SetLocal { i: kept })?
+    c.emit(.Local { i: manager })?
+    c.emit(.Local { i: kept })?
+    c.emit(.Suppresses)?
+    let handled = c.jump(.JumpIf { to: 0 })?
+    c.emit(.Local { i: kept })?
+    c.emit(.RaiseAgain)?
+    c.land(handled)
+    c.land(done)
+}

@@ -1,0 +1,121 @@
+namespace agent.code
+
+// The syntax tree. Its nodes refer to each other by their place in the list.
+
+struct Node { line: u64, depth: u64, what: What }
+
+@derive(Copy, Eq, Show)
+enum GroupKind { Tuple, List, Set, Dict, Generator }
+
+@derive(Copy, Eq, Show)
+enum ArgKind { Plain, Named, Star, Stars }
+
+struct Arg { kind: ArgKind, name: str = "", x: u64 }
+struct Param { kind: ArgKind, name: str, default: Option<u64> = .None }
+struct Function { name: str, params: Vec<Param>, body: Vec<u64>, is_async: bool = false, is_lambda: bool = false }
+/// Without a key, it's `**x` in a dict.
+struct Pair { key: Option<u64>, value: u64 }
+struct Step { sign: str, x: u64 }
+struct Clause { target: u64, source: u64, conds: Vec<u64> }
+struct Shown { text: str = "", x: Option<u64> = .None, conversion: str = "", format: Vec<Shown> = [] }
+struct Branch { cond: u64, body: Vec<u64> }
+struct Handler { kind: Option<u64>, name: str, body: Vec<u64>, line: u64 }
+struct Alias { name: str, called: str }
+struct Entered { x: u64, target: Option<u64> }
+
+enum What {
+    Nothing
+    Truth { is_true: bool }
+    Whole { n: i64 }
+    Real { x: f64 }
+    Text { text: str }
+    Name { name: str }
+    Group { kind: GroupKind, items: Vec<u64> }
+    Dict { pairs: Vec<Pair> }
+    Unary { sign: str, x: u64 }
+    Binary { sign: str, left: u64, right: u64 }
+    Compare { first: u64, rest: Vec<Step> }
+    Either { is_and: bool, left: u64, right: u64 }
+    IfElse { cond: u64, yes: u64, no: u64 }
+    Attribute { x: u64, name: str }
+    Subscript { x: u64, index: u64 }
+    Slice { from: Option<u64>, to: Option<u64>, step: Option<u64> }
+    Call { f: u64, args: Vec<Arg> }
+    Star { x: u64 }
+    Lambda { function: Function }
+    /// A comprehension. Only one of a dict has a `value`.
+    Each { kind: GroupKind, item: u64, value: Option<u64>, clauses: Vec<Clause> }
+    Joined { pieces: Vec<Shown> }
+    Await { x: u64 }
+    Yield { x: Option<u64> }
+    YieldFrom { x: u64 }
+    Walrus { name: str, x: u64 }
+
+    Do { x: u64 }
+    Assign { targets: Vec<u64>, x: u64 }
+    Change { target: u64, sign: str, x: u64 }
+    Return { x: Option<u64> }
+    If { branches: Vec<Branch>, otherwise: Vec<u64> }
+    While { cond: u64, body: Vec<u64>, otherwise: Vec<u64> }
+    For { target: u64, source: u64, body: Vec<u64>, otherwise: Vec<u64> }
+    Break
+    Continue
+    Pass
+    Def { function: Function, decorators: Vec<u64> }
+    Global { names: Vec<str> }
+    Nonlocal { names: Vec<str> }
+    Raise { x: Option<u64>, cause: Option<u64> }
+    Try { body: Vec<u64>, handlers: Vec<Handler>, otherwise: Vec<u64>, last: Vec<u64> }
+    Delete { targets: Vec<u64> }
+    Assert { cond: u64, message: Option<u64> }
+    Import { modules: Vec<Alias> }
+    ImportFrom { module: str, names: Vec<Alias> }
+    With { entered: Vec<Entered>, body: Vec<u64> }
+}
+
+fn add_some(mut all: Vec<u64>, x: Option<u64>) { if x is .Some(i) { all.push(i) } }
+
+fn add_shown(mut all: Vec<u64>, pieces: Vec<Shown>) { for p in pieces { add_some(mut all, p.x); add_shown(mut all, p.format) } }
+
+/// The nodes right below one, in the order they run. Of a function, that is only what its definition
+/// runs: the defaults.
+fn What.children(w: What) -> Vec<u64> {
+    let all: Vec<u64> = []
+    match w {
+        .Nothing | .Truth { .. } | .Whole { .. } | .Real { .. } | .Text { .. } | .Name { .. } | .Break | .Continue | .Pass | .Global { .. } | .Nonlocal { .. } | .Import { .. } | .ImportFrom { .. } => {}
+        .Group { items, .. } => all = items.clone()
+        .Dict { pairs } => for p in pairs { add_some(mut all, p.key); all.push(p.value) }
+        .Unary { x, .. } | .Attribute { x, .. } | .Star { x } | .Await { x } | .YieldFrom { x } | .Walrus { x, .. } | .Do { x } => all.push(x)
+        .Binary { left, right, .. } | .Either { left, right, .. } => { all.push(left); all.push(right) }
+        .Compare { first, rest } => { all.push(first); for s in rest { all.push(s.x) } }
+        .IfElse { cond, yes, no } => { all.push(cond); all.push(yes); all.push(no) }
+        .Subscript { x, index } => { all.push(x); all.push(index) }
+        .Slice { from, to, step } => { add_some(mut all, from); add_some(mut all, to); add_some(mut all, step) }
+        .Call { f, args } => { all.push(f); for a in args { all.push(a.x) } }
+        .Lambda { function } => for p in function.params { add_some(mut all, p.default) }
+        .Each { item, value, clauses, .. } => {
+            for c in clauses { all.push(c.target); all.push(c.source); for t in c.conds { all.push(t) } }
+            all.push(item)
+            add_some(mut all, value)
+        }
+        .Joined { pieces } => add_shown(mut all, pieces)
+        .Yield { x } | .Return { x } => add_some(mut all, x)
+        .Assign { targets, x } => { all = targets.clone(); all.push(x) }
+        .Change { target, x, .. } => { all.push(target); all.push(x) }
+        .If { branches, otherwise } => { for b in branches { all.push(b.cond); all.append_copy(b.body) }; all.append_copy(otherwise) }
+        .While { cond, body, otherwise } => { all.push(cond); all.append_copy(body); all.append_copy(otherwise) }
+        .For { target, source, body, otherwise } => { all.push(target); all.push(source); all.append_copy(body); all.append_copy(otherwise) }
+        .Def { function, decorators } => { all = decorators.clone(); for p in function.params { add_some(mut all, p.default) } }
+        .Raise { x, cause } => { add_some(mut all, x); add_some(mut all, cause) }
+        .Try { body, handlers, otherwise, last } => {
+            all = body.clone()
+            for h in handlers { add_some(mut all, h.kind); all.append_copy(h.body) }
+            all.append_copy(otherwise)
+            all.append_copy(last)
+        }
+        .Delete { targets } => all = targets.clone()
+        .Assert { cond, message } => { all.push(cond); add_some(mut all, message) }
+        .With { entered, body } => { for e in entered { all.push(e.x); add_some(mut all, e.target) }; all.append_copy(body) }
+    }
+    all
+}

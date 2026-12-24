@@ -1,0 +1,230 @@
+namespace agent.code
+
+/// Runs a program with the tools `echo`, `double` and `forget`. The last can't be called from a program.
+priv fn started(source: str, limits: Limits) -> Machine fails { BadCode } {
+    let tools: Vec<Tool> = [Tool { name: "echo", params: ["x"] }, Tool { name: "read-page", params: ["url"] }, Tool { name: "forget", refusal: "it needs approval" }]
+    Machine.start(source, tools, limits, .Some(1767225600000000), 1)?
+}
+
+priv fn refusal_of(source: str) -> str {
+    let _ = Machine.start(source, [], Limits {}, .None, 1) catch { BadCode { why, line } => return "$why ($line)" }
+    ""
+}
+
+/// The output of a program without calls, or what went wrong.
+priv fn printed(source: str, limits: Limits) -> str {
+    let m = started(source, limits) catch { BadCode { why, line } => return "SyntaxError: $why ($line)" }
+    let .Ended { output, problem, .. } = m.go_on() else { return "it asks for a call" }
+    let lines = problem.split("\n")
+    if problem.is_empty() { output } else { lines.pop() ?? "" }
+}
+
+test "a program asks for its calls, and goes on with the answers" {
+    let m = started("a = echo(x=1)\nb = echo(x={'k': [a, None]})\nprint(b['k'][0] + 1)\nlen(b)", Limits {})?
+    let .Asks { calls: first } = m.go_on() else { assert false; return }
+    assert first.len() == 1 && first[0].tool == "echo" && first[0].args == "{\"x\":1}"
+    m.answer(first[0].call, "41", false)
+    let .Asks { calls: second } = m.go_on() else { assert false; return }
+    assert second[0].args == "{\"x\":{\"k\":[41,null]}}" && second[0].call != first[0].call
+    m.answer(second[0].call, "{\"k\":[41,null]}", false)
+    let .Ended { output, result, problem } = m.go_on() else { assert false; return }
+    assert output == "42\n" && result == "1" && problem.is_empty()
+}
+
+test "calls that don't need each other are asked for together" {
+    for source in ["import asyncio\nprint(await asyncio.gather(echo(x=1), echo(x=2), echo(x=3)))", "print([echo(x=i) for i in range(1, 4)])"] {
+        let m = started(source, Limits {})?
+        let .Asks { calls } = m.go_on() else { assert false; return }
+        assert calls.len() == 3
+        // The order of the answers doesn't matter.
+        m.answer(calls[2].call, "30", false)
+        m.answer(calls[0].call, "10", false)
+        m.answer(calls[1].call, "20", false)
+        let .Ended { output, .. } = m.go_on() else { assert false; return }
+        assert output == "[10, 20, 30]\n"
+    }
+}
+
+test "a call that fails raises an error the program can handle" {
+    let m = started("try: echo(x=1)\nexcept ToolError as e: print('no:', e)\necho(x=2)\nprint('never')", Limits {})?
+    let .Asks { calls } = m.go_on() else { assert false; return }
+    m.answer(calls[0].call, "it is closed", true)
+    let .Asks { calls: more } = m.go_on() else { assert false; return }
+    m.answer(more[0].call, "still closed", true)
+    let .Ended { output, problem, .. } = m.go_on() else { assert false; return }
+    assert output == "no: it is closed\n"
+    assert problem == "Traceback (most recent call last):\n  line 3, in <module>: echo(x=2)\nToolError: still closed"
+}
+
+test "an answer that isn't JSON is text, and a tool's name becomes one that Python knows" {
+    let m = started("page = read_page('https://example.com')\nprint(page.upper(), call_tool('read-page', url='b'))", Limits {})?
+    let .Asks { calls } = m.go_on() else { assert false; return }
+    assert calls[0].tool == "read-page" && calls[0].args == "{\"url\":\"https://example.com\"}"
+    m.answer(calls[0].call, "Hej på dig {", false)
+    let .Asks { calls: more } = m.go_on() else { assert false; return }
+    m.answer(more[0].call, "[1]", false)
+    let .Ended { output, .. } = m.go_on() else { assert false; return }
+    assert output == "HEJ PÅ DIG { [1]\n"
+    assert identifier("a.b-c d") == "a_b_c_d" && identifier("2x") == "_2x" && identifier("läs") == "läs"
+}
+
+test "a tool that may not be called from a program says so" {
+    assert printed("forget()", Limits {}) == "ToolError: it needs approval"
+    assert printed("try: forget(x=1)\nexcept ToolError as e: print(e)", Limits {}) == "it needs approval\n"
+}
+
+test "a program can't run, remember or print more than it may" {
+    assert printed("while True: pass", Limits { steps: 100000 }).starts_with("TimeoutError")
+    assert printed("x = []\nwhile True: x.append('a' * 1000)", Limits { bytes: 1000000 }).starts_with("MemoryError")
+    assert printed("x = 'a' * 100000000", Limits {}).starts_with("MemoryError")
+    assert printed("x = [0] * 1000000000", Limits {}).starts_with("MemoryError")
+    assert printed("x = 'ab'\nfor i in range(100): x += x", Limits {}).starts_with("MemoryError")
+    assert printed("import re\nre.findall(r'(a+)+\\1b', 'a' * 5000)", Limits { steps: 5000000 }).len() < 2000
+    let long = printed("for i in range(100000): print('line', i)", Limits { output: 1000 })
+    assert long.len() < 1200 && long.starts_with("line 0\n") && long.ends_with("[the rest of the output was left out]\n")
+    let m = started("for i in range(10): echo(x=i)", Limits { calls: 3 })?
+    let asked: u64 = 0
+    loop {
+        match m.go_on() {
+            .Asks { calls } => for c in calls { asked += 1; m.answer(c.call, "1", false) }
+            .Ended { problem, .. } => { assert asked == 3 && problem.contains("3"); break }
+        }
+    }
+    // What isn't used any more doesn't count.
+    assert printed("for i in range(3000): x = 'a' * 10000\nprint(len(x))", Limits { bytes: 1000000 }) == "10000\n"
+}
+
+priv fn goes_deep() {
+    for (open, close) in [("(", ")"), ("[", "]"), ("{1: ", "}"), ("-", ""), ("not ", ""), ("lambda: ", ""), ("1 if 1 else ", ""), ("f(", ")")] {
+        assert refusal_of("x = ${std.text.repeat(open, 5000)}1${std.text.repeat(close, 5000)}").contains("nested too deeply")
+        // What people write is far from that.
+        assert refusal_of("x = ${std.text.repeat(open, 30)}1${std.text.repeat(close, 30)}").is_empty()
+    }
+    assert refusal_of("x = ${std.text.repeat("1 + ", 150)}1").is_empty()
+    assert printed("def f(n): return f(n + 1)\nf(0)", Limits {}).starts_with("RecursionError")
+    assert printed("def f(n): return [x for x in [f(n + 1)]]\nf(0)", Limits {}).starts_with("RecursionError")
+    assert printed("def f(n): return sorted([1, 2], key=lambda x: f(n + 1))\nf(0)", Limits {}).starts_with("RecursionError")
+    assert printed("x = []\nfor i in range(20000): x = [x]\nprint(x)", Limits {}).starts_with("RecursionError")
+    assert printed("x = []\ny = []\nfor i in range(20000): x, y = [x], [y]\nprint(x == y)", Limits {}).starts_with("RecursionError")
+    assert printed("import json\nx = []\nfor i in range(20000): x = {'a': x}\njson.dumps(x)", Limits {}).contains("Error")
+    assert printed("import json\njson.loads('[' * 100000)", Limits {}).contains("Error")
+    assert printed("import copy\nx = ()\nfor i in range(20000): x = (x,)\nhash(x)", Limits {}).starts_with("RecursionError")
+    assert printed("x = []\nfor i in range(20000): x = [x]\nx = None\ny = ['a' * 1000 for i in range(20000)]\nprint(len(y))", Limits { bytes: 30000000 }) == "20000\n"
+    assert printed("def g(n):\n    if n: yield from g(n - 1)\n    yield n\nprint(sum(g(5000)))", Limits {}).len() < 200
+}
+
+test "a program that goes too deep ends with an error, also in a task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope { let t = fork { goes_deep() }; t.join_ok() }
+    }
+}
+
+/// Programs whose numbers are so large that a careless interpreter would overflow, and what they end with.
+priv fn edges() -> Vec<(str, str)> {
+    let least = "(-9223372036854775807 - 1)"
+    [
+        ("print(range(0, 9223372036854775807)[0:1])", "range(0, 1)"),
+        ("print(range(0, 9223372036854775807, 4611686018427387904)[5:])", ""),
+        ("print($least in range(0, -5, -1))", "False"),
+        ("print(list(enumerate([1, 2], 9223372036854775807)))", "OverflowError"),
+        ("print(round($least, -1))", "OverflowError"),
+        ("print(abs($least))", "OverflowError"),
+        ("print($least // -1)", "OverflowError"),
+        ("print('a'.ljust(9223372036854775807, '😀'))", "MemoryError"),
+        ("from collections import Counter\nprint(list(Counter({1: 4611686018427387904}).elements()))", "MemoryError"),
+        ("from datetime import timedelta\nprint(-timedelta(microseconds=$least))", "OverflowError"),
+        ("from datetime import timedelta\nprint(timedelta(microseconds=$least) // -1)", "OverflowError"),
+        ("from datetime import timedelta, date\nprint(date(2020, 1, 1) - timedelta(microseconds=$least))", "OverflowError"),
+        ("from datetime import date\nprint(date.fromordinal($least))", "OverflowError"),
+        ("from datetime import datetime\nprint(datetime.strptime('FRİ 01', '%a %d'))", "ValueError"),
+        ("from decimal import Decimal\nprint(Decimal(1) ** $least)", "1"),
+        ("print(f'{1:020000000,}')", ""),
+    ]
+}
+
+test "numbers and texts at the edge don't stop the process" {
+    for (source, ending) in edges() {
+        let said = printed(source, Limits {})
+        if !said.starts_with(ending) { dbg("$source: $said") }
+        assert said.starts_with(ending)
+    }
+}
+
+/// Programs that take long or grow large in a single step of theirs.
+priv fn hogs() -> Vec<str> {
+    [
+        "a = [1]\nb = [1]\nfor i in range(60): a = [a, a]; b = [b, b]\nprint(a == b)",
+        "s = '0' * 15000000\nwhile True: int(s)",
+        "s = 'a' * 3000000\nwhile True: s.upper()",
+        "while True: '9' * 3000000",
+        "long = ['a' * 300000 + str(i) for i in range(5)]\nwhile True: str(long)",
+        "keep = []\nwhile True:\n    a = [0]\n    a *= 1500000\n    keep.append(a)",
+        "x = range(1500000)\nprint(len(list(zip(*[x] * 1000))))",
+        "import re\nre.findall('a', 'a' * 15000000)",
+        "import re\nre.search('(a|a)*b', 'a' * 100)",
+        "import re\nre.search('(?:a?){50}a{50}b', 'a' * 50)",
+        "('a ' * 15000000).split()",
+        "import itertools\nsum(i for i in itertools.count())",
+    ]
+}
+
+test "a single step can't take long or much memory without that being counted" {
+    for source in hogs() {
+        let said = printed(source, Limits { steps: 5000000 })
+        if !(said.starts_with("TimeoutError") || said.starts_with("MemoryError")) { dbg("$source: $said") }
+        assert said.starts_with("TimeoutError") || said.starts_with("MemoryError")
+    }
+    assert printed("import re\nprint(len(re.findall(r'\\w+', 'hello ' * 40000)))", Limits {}) == "40000\n"
+    assert printed("d = {i: i for i in range(150000)}\nwhile d: d.popitem()\nprint(len(d))", Limits {}) == "0\n"
+}
+
+priv fn goes_deeper() {
+    let deep = "t = ()\nfor i in range(200000): t = (t,)\n"
+    assert printed("${deep}'a'.startswith(t)", Limits {}).starts_with("TypeError")
+    assert printed("${deep}isinstance('a', t)", Limits {}).starts_with("RecursionError")
+    assert printed("${deep}try: 1 / 0\nexcept t: pass", Limits {}).starts_with("RecursionError")
+    assert printed("import asyncio\nt = echo(1)\nfor i in range(100000): t = asyncio.wait_for(t, 1)\nawait t", Limits {}).starts_with("RecursionError")
+    assert printed("import asyncio\nt = echo(1)\nfor i in range(60): t = asyncio.gather(t, t)\nawait t", Limits {}).starts_with("RecursionError")
+    assert printed("import re\nre.compile('(' * 5000 + ')' * 5000)", Limits {}).len() < 300
+}
+
+test "values inside of each other don't exhaust the stack" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope { let t = fork { goes_deeper() }; t.join_ok() }
+    }
+}
+
+test "an error in one of several calls doesn't end the others" {
+    let source = "import asyncio\nasync def one(i):\n    r = await echo(i)\n    if i == 2: raise ValueError('two')\n    return r\nasync def main():\n    print(await asyncio.gather(*[one(i) for i in range(4)], return_exceptions=True))\nawait main()"
+    let m = started(source, Limits {})?
+    let .Asks { calls } = m.go_on() else { assert false; return }
+    assert calls.len() == 4
+    for c in calls { m.answer(c.call, "7", false) }
+    let .Ended { output, problem, .. } = m.go_on() else { assert false; return }
+    assert output == "[7, 7, ValueError('two'), 7]\n" && problem.is_empty()
+}
+
+test "nothing is kept of a statement whose call failed" {
+    let m = started("kept = []\ntry: kept.append({'v': echo(1)})\nexcept ToolError: kept.append(None)\nprint(kept)", Limits {})?
+    let .Asks { calls } = m.go_on() else { assert false; return }
+    m.answer(calls[0].call, "no", true)
+    let .Ended { output, .. } = m.go_on() else { assert false; return }
+    assert output == "[None]\n"
+}
+
+test "what isn't supported is refused with a reason" {
+    assert refusal_of("class A: pass").contains("class")
+    assert refusal_of("match x:\n    case 1: pass").contains("if and elif")
+    assert refusal_of("x = 99999999999999999999").contains("64 bits")
+    assert refusal_of("x = (1,").starts_with("a bracket was never closed")
+    assert refusal_of("def f():\nreturn 1").ends_with("(2)")
+    assert printed("open('x')", Limits {}).contains("isn't supported here")
+    assert printed("import os", Limits {}).contains("Programs can only import these")
+    assert printed("eval('1')", Limits {}).contains("isn't supported here")
+}
+
+test "the clock and chance are what the machine was started with" {
+    let source = "import random, datetime, time\nprint(datetime.datetime.now(), datetime.date.today(), time.time(), random.random(), random.randint(1, 100))"
+    assert printed(source, Limits {}) == printed(source, Limits {})
+    assert printed(source, Limits {}).starts_with("2026-01-01 00:00:00 2026-01-01 1767225600.0 ")
+}

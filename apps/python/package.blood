@@ -1,0 +1,10 @@
+/// Runs Python programs from standard input with agent.code, so that tools/compare_python.py can compare
+/// them with what Python itself makes of them.
+Package {
+    name: "python"
+    entry: "python.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "agent.code" }
+    ]
+}

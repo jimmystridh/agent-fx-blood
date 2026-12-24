@@ -1,0 +1,55 @@
+namespace python
+
+@derive(std.Json)
+struct Job { source: str }
+
+@derive(std.Json)
+struct Outcome { output: str, result: str, problem: str, steps: u64 }
+
+const MOST: i64 = 1000000000000
+
+/// Three tools: `echo` gives back what it gets, `add` adds, and `broken` always fails.
+fn answer_to(tool: str, args: std.json.Value) -> (str, bool) {
+    match tool {
+        "echo" => (try { args.get("x")?.encode() } catch { std.NotFound {} => "null" }, false)
+        "add" => {
+            let a = (args.get("a") ?? std.json.Value.Null).as_i64() ?? 0
+            let b = (args.get("b") ?? std.json.Value.Null).as_i64() ?? 0
+            if a.abs() > MOST || b.abs() > MOST { return ("too large", true) }
+            ("${a + b}", false)
+        }
+        _ => ("this tool is broken", true)
+    }
+}
+
+fn run(source: str) -> Outcome {
+    let tools: Vec<agent.code.Tool> = [
+        agent.code.Tool { name: "echo", params: ["x"] },
+        agent.code.Tool { name: "add", params: ["a", "b"] },
+        agent.code.Tool { name: "broken" },
+        agent.code.Tool { name: "secret", refusal: "it needs approval" },
+    ]
+    let m = agent.code.Machine.start(source, tools, agent.code.Limits {}, .Some(1767225600000000), 1) catch {
+        agent.code.BadCode { why, line } => return Outcome { output: "", result: "", problem: "SyntaxError: $why (line $line)", steps: 0 }
+    }
+    loop {
+        match m.go_on() {
+            .Ended { output, result, problem } => return Outcome { output, result, problem, steps: m.steps_taken() }
+            .Asks { calls } => for c in calls {
+                let args = std.json.decode_value_bytes(std.bytes.of_str(c.args), 100) ?? std.json.Value.Null
+                let (content, is_error) = answer_to(c.tool, args)
+                m.answer(c.call, content, is_error)
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let input = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut input) ?? 0) > 0 {}
+        let jobs = std.json.decode<Vec<Job>>(input.to_str() ?? "") catch { std.json.Bad { .. } => { std.sys.Stdio.eprintln("give a JSON list of { source }"); return 2 } }
+        for job in jobs { std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(run(job.source))}\n")) ?? {} }
+    }
+    0
+}

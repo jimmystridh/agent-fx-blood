@@ -1,0 +1,890 @@
+namespace agent.code
+
+/// These go through a generator step by step. All others get a list of what is in it.
+const TAKES_GENERATORS: str = " enumerate zip map filter any all iter next isinstance type callable id repr str print getattr hasattr _returned _prime _interrupt "
+const TYPES: str = " int float str bool list tuple dict set frozenset range slice object type NoneType function generator module re.Pattern re.Match collections.Counter collections.defaultdict collections.OrderedDict collections.deque datetime.date datetime.datetime datetime.time datetime.timedelta datetime.timezone decimal.Decimal "
+
+fn Machine.is_exception(_m: Machine, i: u64) -> bool { i >= FIRST_EXCEPTION && i < NATIVES.len() }
+fn Machine.is_type(m: Machine, i: u64) -> bool { m.is_exception(i) || (i < NATIVES.len() && has_word(TYPES, NATIVES[i])) }
+fn Machine.native_name(m: Machine, i: u64) -> str { if i < NATIVES.len() { last_part(NATIVES[i]) } else { m.tool_names[i - NATIVES.len()].clone() } }
+fn Machine.type_named(m: Machine, name: str) -> Value { if m.natives.get_cloned(name) is .Some(i) { .Native(i) } else { .Nothing } }
+
+fn Machine.type_of(m: Machine, v: Value) -> Value {
+    m.type_named(match v {
+        .Unbound | .Nothing => "NoneType"
+        .Truth { .. } => "bool"
+        .Whole { .. } => "int"
+        .Real { .. } => "float"
+        .Native { i } => if m.is_type(i) { "type" } else { "function" }
+        .Module { .. } => "module"
+        .Ref { at } => match m.heap[at].kind {
+            .Exception => m.heap[at].text.clone()
+            .Dict | .List if !m.heap[at].text.is_empty() => "collections.${m.heap[at].text}"
+            .Date => "datetime.date"
+            .DateTime => "datetime.datetime"
+            .TimeOfDay => "datetime.time"
+            .TimeDelta => "datetime.timedelta"
+            .TimeZone => "datetime.timezone"
+            .Decimal => "decimal.Decimal"
+            .Pattern => "re.Pattern"
+            .Match => "re.Match"
+            .Method => "function"
+            .Text | .List | .Tuple | .Dict | .Set | .FrozenSet | .Range | .Slice | .Function | .Generator => m.heap[at].kind.name()
+            _ => "object"
+        }
+    })
+}
+
+/// The types in a tuple, which may hold other tuples.
+fn Machine.kinds_in(mut m: Machine, v: Value, depth: u64, mut into: Vec<Value>) fails { Trouble } {
+    let .Ref(at) = v else { return into.push(v) }
+    if !(m.heap[at].kind is .Tuple) { return into.push(v) }
+    if depth > DEEPEST_VALUE || into.len() > 10000 { fail too_deep() }
+    m.spend(1)?
+    for i in 0..m.heap[at].items.len() { let one = m.heap[at].items[i]; m.kinds_in(one, depth + 1, mut into)? }
+}
+
+/// Whether one type is another, or a kind of that.
+fn Machine.is_kind_of(m: Machine, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    if a >= NATIVES.len() || b >= NATIVES.len() { return false }
+    match NATIVES[b] {
+        "object" => return true
+        "int" => return NATIVES[a] == "bool"
+        "dict" => return NATIVES[a] == "collections.Counter" || NATIVES[a] == "collections.defaultdict" || NATIVES[a] == "collections.OrderedDict"
+        "datetime.date" => return NATIVES[a] == "datetime.datetime"
+        _ => {}
+    }
+    let own = a
+    while m.is_exception(own) {
+        if own == b { return true }
+        let .Some(above) = m.natives.get_cloned(PARENTS[own - FIRST_EXCEPTION]) else { return false }
+        own = above
+    }
+    false
+}
+
+fn Machine.is_instance(mut m: Machine, v: Value, kind: Value) -> bool fails { Trouble } {
+    let kinds: Vec<Value> = []
+    m.kinds_in(kind, 0, mut kinds)?
+    for one in kinds {
+        let .Native { i } = one else { fail wrong("TypeError", "isinstance() arg 2 must be a type, a tuple of types, or a union") }
+        if !m.is_type(i) { fail wrong("TypeError", "isinstance() arg 2 must be a type, a tuple of types, or a union") }
+        if m.type_of(v) is .Native { i: own } && m.is_kind_of(own, i) { return true }
+        if NATIVES[i] == "collections.OrderedDict" && m.kind(v) is .Dict || NATIVES[i] == "object" { return true }
+    }
+    false
+}
+
+/// Whether an exception is of a kind, or of a kind below that.
+fn Machine.is_error_of(mut m: Machine, e: Value, kind: Value) -> bool fails { Trouble } {
+    let kinds: Vec<Value> = []
+    m.kinds_in(kind, 0, mut kinds)?
+    let own = m.natives.get_cloned(m.heap[m.at(e)].text) ?? std.u64.MAX
+    for one in kinds {
+        let .Native { i } = one else { fail wrong("TypeError", "catching classes that do not inherit from BaseException is not allowed") }
+        if !m.is_exception(i) { fail wrong("TypeError", "catching classes that do not inherit from BaseException is not allowed") }
+        if m.is_kind_of(own, i) { return true }
+    }
+    false
+}
+
+/// Calls the version of a function that is written in Python, where one of its arguments is a function or
+/// a generator. False if the one in Blood will do.
+fn Machine.is_written_in_python(mut m: Machine, i: u64, args: Vec<Value>, kw: Vec<Named>) -> bool fails { Trouble } {
+    let name = NATIVES[i].clone()
+    match name {
+        "sorted" | "min" | "max" => {
+            let .Some(at) = kw.find_index({ k => m.names[k.name] == "key" }) else { return false }
+            if kw[at].value is .Nothing { return false }
+            if name == "sorted" {
+                let g = m.fitted(name, args.clone(), kw, "iterable key reverse", 1)?
+                m.call_ours("_sorted", g)?
+                return true
+            }
+            let items: Value = if args.len() == 1 { args[0] } else { m.list(args.clone()) }
+            let g = m.fitted(name, [], kw, "key default", 0)?
+            m.call_ours("_extreme", [items, g[0], .Truth(name == "max"), g[1], .Truth(!(g[1] is .Unbound))])?
+            true
+        }
+        "map" | "filter" => { m.call_ours("_$name", args.clone())?; true }
+        "enumerate" | "zip" | "any" | "all" | "next" => {
+            if !args.any({ v => m.kind(v) is .Generator }) { return false }
+            let .Some(f) = m.ours.get_cloned("_$name") else { return false }
+            m.call_with(f, args.clone(), kw.clone())?
+            true
+        }
+        "json.dumps" => {
+            let .Some(at) = kw.find_index({ k => m.names[k.name] == "default" }) else { return false }
+            let default = kw[at].value
+            if default is .Nothing || (default is .Native(f) && f < NATIVES.len() && NATIVES[f] == "str") { return false }
+            let .Some(f) = m.ours.get_cloned("_dumps") else { return false }
+            m.call_with(f, args.clone(), kw.clone())?
+            true
+        }
+        "re.sub" | "re.subn" => {
+            let g = m.fitted(name, args.clone(), kw.clone(), "pattern repl string count flags", 3)?
+            if m.is_text(g[1]) { return false }
+            let p = m.compiled_pattern(g[0], whole_of(g[4]) ?? 0)?
+            m.call_ours("_${name.replace(".", "_")}", [p, g[1], g[2], if g[3] is .Unbound { .Whole(0) } else { g[3] }])?
+            true
+        }
+        "call_tool" => {
+            if args.is_empty() || !m.is_text(args[0]) { fail wrong("TypeError", "call_tool() needs the name of a tool first") }
+            let wanted = m.chars(args[0]).to_owned()
+            let named_so = m.tools.find_index({ t => t.name == wanted })
+            if named_so is .None { named_so = m.tool_names.find_index({ n => n == wanted }) }
+            let .Some(at) = named_so else {
+                fail wrong("ToolError", "there is no tool ${quoted(wanted)}. These can be called: ${std.text.join(m.tools.filter({ t => t.refusal.is_empty() }).map({ t => t.name.clone() }), ", ")}")
+            }
+            let named = kw.clone()
+            let rest = args.slice(1, args.len())
+            if rest.len() == 1 && m.kind(rest[0]) is .Dict {
+                let given = m.at(rest[0])
+                for key in m.keys_at(given) {
+                    if !m.is_text(key) { fail wrong("TypeError", "the names of arguments must be strings") }
+                    m.spend(1)?
+                    named.push(Named { name: m.name_at(m.chars(key).to_owned())?, value: m.value_of(given, key)? ?? .Nothing })
+                }
+                rest.clear()
+            }
+            let made = m.call_tool(at, rest, named)?
+            m.stack.push(made)
+            true
+        }
+        _ => false
+    }
+}
+
+fn plural(n: u64) -> str { if n == 1 { "" } else { "s" } }
+
+/// Calls a function that is written in Blood.
+fn Machine.call_native(mut m: Machine, i: u64, move args: Vec<Value>, move kw: Vec<Named>) -> Value fails { Trouble } {
+    if m.is_exception(i) {
+        if !kw.is_empty() { fail wrong("TypeError", "${m.native_name(i)}() takes no keyword arguments") }
+        return m.add(Object { kind: .Exception, text: NATIVES[i].clone(), items: args })
+    }
+    let name = NATIVES[i].clone()
+    if name.starts_with("math.") { return m.call_math(name, args, kw)? }
+    if name.starts_with("datetime.") { return m.call_time(name, args, kw)? }
+    if name.starts_with("re.") { return m.call_re(name, args, kw)? }
+    if name.starts_with("statistics.") { return m.call_statistics(name, args, kw)? }
+    if name.starts_with("asyncio.") || name.starts_with("contextlib.") { return m.call_asyncio(name, args, kw)? }
+    match name {
+        "print" => {
+            let g = m.fitted(name, [], kw, "sep end file flush", 0)?
+            let sep = if g[0] is .Unbound | .Nothing { " " } else { m.text_arg(g[0], "sep")?.clone() }
+            let end = if g[1] is .Unbound | .Nothing { "\n" } else { m.text_arg(g[1], "end")?.clone() }
+            let out = ""
+            for k in 0..args.len() { if k > 0 { m.spend(sep.len() / 32)?; out.push(sep) }; m.write(mut out, args[k], false, 0)? }
+            out.push(end)
+            let left = m.limits.output.saturating_sub(m.output.len())
+            if out.len() > left { m.is_cut = true; m.output.push(out[0..out.floor_char_boundary(left)]) } else { m.output.push(out) }
+            .Nothing
+        }
+        "len" => { let g = m.fitted(name, args, kw, "obj", 1)?; .Whole(m.length(g[0])?) }
+        "str" | "repr" => {
+            let g = m.fitted(name, args, kw, "object", 0)?
+            if g[0] is .Unbound { return m.text("") }
+            if name == "str" && m.is_text(g[0]) { return g[0] }
+            let out = ""
+            m.write(mut out, g[0], name == "repr", 0)?
+            m.text(out)
+        }
+        "int" => { let g = m.fitted(name, args, kw, "x base", 0)?; m.to_whole(g[0], g[1])? }
+        "decimal.Decimal" => { let g = m.fitted("Decimal", args, kw, "value context", 0)?; let d = m.to_decimal(g[0])?; m.new_decimal(d) }
+        "float" => { let g = m.fitted(name, args, kw, "x", 0)?; .Real(m.to_real(g[0])?) }
+        "bool" => { let g = m.fitted(name, args, kw, "x", 0)?; .Truth(m.truth(g[0])) }
+        "list" | "tuple" | "set" | "frozenset" => {
+            let g = m.fitted(name, args, kw, "iterable", 0)?
+            let items: Vec<Value> = if g[0] is .Unbound { [] } else { m.all_of(g[0])? }
+            match name { "list" => m.list(items), "tuple" => m.tuple(items), "set" => m.set_of(.Set, items)?, _ => m.set_of(.FrozenSet, items)? }
+        }
+        "dict" | "collections.OrderedDict" | "collections.Counter" | "collections.defaultdict" => {
+            let made = m.new_dict()
+            let at = m.at(made)
+            let rest = args
+            if name == "collections.Counter" { m.heap[at].text = "Counter" }
+            if name == "collections.defaultdict" {
+                m.heap[at].text = "defaultdict"
+                if !rest.is_empty() {
+                    if !(rest[0] is .Nothing | .Native { .. }) && !(m.kind(rest[0]) is .Function | .Method) { fail wrong("TypeError", "first argument must be callable or None") }
+                    m.heap[at].extra = rest[0]
+                    rest = rest.slice(1, rest.len())
+                }
+            }
+            if rest.len() > 1 { fail wrong("TypeError", "${last_part(name)} expected at most 1 argument, got ${rest.len()}") }
+            for v in rest { if name == "collections.Counter" { m.tally(at, v, 1)? } else { m.fill(at, v)? } }
+            for k in kw { let key = m.text(m.names[k.name].clone()); m.put(at, key, k.value)? }
+            made
+        }
+        "collections.deque" => {
+            let g = m.fitted(name, args, kw, "iterable maxlen", 0)?
+            let items: Vec<Value> = if g[0] is .Unbound { [] } else { m.all_of(g[0])? }
+            if whole_of(g[1]) is .Some(most) && items.len().to_i64() > most { items = items.slice(items.len() - std.num.max(most, 0).to_u64(), items.len()) }
+            m.add(Object { kind: .List, text: "deque", items, extra: if g[1] is .Unbound { .Nothing } else { g[1] } })
+        }
+        "range" => {
+            if !kw.is_empty() { fail wrong("TypeError", "range() takes no keyword arguments") }
+            if args.is_empty() || args.len() > 3 { fail wrong("TypeError", "range expected 1 to 3 arguments, got ${args.len()}") }
+            let parts: Vec<Value> = []
+            for v in args { parts.push(.Whole(m.whole_arg(v)?)) }
+            if parts.len() == 1 { parts = [.Whole(0), parts[0]] }
+            if parts.len() == 2 { parts.push(.Whole(1)) }
+            if is_identical(parts[2], .Whole(0)) { fail wrong("ValueError", "range() arg 3 must not be zero") }
+            m.add(Object { kind: .Range, items: parts })
+        }
+        "slice" => { let g = m.fitted(name, args, kw, "start stop step", 1)?; for k in 0..3 { if g[k] is .Unbound { g[k] = .Nothing } }; if args_were(g) == 1 { g = [.Nothing, g[0], .Nothing] }; m.add(Object { kind: .Slice, items: g }) }
+        "object" => m.add(Object { kind: .Cell })
+        "type" => { let g = m.fitted(name, args, kw, "object", 1)?; m.type_of(g[0]) }
+        "abs" => {
+            let g = m.fitted(name, args, kw, "x", 1)?
+            if g[0] is .Real { x } { return .Real(x.abs()) }
+            if whole_of(g[0]) is .Some(n) { return if n < 0 { m.unary(.Minus, g[0])? } else { .Whole(n) } }
+            if g[0] is .Ref(at) && m.heap[at].kind is .Decimal { return m.new_decimal(m.decimal_at(at).abs()) }
+            if m.kind(g[0]) is .TimeDelta { return if m.heap[m.at(g[0])].n < 0 { m.unary(.Minus, g[0])? } else { g[0] } }
+            fail wrong("TypeError", "bad operand type for abs(): '${m.type_name(g[0])}'")
+        }
+        "round" => { let g = m.fitted(name, args, kw, "number ndigits", 1)?; m.rounded_to(g[0], g[1])? }
+        "divmod" => { let g = m.fitted(name, args, kw, "x y", 2)?; let whole = m.binary(.FloorDivide, g[0], g[1], false)?; let rest = m.binary(.Remainder, g[0], g[1], false)?; m.tuple([whole, rest]) }
+        "pow" => {
+            let g = m.fitted(name, args, kw, "base exp mod", 2)?
+            if g[2] is .Unbound | .Nothing { return m.binary(.Power, g[0], g[1], false)? }
+            let by = m.whole_arg(g[2])?
+            let exponent = m.whole_arg(g[1])?
+            if by <= 0 || exponent < 0 { fail wrong("ValueError", "pow() with a modulus only takes positive numbers here") }
+            let base = m.whole_arg(g[0])?.rem_floor(by).to_u64()
+            let out = 1 % by.to_u64()
+            let left = exponent
+            while left > 0 { m.steps += 20; if left & 1 == 1 { out = times_within(out, base, by.to_u64()) }; base = times_within(base, base, by.to_u64()); left = left >> 1 }
+            .Whole(out.to_i64())
+        }
+        "sum" => { let g = m.fitted(name, args, kw, "iterable start", 1)?; m.sum_of(g[0], if g[1] is .Unbound { .Whole(0) } else { g[1] })? }
+        "min" | "max" => {
+            let g = m.fitted(name, [], kw, "key default", 0)?
+            if args.is_empty() { fail wrong("TypeError", "$name expected at least 1 argument, got 0") }
+            let items = if args.len() == 1 { m.all_of(args[0])? } else { args }
+            m.extreme(items, items, name == "max", g[1])?
+        }
+        "_least" => {
+            let items = m.all_of(args[0])?
+            let keys = m.all_of(args[1])?
+            m.extreme(items, keys, m.truth(args[2]), if m.truth(args[4]) { args[3] } else { .Unbound })?
+        }
+        "sorted" => { let g = m.fitted(name, args, kw, "iterable key reverse", 1)?; let items = m.all_of(g[0])?; let sorted = m.sorted_by(items, .None, m.truth(g[2]))?; m.list(sorted) }
+        "_sort_by" => { let items = m.all_of(args[0])?; let keys = m.all_of(args[1])?; let sorted = m.sorted_by(items, .Some(keys), m.truth(args[2]))?; m.list(sorted) }
+        "reversed" => {
+            let g = m.fitted(name, args, kw, "sequence", 1)?
+            if m.kind(g[0]) is .Set | .FrozenSet | .Generator | .Iterator | .Enumerate | .Zip { fail wrong("TypeError", "'${m.type_name(g[0])}' object is not reversible") }
+            let items = m.all_of(g[0])?
+            items.reverse()
+            let made = m.list(items)
+            m.iterate(made)?
+        }
+        "enumerate" => {
+            let g = m.fitted(name, args, kw, "iterable start", 1)?
+            let start = if g[1] is .Unbound { 0i64 } else { m.whole_arg(g[1])? }
+            m.new_joint(.Enumerate, [g[0]], start, false)?
+        }
+        "zip" => { let g = m.fitted(name, [], kw, "strict", 0)?; m.new_joint(.Zip, args, 0, m.truth(g[0]))? }
+        "any" | "all" => { let g = m.fitted(name, args, kw, "iterable", 1)?; let it = m.at(m.iterate(g[0])?); while m.next_of(it)? is .Some(v) { m.spend(1)?; if m.truth(v) == (name == "any") { return .Truth(name == "any") } }; .Truth(name == "all") }
+        "iter" => { let g = m.fitted(name, args, kw, "object", 1)?; m.iterate(g[0])? }
+        "next" => {
+            let g = m.fitted(name, args, kw, "iterator default", 1)?
+            if !(m.kind(g[0]) is .Iterator | .Enumerate | .Zip) { fail wrong("TypeError", "'${m.type_name(g[0])}' object is not an iterator") }
+            if m.next_of(m.at(g[0]))? is .Some(v) { return v }
+            if g[1] is .Unbound { fail .Raised(m.add(Object { kind: .Exception, text: "StopIteration" })) }
+            g[1]
+        }
+        "isinstance" => { let g = m.fitted(name, args, kw, "obj class_or_tuple", 2)?; .Truth(m.is_instance(g[0], g[1])?) }
+        "issubclass" => {
+            let g = m.fitted(name, args, kw, "cls class_or_tuple", 2)?
+            let .Native { i: own } = g[0] else { fail wrong("TypeError", "issubclass() arg 1 must be a class") }
+            let kinds: Vec<Value> = []
+            m.kinds_in(g[1], 0, mut kinds)?
+            for one in kinds { if one is .Native { i } && m.is_kind_of(own, i) { return .Truth(true) } }
+            .Truth(false)
+        }
+        "callable" => { let g = m.fitted(name, args, kw, "obj", 1)?; .Truth(g[0] is .Native { .. } || m.kind(g[0]) is .Function | .Method) }
+        "chr" => { let g = m.fitted(name, args, kw, "i", 1)?; let out = m.character(m.whole_arg(g[0])?)?; m.text(out) }
+        "ord" => {
+            let g = m.fitted(name, args, kw, "c", 1)?
+            let c = m.text_arg(g[0], "ord() argument")?.clone()
+            if std.text.char_count(c) != 1 { fail wrong("TypeError", "ord() expected a character, but string of length ${std.text.char_count(c)} found") }
+            .Whole(std.text.decode_char(c, 0).c.to_i64())
+        }
+        "hex" | "oct" | "bin" => {
+            let g = m.fitted(name, args, kw, "number", 1)?
+            let out = m.formatted(.Whole(m.whole_arg(g[0])?), match name { "hex" => "#x", "oct" => "#o", _ => "#b" })?
+            m.text(out)
+        }
+        "format" => { let g = m.fitted(name, args, kw, "value format_spec", 1)?; let spec = if g[1] is .Unbound { "" } else { m.text_arg(g[1], "format() argument 2")?.clone() }; let out = m.formatted(g[0], spec)?; m.text(out) }
+        "hash" => { let g = m.fitted(name, args, kw, "obj", 1)?; .Whole((m.hash(g[0], 0)? >> 1).to_i64()) }
+        "id" => { let g = m.fitted(name, args, kw, "obj", 1)?; .Whole(4096 + m.at(g[0]).to_i64() * 16) }
+        "getattr" | "hasattr" => {
+            let g = m.fitted(name, args, kw, "object name default", 2)?
+            let wanted = m.text_arg(g[1], "attribute name")?.clone()
+            let got = try m.attribute(g[0], wanted)
+            match got {
+                .Ok(v) => if name == "hasattr" { .Truth(true) } else { v }
+                .Err(t) => { if t is .Stopped { .. } { fail t }; if name == "hasattr" { return .Truth(false) }; if g[2] is .Unbound { fail t }; g[2] }
+            }
+        }
+        "exit" | "quit" => fail .Raised(m.add(Object { kind: .Exception, text: "SystemExit", items: args }))
+        "dict.fromkeys" => { let g = m.fitted(name, args, kw, "iterable value", 1)?; let made = m.new_dict(); for key in m.all_of(g[0])? { m.put(m.at(made), key, if g[1] is .Unbound { .Nothing } else { g[1] })? }; made }
+        "str.maketrans" => {
+            let g = m.fitted(name, args, kw, "x y z", 1)?
+            let made = m.new_dict()
+            let at = m.at(made)
+            if m.kind(g[0]) is .Dict {
+                for key in m.keys_at(m.at(g[0])) { let v = m.value_of(m.at(g[0]), key)? ?? .Nothing; let code: Value = if m.is_text(key) && !m.chars(key).is_empty() { .Whole(std.text.decode_char(m.chars(key), 0).c.to_i64()) } else { key }; m.put(at, code, v)? }
+                return made
+            }
+            let from: Vec<i64> = []
+            let to: Vec<i64> = []
+            for c in m.text_arg(g[0], "the first argument")?.clone().chars() { from.push(c.to_i64()) }
+            for c in m.text_arg(g[1], "the second argument")?.clone().chars() { to.push(c.to_i64()) }
+            if from.len() != to.len() { fail wrong("ValueError", "the first two maketrans arguments must have equal length") }
+            for k in 0..from.len() { m.put(at, .Whole(from[k]), .Whole(to[k]))? }
+            if !(g[2] is .Unbound) { for c in m.text_arg(g[2], "the third argument")?.clone().chars() { m.put(at, .Whole(c.to_i64()), .Nothing)? } }
+            made
+        }
+        "json.dumps" => {
+            let g = m.fitted(name, args, kw, "obj indent sort_keys ensure_ascii default separators allow_nan skipkeys cls", 1)?
+            let style = JsonStyle { sorts: m.truth(g[2]), is_ascii: g[3] is .Unbound || m.truth(g[3]) }
+            if m.is_text(g[1]) { style.indent = m.chars(g[1]).to_owned() } else if whole_of(g[1]) is .Some(n) { m.room(std.num.max(n, 0).to_u64())?; style.indent = char_repeated(" ", std.num.max(n, 0).to_u64()) }
+            if !(g[1] is .Unbound | .Nothing) && style.indent.is_empty() { style.indent = "" }
+            if !(g[4] is .Unbound | .Nothing) {
+                style.shows_others = true
+            }
+            if !(g[5] is .Unbound | .Nothing) { let parts = m.all_of(g[5])?; if parts.len() != 2 { fail wrong("ValueError", "separators must be a pair") }; style.comma = m.text_arg(parts[0], "separators")?.clone(); style.colon = m.text_arg(parts[1], "separators")?.clone() }
+            let out = m.to_json(g[0], style)?
+            m.text(out)
+        }
+        "json.loads" => {
+            let g = m.fitted(name, args, kw, "s strict", 1)?
+            // What a tool returns has been read already.
+            if !m.tools.is_empty() && m.kind(g[0]) is .Dict | .List { return g[0] }
+            let s = m.text_arg(g[0], "the JSON object")?.clone()
+            m.spend(s.len() / 4)?
+            m.room(s.len() * 4)?
+            m.loaded_json(s)?
+        }
+        "copy.copy" => { let g = m.fitted(name, args, kw, "x", 1)?; if m.kind(g[0]) is .List | .Dict | .Set { m.copy_of(g[0])? } else { g[0] } }
+        "copy.deepcopy" => { let g = m.fitted(name, args, kw, "x", 1)?; let known: Map<u64, Value> = Map.new(); m.deep_copy(g[0], mut known, 0)? }
+        "time.time" => .Real(m.time()?.to_f64() / 1000000.0)
+        "time.time_ns" => .Whole(m.time()? * 1000)
+        "time.perf_counter" | "time.monotonic" => .Real(m.steps.to_f64() / 100000000.0 + m.slept.to_f64() / 1000000.0)
+        "time.process_time" => .Real(m.steps.to_f64() / 100000000.0)
+        "time.sleep" => {
+            let g = m.fitted(name, args, kw, "seconds", 1)?
+            let seconds = m.real_arg(g[0])?
+            if !(seconds >= 0.0) { fail wrong("ValueError", "sleep length must be non-negative") }
+            m.slept = m.slept.saturating_add(microseconds(seconds))
+            .Nothing
+        }
+        "random._next" => { m.seed = m.seed.wrapping_add(0x9E3779B97F4A7C15); .Real((mixed(m.seed) >> 11).to_f64() / 9007199254740992.0) }
+        "_begin" => { let v = args[0]; m.begin(v); v }
+        "_returned" => if m.kind(args[0]) is .Generator { m.heap[m.at(args[0])].extra } else { .Nothing }
+        "_prime" => { m.prime(m.at(args[0]), args[1])?; .Nothing }
+        "_interrupt" => .Truth(m.interrupt(m.at(args[0]), args[1])?)
+        _ => fail wrong("TypeError", "$name can't be called here")
+    }
+}
+
+/// How many arguments a slice was given: one means only its end.
+fn args_were(g: Vec<Value>) -> u64 { if g[1] is .Nothing && g[2] is .Nothing { 1 } else { 2 } }
+
+/// `a * b % by` without getting too large on the way.
+fn times_within(a: u64, b: u64, by: u64) -> u64 {
+    if a < 4294967296 && b < 4294967296 { return a * b % by }
+    let out: u64 = 0
+    let x = a
+    let y = b
+    while y > 0 {
+        if y & 1 == 1 { out = if out >= by - x { out - (by - x) } else { out + x } }
+        x = if x >= by - x { x - (by - x) } else { x + x }
+        y = y >> 1
+    }
+    out
+}
+
+fn Machine.length(m: Machine, v: Value) -> i64 fails { Trouble } {
+    if v is .Ref(at) {
+        match m.heap[at].kind {
+            .Text | .Dict | .Set | .FrozenSet => return m.heap[at].n
+            .List | .Tuple => return m.heap[at].items.len().to_i64()
+            .Range => return m.range_len(at)
+            .Keys | .Values | .Items => return m.heap[m.at(m.heap[at].extra)].n
+            _ => {}
+        }
+    }
+    fail wrong("TypeError", "object of type '${m.type_name(v)}' has no len()")
+}
+
+fn Machine.to_whole(mut m: Machine, v: Value, base: Value) -> Value fails { Trouble } {
+    if v is .Unbound { return .Whole(0) }
+    if whole_of(v) is .Some(n) { return .Whole(n) }
+    if v is .Real { x } {
+        if x.is_nan() { fail wrong("ValueError", "cannot convert float NaN to integer") }
+        if x.is_infinite() { fail wrong("OverflowError", "cannot convert float infinity to integer") }
+        if x.abs() >= 9.2e18 { fail overflow() }
+        return .Whole(x.trunc().to_i64())
+    }
+    if v is .Ref(at) && m.heap[at].kind is .Decimal { return whole_decimal(m.decimal_at(at))? }
+    if !m.is_text(v) { fail wrong("TypeError", "int() argument must be a string, a bytes-like object or a real number, not '${m.type_name(v)}'") }
+    let radix = if base is .Unbound { 10i64 } else { m.whole_arg(base)? }
+    if radix != 0 && (radix < 2 || radix > 36) { fail wrong("ValueError", "int() base must be >= 2 and <= 36, or 0") }
+    m.spend(m.chars(v).len())?
+    let bad = wrong("ValueError", "invalid literal for int() with base $radix: ${quoted(m.chars(v))}")
+    let s = std.text.ascii_lower_str(stripped(m.chars(v), .None, true, true))
+    let is_negative = s.starts_with("-")
+    if is_negative || s.starts_with("+") { s = s[1..s.len()].clone() }
+    for (prefix, own) in [("0x", 16i64), ("0o", 8i64), ("0b", 2i64)] { if s.starts_with(prefix) && (radix == own || radix == 0) { radix = own; s = s[2..s.len()].clone() } }
+    if radix == 0 { radix = 10 }
+    if s.is_empty() || s.starts_with("_") || s.ends_with("_") || s.contains("__") { fail bad }
+    let out: i64 = 0
+    for k in 0..s.len() {
+        let c = s.byte(k)
+        if c == '_' { continue }
+        let digit = if std.text.is_ascii_digit(c) { (c - '0').to_i64() } else if std.text.is_ascii_lower(c) { (c - 'a').to_i64() + 10 } else { 99i64 }
+        if digit >= radix { fail bad }
+        out = try { out.checked_mul(radix)?.checked_sub(digit)? } catch { std.Overflow { .. } => fail overflow() }
+    }
+    if is_negative { .Whole(out) } else { m.unary(.Minus, .Whole(out))? }
+}
+
+fn Machine.to_real(mut m: Machine, v: Value) -> f64 fails { Trouble } {
+    if v is .Unbound { return 0.0 }
+    if real_of(v) is .Some(x) { return x }
+    if v is .Ref(at) && m.heap[at].kind is .Decimal { return m.decimal_at(at).to_f64() }
+    if !m.is_text(v) { fail wrong("TypeError", "float() argument must be a string or a real number, not '${m.type_name(v)}'") }
+    m.spend(m.chars(v).len())?
+    let bad = wrong("ValueError", "could not convert string to float: ${quoted(m.chars(v))}")
+    let s = std.text.ascii_lower_str(stripped(m.chars(v), .None, true, true))
+    let is_negative = s.starts_with("-")
+    if is_negative || s.starts_with("+") { s = s[1..s.len()].clone() }
+    if s == "inf" || s == "infinity" { return if is_negative { std.f64.NEG_INFINITY } else { std.f64.INFINITY } }
+    if s == "nan" { return std.f64.NAN }
+    if s.is_empty() || s.starts_with("_") || s.ends_with("_") || s.contains("__") { fail bad }
+    for k in 0..s.len() { let c = s.byte(k); if !std.text.is_ascii_digit(c) && c != '.' && c != 'e' && c != '-' && c != '+' && c != '_' { fail bad } }
+    let digits = s.replace("_", "")
+    if digits.starts_with(".") { digits = "0$digits" }
+    let x = std.num.parse_f64(digits.replace(".e", ".0e")) catch { std.Malformed {} => { if digits.ends_with(".") { std.num.parse_f64("${digits}0") catch { std.Malformed {} => fail bad } } else { fail bad } } }
+    if is_negative { -x } else { x }
+}
+
+/// `round`: to the nearest that has `digits` digits, or the even one if two are as near.
+fn Machine.rounded_to(mut m: Machine, v: Value, digits: Value) -> Value fails { Trouble } {
+    if whole_of(v) is .Some(n) {
+        if digits is .Unbound | .Nothing { return .Whole(n) }
+        let d = m.whole_arg(digits)?
+        if d >= 0 { return .Whole(n) }
+        if d < -18 { if d == -19 && (n > 5000000000000000000 || n < -5000000000000000000) { fail overflow() }; return .Whole(0) }
+        let unit = power(10, 0 - d) catch { std.Overflow { .. } => return .Whole(0) }
+        let rest = n.rem_floor(unit)
+        let goes_up = rest > unit - rest || (rest == unit - rest && n.div_floor(unit) & 1 != 0)
+        return if goes_up { whole_result(.Add, n, unit - rest)? } else { whole_result(.Subtract, n, rest)? }
+    }
+    if v is .Ref(at) && m.heap[at].kind is .Decimal { return m.rounded_decimal(m.decimal_at(at), digits)? }
+    let .Real { x } = v else { fail wrong("TypeError", "type ${m.type_name(v)} doesn't define __round__ method") }
+    if digits is .Unbound | .Nothing {
+        if x.is_nan() { fail wrong("ValueError", "cannot convert float NaN to integer") }
+        if x.is_infinite() { fail wrong("OverflowError", "cannot convert float infinity to integer") }
+        if x.abs() >= 9.2e18 { fail overflow() }
+        return .Whole(x.round_ties_even().to_i64())
+    }
+    let d = m.whole_arg(digits)?
+    if !x.is_finite() || d > 300 { return .Real(x) }
+    if d >= 0 { let size = std.num.parse_f64(fixed(x.abs(), d.to_u64())) ?? x.abs(); return .Real(std.f64.copysign(size, x)) }
+    if d < -308 { return .Real(0.0) }
+    let unit = 10.0f64.pow((0 - d).to_f64())
+    .Real((x / unit).round_ties_even() * unit)
+}
+
+/// `sum`. Floats are added with what each addition loses, as Python does.
+fn Machine.sum_of(mut m: Machine, v: Value, start: Value) -> Value fails { Trouble } {
+    if m.is_text(start) { fail wrong("TypeError", "sum() can't sum strings [use ''.join(seq) instead]") }
+    let sum = start
+    let lost: f64 = 0.0
+    let has_lost = false
+    for item in m.all_of(v)? {
+        m.spend(1)?
+        if sum is .Real { x } && real_of(item) is .Some(y) {
+            let t = x + y
+            if item is .Real { .. } { lost += if x.abs() >= y.abs() { (x - t) + y } else { (y - t) + x }; has_lost = true }
+            sum = .Real(t)
+            continue
+        }
+        sum = m.binary(.Add, sum, item, false)?
+    }
+    if has_lost && sum is .Real { x } && lost.is_finite() { return .Real(x + lost) }
+    sum
+}
+
+fn Machine.extreme(mut m: Machine, items: Vec<Value>, keys: Vec<Value>, is_max: bool, otherwise: Value) -> Value fails { Trouble } {
+    let what = if is_max { "max" } else { "min" }
+    if items.is_empty() { if otherwise is .Unbound { fail wrong("ValueError", "$what() iterable argument is empty") }; return otherwise }
+    let best: u64 = 0
+    for i in 1..items.len() {
+        m.spend(1)?
+        if m.ordered(if is_max { .Greater } else { .Less }, keys[i], keys[best], 0)? { best = i }
+    }
+    items[best]
+}
+
+fn Machine.deep_copy(mut m: Machine, v: Value, mut known: Map<u64, Value>, depth: u64) -> Value fails { Trouble } {
+    if depth > DEEPEST_VALUE { fail too_deep() }
+    let .Ref(at) = v else { return v }
+    if !(m.heap[at].kind is .List | .Tuple | .Dict | .Set) { return v }
+    if known.get_cloned(at) is .Some(made) { return made }
+    let made = m.copy_of(v)?
+    known.insert(at, made)
+    let to = m.at(made)
+    for i in 0..m.heap[to].items.len() { let item = m.heap[to].items[i]; m.spend(1)?; let new = m.deep_copy(item, mut known, depth + 1)?; m.heap[to].items[i] = new }
+    made
+}
+
+/// `json.loads`, which tells where the mistake is.
+fn Machine.loaded_json(mut m: Machine, s: str) -> Value fails { Trouble } {
+    let v = std.json.decode_value_bytes(std.bytes.of_str(s), DEEPEST_VALUE) catch {
+        std.json.Bad { at, .. } => {
+            let place = s.floor_char_boundary(std.num.min(at, s.len()))
+            let before = s[0..place].clone()
+            let line = std.text.count(before, "\n") + 1
+            let start = try { before.rfind("\n")? + 1 } catch { std.NotFound {} => 0u64 }
+            fail wrong("json.JSONDecodeError", "${if stripped(s, .None, true, true).is_empty() { "Expecting value" } else { "Not valid JSON" }}: line $line column ${std.text.char_count(before[start..before.len()].clone()) + 1} (char ${std.text.char_count(before)})")
+        }
+    }
+    m.json_value(v)?
+}
+
+// ---- Modules
+
+fn Machine.module(_m: Machine, name: str) -> Value fails { Trouble } {
+    for i in 0..MODULES.len() { if MODULES[i] == name { return .Module(i) } }
+    let known: Vec<str> = []
+    for own in MODULES { if own != "__future__" { known.push(own.clone()) } }
+    fail wrong("ModuleNotFoundError", "No module named '$name'. Programs can only import these here: ${std.text.join(known, ", ")}")
+}
+
+fn Machine.of_module(mut m: Machine, i: u64, name: str) -> Value fails { Trouble } {
+    let own = MODULES[i].clone()
+    if m.natives.get_cloned("$own.$name") is .Some(at) { return .Native(at) }
+    if m.ours.get_cloned("${own}_$name") is .Some(v) { return v }
+    if m.constant_of(own, name)? is .Some(v) { return v }
+    if own == "__future__" { return .Nothing }
+    if own == "collections" && name == "abc" { return m.module("collections.abc")? }
+    if own == "typing" || own == "collections.abc" {
+        let kinds = match name {
+            "Mapping" | "MutableMapping" | "Dict" => "dict"
+            "List" | "MutableSequence" => "list"
+            "Tuple" => "tuple"
+            "Set" | "MutableSet" => "set"
+            "Sequence" => "list tuple str range"
+            "Iterable" | "Collection" | "Container" | "Sized" => "list tuple str dict set frozenset range generator"
+            "Callable" => "function"
+            "Generator" | "Iterator" => "generator"
+            _ => "object"
+        }
+        if !kinds.contains(" ") { return m.type_named(kinds) }
+        return m.tuple(kinds.split(" ").map({ kind => m.type_named(kind) }))
+    }
+    fail wrong("AttributeError", "module '$own' has no attribute '$name' here")
+}
+
+fn Machine.constant_of(mut m: Machine, own: str, name: str) -> Option<Value> fails { Trouble } {
+    let text = match "$own.$name" {
+        "string.ascii_lowercase" => "abcdefghijklmnopqrstuvwxyz"
+        "string.ascii_uppercase" => "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        "string.ascii_letters" => "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        "string.digits" => "0123456789"
+        "string.hexdigits" => "0123456789abcdefABCDEF"
+        "string.punctuation" => "!\"#$$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+        "string.whitespace" => " \t\n\r"
+        "math.pi" => return .Some(.Real(std.f64.PI))
+        "math.e" => return .Some(.Real(std.f64.E))
+        "math.tau" => return .Some(.Real(std.f64.TAU))
+        "math.inf" => return .Some(.Real(std.f64.INFINITY))
+        "math.nan" => return .Some(.Real(std.f64.NAN))
+        "decimal.ROUND_HALF_UP" | "decimal.ROUND_HALF_EVEN" | "decimal.ROUND_HALF_DOWN" | "decimal.ROUND_UP" | "decimal.ROUND_DOWN" | "decimal.ROUND_CEILING" | "decimal.ROUND_FLOOR" => return .Some(m.text(name.clone()))
+        "re.I" | "re.IGNORECASE" => return .Some(.Whole(IGNORE_CASE))
+        "re.M" | "re.MULTILINE" => return .Some(.Whole(MULTI_LINE))
+        "re.S" | "re.DOTALL" => return .Some(.Whole(DOT_ALL))
+        "re.X" | "re.VERBOSE" => return .Some(.Whole(VERBOSE))
+        "re.A" | "re.ASCII" => return .Some(.Whole(ASCII_ONLY))
+        "re.U" | "re.UNICODE" | "re.NOFLAG" => return .Some(.Whole(0))
+        "re.PatternError" => return .Some(m.type_named("re.error"))
+        "asyncio.TimeoutError" => return .Some(m.type_named("TimeoutError"))
+        "asyncio.FIRST_COMPLETED" | "asyncio.ALL_COMPLETED" | "asyncio.FIRST_EXCEPTION" => name
+        "datetime.UTC" | "datetime.timezone.utc" => return .Some(m.add(Object { kind: .TimeZone }))
+        "datetime.date.min" => return .Some(m.new_date(FIRST_DAY)?)
+        "datetime.date.max" => return .Some(m.new_date(END_OF_DAYS - 1)?)
+        "datetime.datetime.min" => return .Some(m.new_datetime(FIRST_DAY * DAY, .Nothing)?)
+        "datetime.datetime.max" => return .Some(m.new_datetime(END_OF_DAYS * DAY - 1, .Nothing)?)
+        "calendar.month_name" => return .Some(m.words_of(MONTHS, true, false)?)
+        "calendar.month_abbr" => return .Some(m.words_of(MONTHS, true, true)?)
+        "calendar.day_name" => return .Some(m.words_of(DAYS, false, false)?)
+        "calendar.day_abbr" => return .Some(m.words_of(DAYS, false, true)?)
+        "int.max" | "float.max" => return .None
+        _ => return .None
+    }
+    .Some(m.text(text.clone()))
+}
+
+fn Machine.words_of(mut m: Machine, words: [str], starts_empty: bool, is_short: bool) -> Value fails { Trouble } {
+    let all: Vec<str> = if starts_empty { [""] } else { [] }
+    for word in words { all.push(if is_short { word[0..3].clone() } else { word.clone() }) }
+    m.texts(all)?
+}
+
+// ---- Numbers
+
+fn Machine.reals_of(mut m: Machine, v: Value) -> Vec<f64> fails { Trouble } {
+    let all: Vec<f64> = []
+    for item in m.all_of(v)? { all.push(m.real_arg(item)?) }
+    m.steps += all.len()
+    all
+}
+
+/// The exact sum of floats, rounded once.
+fn exact_sum(xs: Vec<f64>) -> f64 {
+    let parts: Vec<f64> = []
+    for given in xs {
+        let x = given
+        let kept: u64 = 0
+        for i in 0..parts.len() {
+            let y = parts[i]
+            if x.abs() < y.abs() { let t = x; x = y; y = t }
+            let hi = x + y
+            let lo = y - (hi - x)
+            if lo != 0.0 { parts[kept] = lo; kept += 1 }
+            x = hi
+        }
+        parts.truncate(kept)
+        parts.push(x)
+    }
+    let sum: f64 = 0.0
+    if parts.is_empty() { return sum }
+    let n = parts.len() - 1
+    sum = parts[n]
+    let lo: f64 = 0.0
+    while n > 0 {
+        let x = sum
+        n -= 1
+        let y = parts[n]
+        sum = x + y
+        lo = y - (sum - x)
+        if lo != 0.0 { break }
+    }
+    if n > 0 && ((lo < 0.0 && parts[n - 1] < 0.0) || (lo > 0.0 && parts[n - 1] > 0.0)) {
+        let y = lo * 2.0
+        let x = sum + y
+        if y == x - sum { sum = x }
+    }
+    sum
+}
+
+fn divisor(a: i64, b: i64) -> u64 {
+    let x = a.unsigned_abs()
+    let y = b.unsigned_abs()
+    while y != 0 { let rest = x % y; x = y; y = rest }
+    x
+}
+
+fn Machine.call_math(mut m: Machine, name: str, move args: Vec<Value>, move kw: Vec<Named>) -> Value fails { Trouble } {
+    let own = name[5..name.len()].clone()
+    let domain = wrong("ValueError", "math domain error")
+    match own {
+        "gcd" | "lcm" => {
+            let out: i64 = if own == "gcd" { 0 } else { 1 }
+            for v in args {
+                let n = m.whole_arg(v)?
+                let d = divisor(out, n)
+                if own == "gcd" { if d > 9223372036854775807 { fail overflow() }; out = d.to_i64(); continue }
+                if n == 0 { return .Whole(0) }
+                out = whole_of(whole_result(.Multiply, out / d.to_i64(), if n < 0 { whole_of(m.unary(.Minus, .Whole(n))?) ?? 0 } else { n })?) ?? 0
+            }
+            return .Whole(out)
+        }
+        "hypot" => { let sum: f64 = 0.0; if args.len() == 2 { return .Real(std.f64.hypot(m.real_arg(args[0])?, m.real_arg(args[1])?)) }; for v in args { let x = m.real_arg(v)?; sum += x * x }; return .Real(sum.sqrt()) }
+        "fsum" => { let g = m.fitted(own, args, kw, "seq", 1)?; let xs = m.reals_of(g[0])?; return .Real(exact_sum(xs)) }
+        "prod" => { let g = m.fitted(own, args, kw, "iterable start", 1)?; let out: Value = if g[1] is .Unbound { .Whole(1) } else { g[1] }; for v in m.all_of(g[0])? { m.spend(1)?; out = m.binary(.Multiply, out, v, false)? }; return out }
+        "dist" => {
+            let g = m.fitted(own, args, kw, "p q", 2)?
+            let p = m.reals_of(g[0])?
+            let q = m.reals_of(g[1])?
+            if p.len() != q.len() { fail wrong("ValueError", "both points must have the same number of dimensions") }
+            if p.len() == 2 { return .Real(std.f64.hypot(p[0] - q[0], p[1] - q[1])) }
+            let sum: f64 = 0.0
+            for i in 0..p.len() { let d = p[i] - q[i]; sum += d * d }
+            return .Real(sum.sqrt())
+        }
+        "isclose" => {
+            let g = m.fitted(own, args, kw, "a b rel_tol abs_tol", 2)?
+            let a = m.real_arg(g[0])?
+            let b = m.real_arg(g[1])?
+            let rel = if g[2] is .Unbound { 1e-9 } else { m.real_arg(g[2])? }
+            let least = if g[3] is .Unbound { 0.0 } else { m.real_arg(g[3])? }
+            if a == b { return .Truth(true) }
+            if a.is_infinite() || b.is_infinite() { return .Truth(false) }
+            return .Truth((a - b).abs() <= std.f64.max(rel * std.f64.max(a.abs(), b.abs()), least))
+        }
+        "comb" | "perm" => {
+            let g = m.fitted(own, args, kw, "n k", 1)?
+            let n = m.whole_arg(g[0])?
+            let k = if g[1] is .Unbound | .Nothing { n } else { m.whole_arg(g[1])? }
+            if n < 0 || k < 0 { fail wrong("ValueError", "n and k must be non-negative integers") }
+            if k > n { return .Whole(0) }
+            let out: i64 = 1
+            let most = if own == "comb" { std.num.min(k, n - k) } else { k }
+            for i in 0..most {
+                m.steps += 1
+                if own == "perm" { out = whole_of(whole_result(.Multiply, out, n - i)?) ?? 0; continue }
+                // Taking out what is shared first keeps the numbers as small as they can be.
+                let d = divisor(out, i + 1).to_i64()
+                out = whole_of(whole_result(.Multiply, out / d, (n - i) / ((i + 1) / d))?) ?? 0
+            }
+            return .Whole(out)
+        }
+        "factorial" => { let g = m.fitted(own, args, kw, "n", 1)?; let n = m.whole_arg(g[0])?; if n < 0 { fail wrong("ValueError", "factorial() not defined for negative values") }; let out: i64 = 1; for i in 2..=std.num.min(n, 30) { out = whole_of(whole_result(.Multiply, out, i)?) ?? 0 }; return .Whole(out) }
+        "isqrt" => {
+            let g = m.fitted(own, args, kw, "n", 1)?
+            let n = m.whole_arg(g[0])?
+            if n < 0 { fail wrong("ValueError", "isqrt() argument must be nonnegative") }
+            let r = n.to_f64().sqrt().to_i64()
+            while r > 3037000499 || r * r > n { r -= 1 }
+            while r < 3037000499 && (r + 1) * (r + 1) <= n { r += 1 }
+            return .Whole(r)
+        }
+        "floor" | "ceil" | "trunc" => {
+            let g = m.fitted(own, args, kw, "x", 1)?
+            if whole_of(g[0]) is .Some(n) { return .Whole(n) }
+            if g[0] is .Ref(at) && m.heap[at].kind is .Decimal { return whole_decimal(rescaled(m.decimal_at(at), 0, match own { "floor" => .Floor, "ceil" => .Ceiling, _ => .TowardZero })?)? }
+            let x = m.real_arg(g[0])?
+            return m.to_whole(.Real(match own { "floor" => x.floor(), "ceil" => x.ceil(), _ => x.trunc() }), .Unbound)?
+        }
+        "log" => {
+            let g = m.fitted(own, args, kw, "x base", 1)?
+            let x = m.real_arg(g[0])?
+            if x <= 0.0 { fail wrong("ValueError", "expected a positive input") }
+            if g[1] is .Unbound { return .Real(x.ln()) }
+            let base = m.real_arg(g[1])?
+            if base <= 0.0 { fail domain }
+            if base == 1.0 { fail wrong("ZeroDivisionError", "division by zero") }
+            return .Real(x.ln() / base.ln())
+        }
+        "pow" | "atan2" | "copysign" | "fmod" => {
+            let g = m.fitted(own, args, kw, "x y", 2)?
+            let x = m.real_arg(g[0])?
+            let y = m.real_arg(g[1])?
+            if own == "fmod" && (y == 0.0 || x.is_infinite()) { fail domain }
+            if own == "pow" { return real_result(.Power, x, y)? }
+            return .Real(match own { "atan2" => std.f64.atan2(x, y), "copysign" => std.f64.copysign(x, y), _ => x % y })
+        }
+        "modf" => { let g = m.fitted(own, args, kw, "x", 1)?; let x = m.real_arg(g[0])?; return m.tuple([.Real(x - x.trunc()), .Real(x.trunc())]) }
+        _ => {}
+    }
+    let g = m.fitted(own, args, kw, "x", 1)?
+    let x = m.real_arg(g[0])?
+    if own == "sqrt" && x < 0.0 { fail wrong("ValueError", "expected a nonnegative input, got ${real_text(x)}") }
+    if own.starts_with("log") && own != "log1p" && x <= 0.0 { fail wrong("ValueError", "expected a positive input") }
+    let is_outside = match own {
+        "log1p" => x <= -1.0
+        "asin" | "acos" => x < -1.0 || x > 1.0
+        "sin" | "cos" | "tan" => x.is_infinite()
+        _ => false
+    }
+    if is_outside { fail domain }
+    let y = match own {
+        "isnan" => return .Truth(x.is_nan())
+        "isinf" => return .Truth(x.is_infinite())
+        "isfinite" => return .Truth(x.is_finite())
+        "sqrt" => x.sqrt()
+        "fabs" => x.abs()
+        "exp" => if x == 1.0 { std.f64.E } else { x.exp() }
+        "expm1" => x.expm1()
+        "log2" => x.log2()
+        "log10" => x.log10()
+        "log1p" => x.log1p()
+        "sin" => x.sin()
+        "cos" => x.cos()
+        "tan" => x.tan()
+        "asin" => x.asin()
+        "acos" => x.acos()
+        "atan" => x.atan()
+        "sinh" => x.sinh()
+        "cosh" => x.cosh()
+        "tanh" => x.tanh()
+        "degrees" => x * (180.0 / std.f64.PI)
+        "radians" => x * (std.f64.PI / 180.0)
+        _ => x.cbrt()
+    }
+    if y.is_infinite() && x.is_finite() { fail wrong("OverflowError", "math range error") }
+    .Real(y)
+}
+
+fn Machine.call_statistics(mut m: Machine, name: str, move args: Vec<Value>, move kw: Vec<Named>) -> Value fails { Trouble } {
+    let own = name[11..name.len()].clone()
+    let g = m.fitted(own, args, kw, "data weights", 1)?
+    let items = m.all_of(g[0])?
+    let n = items.len()
+    if own == "multimode" || own == "mode" {
+        let counts = m.new_dict()
+        for v in items { let old = whole_of(m.value_of(m.at(counts), v)? ?? .Whole(0)) ?? 0; m.put(m.at(counts), v, .Whole(old + 1))? }
+        let most: i64 = 0
+        for key in m.keys_at(m.at(counts)) { most = std.num.max(most, whole_of(m.value_of(m.at(counts), key)? ?? .Nothing) ?? 0) }
+        let all: Vec<Value> = []
+        for key in m.keys_at(m.at(counts)) { let n = whole_of(m.value_of(m.at(counts), key)? ?? .Nothing) ?? -1; if n == most { all.push(key) } }
+        if own == "multimode" { return m.list(all) }
+        return all.get_cloned(0) ?? fail_statistics("no mode for empty data")?
+    }
+    let least: u64 = if own == "stdev" || own == "variance" { 2 } else { 1 }
+    if n < least { fail wrong("statistics.StatisticsError", if least == 2 { "$own requires at least two data points" } else { if own.starts_with("median") { "no median for empty data" } else if own.starts_with("p") { "$own requires at least one data point" } else { "$own requires at least one data point" } }) }
+    if own.starts_with("median") {
+        let sorted = m.sorted_by(items, .None, false)?
+        if n % 2 == 1 || own == "median_low" { return sorted[(n - 1) / 2] }
+        if own == "median_high" { return sorted[n / 2] }
+        let sum = m.binary(.Add, sorted[n / 2 - 1], sorted[n / 2], false)?
+        return m.binary(.Divide, sum, .Whole(2), false)?
+    }
+    if own != "fmean" && items.any({ v => m.kind(v) is .Decimal }) {
+        if own != "mean" { fail wrong("TypeError", "$own() takes no Decimals here. Give it floats, as in [float(x) for x in data]") }
+        let sum = m.sum_of(g[0], .Whole(0))?
+        return m.new_decimal(divided(m.decimal_of(sum) ?? decimal.Decimal.ZERO, decimal.Decimal.from_u64(n))?.normalize())
+    }
+    let xs: Vec<f64> = []
+    let is_whole = true
+    let whole: i64 = 0
+    for v in items {
+        xs.push(m.real_arg(v)?)
+        if whole_of(v) is .Some(k) && is_whole { whole = try { whole.checked_add(k)? } catch { std.Overflow { .. } => { is_whole = false; 0 } } } else { is_whole = false }
+    }
+    m.steps += n
+    let mean = if is_whole { whole.to_f64() / n.to_f64() } else { exact_sum(xs) / n.to_f64() }
+    if own == "mean" || own == "fmean" {
+        if own == "fmean" && !(g[1] is .Unbound | .Nothing) {
+            let weights = m.reals_of(g[1])?
+            if weights.len() != n { fail wrong("statistics.StatisticsError", "data and weights must be the same length") }
+            let products: Vec<f64> = []
+            for i in 0..n { products.push(xs[i] * weights[i]) }
+            return .Real(exact_sum(products) / exact_sum(weights))
+        }
+        return if own == "mean" && is_whole && whole % n.to_i64() == 0 { .Whole(whole / n.to_i64()) } else { .Real(mean) }
+    }
+    let largest: f64 = 0.0
+    for x in xs { largest = std.f64.max(largest, (x - mean).abs()) }
+    // The squares of very large numbers wouldn't fit.
+    let unit = if largest > 1.0e150 || (largest > 0.0 && largest < 1.0e-150) { largest } else { 1.0 }
+    let squares: Vec<f64> = []
+    let rests: Vec<f64> = []
+    for x in xs { let d = (x - mean) / unit; squares.push(d * d); rests.push(d) }
+    let rest = exact_sum(rests)
+    let sum = exact_sum(squares) - rest * rest / n.to_f64()
+    let variance = sum / (n - if own.starts_with("p") { 0 } else { 1 }).to_f64()
+    if own.ends_with("stdev") { return .Real(variance.sqrt() * unit) }
+    variance = variance * unit * unit
+    if is_whole && variance == variance.trunc() && variance.abs() < 9.0e15 { .Whole(variance.to_i64()) } else { .Real(variance) }
+}
+
+fn fail_statistics(why: str) -> Value fails { Trouble } { fail wrong("statistics.StatisticsError", why) }

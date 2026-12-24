@@ -1,0 +1,1458 @@
+{
+ "basics: arithmetic": {
+  "output": "3 -4 -4 3 1 2 -2 -1\n3.5 2.0 0.3333333333333333 1024 0.5 1.4142135623730951 -8 1\n3.0 -4.0 1.5 0.5 -0.5 inf -0.0 0.30000000000000004\n1 7 6 -6 1024 128 -3 251\n2 3 False True False False -1\nTrue True False True True True True True\n(3, 2) (-4, 3) (3.0, 2.5) 1 976371285 3.5 3\n2 4 -2 2.67 1200.0 1200 1400 5 2.0\n42 -17 255 31 5 3 -3 1000 1\n1.5 -2000.0 inf -inf nan 10.5 0.5 5.0\n1000000 255 15 10 1000.0 1.5e-07 123456789012345678\n",
+  "problem": ""
+ },
+ "basics: floats are shown as in Python": {
+  "output": "1.0 -1.0 1.0 1.0\n100.0 -100.0 100.0 100.0\n1000000000000000.0 -1000000000000000.0 1000000000000000.0 1000000000000000.0\n1e+16 -1e+16 1e+16 1e+16\n1e+17 -1e+17 1e+17 1e+17\n123456789.123 -123456789.123 123456789.123 123456789.123\n0.0001 -0.0001 0.0001 0.0001\n1e-05 -1e-05 1e-05 1e-05\n0.1 -0.1 0.1 0.1\n0.3333333333333333 -0.3333333333333333 0.3333333333333333 0.3333333333333333\n0.6666666666666666 -0.6666666666666666 0.6666666666666666 0.6666666666666666\n1e+100 -1e+100 1e+100 1e+100\n1.5e+300 -1.5e+300 1.5e+300 1.5e+300\n5e-324 -5e-324 5e-324 5e-324\n1.7976931348623157e+308 -1.7976931348623157e+308 1.7976931348623157e+308 1.7976931348623157e+308\n1.2345678901234568e+16 -1.2345678901234568e+16 1.2345678901234568e+16 1.2345678901234568e+16\n1.234e-05 -1.234e-05 1.234e-05 1.234e-05\n1e+22 -1e+22 1e+22 1e+22\n1e+23 -1e+23 1e+23 1e+23\n",
+  "problem": ""
+ },
+ "basics: division by zero": {
+  "output": "",
+  "problem": "ZeroDivisionError: division by zero"
+ },
+ "basics: division by zero with floats": {
+  "output": "",
+  "problem": "ZeroDivisionError: division by zero"
+ },
+ "basics: modulo by zero": {
+  "output": "",
+  "problem": "ZeroDivisionError: division by zero"
+ },
+ "basics: text and number": {
+  "output": "",
+  "problem": "TypeError: can only concatenate str (not \"int\") to str"
+ },
+ "basics: number and text": {
+  "output": "",
+  "problem": "TypeError: unsupported operand type(s) for +: 'int' and 'str'"
+ },
+ "basics: list and tuple": {
+  "output": "",
+  "problem": "TypeError: can only concatenate list (not \"tuple\") to list"
+ },
+ "basics: comparing what can't be": {
+  "output": "",
+  "problem": "TypeError: '<' not supported between instances of 'int' and 'str'"
+ },
+ "basics: unknown name": {
+  "output": "",
+  "problem": "NameError: name 'nothing_here' is not defined"
+ },
+ "basics: unknown before it is set": {
+  "output": "",
+  "problem": "UnboundLocalError: cannot access local variable 'x' where it is not associated with a value"
+ },
+ "basics: bad int": {
+  "output": "",
+  "problem": "ValueError: invalid literal for int() with base 10: '12.5'"
+ },
+ "basics: bad float": {
+  "output": "",
+  "problem": "ValueError: could not convert string to float: 'abc'"
+ },
+ "basics: index out of range": {
+  "output": "",
+  "problem": "IndexError: list index out of range"
+ },
+ "basics: text index out of range": {
+  "output": "",
+  "problem": "IndexError: string index out of range"
+ },
+ "basics: missing key": {
+  "output": "",
+  "problem": "KeyError: 'b'"
+ },
+ "basics: missing number key": {
+  "output": "",
+  "problem": "KeyError: 3"
+ },
+ "basics: no attribute": {
+  "output": "",
+  "problem": "AttributeError: 'str' object has no attribute 'foo'"
+ },
+ "basics: no method": {
+  "output": "",
+  "problem": "AttributeError: 'list' object has no attribute 'foo'"
+ },
+ "basics: not callable": {
+  "output": "",
+  "problem": "TypeError: 'int' object is not callable"
+ },
+ "basics: not iterable": {
+  "output": "",
+  "problem": "TypeError: 'int' object is not iterable"
+ },
+ "basics: not subscriptable": {
+  "output": "",
+  "problem": "TypeError: 'int' object is not subscriptable"
+ },
+ "basics: none has nothing": {
+  "output": "",
+  "problem": "AttributeError: 'NoneType' object has no attribute 'foo'"
+ },
+ "basics: unpack too many": {
+  "output": "",
+  "problem": "ValueError: too many values to unpack (expected 2, got 3)"
+ },
+ "basics: unpack too few": {
+  "output": "",
+  "problem": "ValueError: not enough values to unpack (expected 3, got 2)"
+ },
+ "basics: variables and loops": {
+  "output": "25 8\ndone -3\nempty\n[1, 2] True True\n1 2 3 [4, 5]\n['a', 'b'] c\nc ['a', 'b']\n0.5\n10\n[1, 1] 1\n",
+  "problem": ""
+ },
+ "basics: conditions": {
+  "output": "['none', 'bool', 'number', 'number', 'other', 'other']\nno x 0 2 None 5\nFalse True False True False False False False\nTrue True True True True False True\n",
+  "problem": ""
+ },
+ "basics: functions": {
+  "output": "(1, 2, (), 3, 4, {})\n(1, 2, (3, 4), 5, 4, {'e': 6})\n(1, 2, (3,), 1, 4, {'z': 2})\n6\n1 2 3\n10 (1, 2) None\n2432902008176640000\n[2, 2, 2]\n[0, 1, 2]\n2\n[1, 2] [1, 2]\nNone\nf fact\n",
+  "problem": ""
+ },
+ "basics: missing argument": {
+  "output": "",
+  "problem": "TypeError: f() missing 1 required positional argument: 'b'"
+ },
+ "basics: two missing arguments": {
+  "output": "",
+  "problem": "TypeError: f() missing 2 required positional arguments: 'b' and 'c'"
+ },
+ "basics: too many arguments": {
+  "output": "",
+  "problem": "TypeError: f() takes 1 positional argument but 3 were given"
+ },
+ "basics: unknown keyword": {
+  "output": "",
+  "problem": "TypeError: f() got an unexpected keyword argument 'b'"
+ },
+ "basics: twice the same argument": {
+  "output": "",
+  "problem": "TypeError: f() got multiple values for argument 'a'"
+ },
+ "basics: missing keyword only": {
+  "output": "",
+  "problem": "TypeError: f() missing 1 required keyword-only argument: 'a'"
+ },
+ "basics: too deep": {
+  "output": "",
+  "problem": "RecursionError: maximum recursion depth exceeded"
+ },
+ "basics: comprehensions": {
+  "output": "[0, 0, 0, 2, 0, 2]\n{0: 0, 1: 1, 2: 4, 3: 9, 4: 16} {0, 1, 2}\n4950 ['a', 'b', 'c'] 3\n[[0, 0, 0], [0, 1, 2], [0, 2, 4]]\n[0, 1, 2] 5\n[('x', 1), ('y', 2)]\n[1, 2, 3] {'a': 1, 'b': 2, 'c': 3}\n[1, 5, 7, 11, 13, 17, 19] True True\n([10, 11, 12], {10: [0, 10]})\n",
+  "problem": ""
+ },
+ "basics: exceptions": {
+  "output": "finally 0\nvalue zero ValueError ('zero',)\nfinally 1\nreturned\nfinally 2\nkey 'missing' KeyError('missing')\nfinally 3\nother ZeroDivisionError('division by zero')\nfinally 4\nkey  KeyError()\nfinally 5\nok\ncleanup\ncaught inner\nwrapped ZeroDivisionError('division by zero')\nelse\nbody 0\nfin 0\nfin 1\nfin 2\nend\nbefore return\ntry\nException() True ()\n('a', 1) ValueError('a', 1) ('a', 1)\npop from empty list\nnot equal\nAssertionError()\nre again\nTrue True False\n",
+  "problem": ""
+ },
+ "basics: uncaught in a function": {
+  "output": "",
+  "problem": "ValueError: deep down"
+ },
+ "basics: uncaught with two arguments": {
+  "output": "",
+  "problem": "ValueError: ('a', 2)"
+ },
+ "basics: raise what isn't an exception": {
+  "output": "",
+  "problem": "TypeError: exceptions must derive from BaseException"
+ },
+ "basics: exit ends it": {
+  "output": "a\n",
+  "problem": ""
+ },
+ "basics: printing": {
+  "output": "\na-b!\n1|None|True|2.0|[1, 'a', None]|{'k': (1,)}|{1}|set()|()|[]|{}\nmulti\nline quo\"te it's [\"it's\", 'quo\"te', 'bo\"th\\''] ['\\n\\t\\\\']\nåäö ['åäö', '日本', '\\x00\\x1f', '\\u200b'] 5\nrange(0, 5) range(1, 10, 2) slice(1, 2, None) <class 'int'> <class 'str'> <class 'ValueError'> <built-in function len> [<class 'int'>, <class 'str'>]\nfrozenset({1}) {1: {2: {3: 4}}} dict_items([('a', 1)]) dict_keys(['a']) dict_values([1])\nabc \\n Aå ab\n",
+  "problem": ""
+ },
+ "basics: star expressions": {
+  "output": "[1, 2, 3, 1, 2] (1, 2, 9) {1, 2, 5} {'a': 3, 'b': 2} 1 2\n1\n1 [2, 3]\n4 [5]\n",
+  "problem": ""
+ },
+ "basics: delete": {
+  "output": "{'b': 2}\n[2, 3, 4]\n[4]\nname 'x' is not defined\n",
+  "problem": ""
+ },
+ "basics: chained calls and slices": {
+  "output": "h d ell hel rld hlowrd dlrow olleh   hel\n[2, 3, 4] [9, 7, 5, 3, 1] [8, 6, 4] [7, 8] [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] [] [0, 3, 6, 9]\n[0, 1, 'a', 5, 6, 7, 8, 9]\n[0, 1, 0, 5, 0, 7, 0, 9]\n[0, 7, 8, 1, 0, 5, 0, 7, 0, 9] (2, 3) range(2, 5) range(9, -1, -1) 6\n",
+  "problem": ""
+ },
+ "basics: huge numbers are refused": {
+  "output": "1000000000000000000\n",
+  "problem": ""
+ },
+ "basics: with": {
+  "output": "after\ninside\n",
+  "problem": ""
+ },
+ "basics: main": {
+  "output": "in main\n",
+  "problem": ""
+ },
+ "basics: docstrings and annotations": {
+  "output": "{'a': 5, 'b': None}\n",
+  "problem": ""
+ },
+ "basics: lines and comments": {
+  "output": "ok\nsame line\n",
+  "problem": ""
+ },
+ "basics: isinstance with types": {
+  "output": "True True True True True True list\n",
+  "problem": ""
+ },
+ "containers: lists": {
+  "output": "[3, 1, 2, 5, 4, 4, 7] 9 5 2 8 9 [3, 1, 2, 5, 4, 4, 7]\n[7, 4, 5, 2, 1, 3]\n[1, 2, 3, 4, 5, 7]\n[7, 5, 4, 3, 2, 1]\n[7, 5, 4, 3, 2, 1] [] [7, 5, 4, 3, 2, 1, 1] [7, 5, 4, 3, 2, 1, 7, 5, 4, 3, 2, 1] [0, 0, 0] [[], []]\n[7, 5, 4, 3, 2, 1, 1, 2]\n[7, 5, 4, 3, 2, 1, 1, 2, 7, 5, 4, 3, 2, 1, 1, 2]\n6 3.5 5 [1, 2] 1 7 1 [2, 0] none\n[1, 2, 3] ['c', 'b', 'a'] [(1, 'z'), (2, 'a'), (2, 'b')] [3, 2, 1]\nTrue False True True True\n",
+  "problem": ""
+ },
+ "containers: sorting by keys": {
+  "output": "[{'name': 'Al', 'age': 25}, {'name': 'Bo', 'age': 30}, {'name': 'Cy', 'age': 30}]\n[{'name': 'Bo', 'age': 30}, {'name': 'Cy', 'age': 30}, {'name': 'Al', 'age': 25}]\n['Bo', 'Cy', 'Al']\nBo Al bbb\n[{'name': 'Cy', 'age': 30}, {'name': 'Bo', 'age': 30}, {'name': 'Al', 'age': 25}]\n['dog', 'fox', 'the', 'lazy', 'over', 'brown', 'jumps', 'quick'] ['the', 'fox', 'the', 'dog', 'over', 'lazy', 'quick', 'brown', 'jumps']\n",
+  "problem": ""
+ },
+ "containers: sort refuses mixed": {
+  "output": "",
+  "problem": "TypeError: '<' not supported between instances of 'str' and 'int'"
+ },
+ "containers: dicts": {
+  "output": "{'b': 2, 'c': 3} 3 10 None 0 True True ['a', 'b', 'c'] [('a', 10), ('b', 2), ('c', 3)] 10 None {'b': 2, 'c': 3}\n{'b': 2, 'c': 3, 'x': 1, 'y': 2, 'z': 3} 1 [] ('new', [])\n{'b': 0, 'c': 3, 'x': 1, 'y': 2, 'z': 3} {'b': 7, 'c': 3, 'x': 1, 'y': 2, 'z': 3} {'a': 1, 'b': 2} {'k': 'v'} {'a': 0, 'b': 1} {1: 'c'}\nb c x y z b 2;c 3;x 1;y 2;z 3;[('x', 1), ('b', 2), ('y', 2), ('c', 3), ('z', 3)] c 11 {2: 'y', 3: 'z', 1: 'x'}\n{'b': 2, 'c': 3, 'x': 1, 'y': 2, 'z': 3, 'q': 1}\n{} True {'a': 0, 'b': 0} {'a': None, 'b': None}\nTrue False {(1, 2): 't', None: 'n', 1.5: 'f'}\n{'n': {'m': [1, {'o': 6}]}}\nTrue {'a'} True ['b']\n",
+  "problem": ""
+ },
+ "containers: dict changed while going through it": {
+  "output": "",
+  "problem": "RuntimeError: dictionary changed size during iteration"
+ },
+ "containers: unhashable key": {
+  "output": "",
+  "problem": "TypeError: cannot use 'list' as a dict key (unhashable type: 'list')"
+ },
+ "containers: sets": {
+  "output": "[1, 3, 4] 3 True [1, 3, 4, 7] [1, 3] [3, 4] [3, 4, 100]\nTrue True True True True True True\n[1, 6, 8] [1, 6, 8, 9, 10] [1] [6, 8] [2, 6, 8]\n2 {'a'} True {frozenset({1}): 'f'} [1, 3]\n",
+  "problem": ""
+ },
+ "containers: removing what isn't there": {
+  "output": "",
+  "problem": "KeyError: 2"
+ },
+ "containers: tuples": {
+  "output": "1 2 (2, 3, 2) 4 2 2 (1, 2, 3, 2, 4) (1, 2, 3, 2, 1, 2, 3, 2) True (1,) () (1, 2) True True\n1 2 3 [(1, 'a'), (1, 'b')] 3\n",
+  "problem": ""
+ },
+ "containers: tuples can't be changed": {
+  "output": "",
+  "problem": "TypeError: 'tuple' object does not support item assignment"
+ },
+ "containers: text can't be changed": {
+  "output": "",
+  "problem": "TypeError: 'str' object does not support item assignment"
+ },
+ "containers: ranges": {
+  "output": "[0, 1, 2, 3, 4] [2, 5] [5, 3, 1] 15 True True 3 [] 5050 4 [3, 2, 1, 0]\n",
+  "problem": ""
+ },
+ "containers: enumerate, zip, map, filter": {
+  "output": "[(0, 'a'), (1, 'b')] [(1, 'a'), (2, 'b')] [(1, 'a'), (2, 'b')] [(1, 'a'), (2, 'b')] [] [(1,)] {0: 'a', 1: 'b'}\n[2, 4] [4, 6] [2, 3] [1, 'a'] [1, 2, 3] ['1', '2']\nTrue False False True [(1, 2), ('a', 'b')] [1, 2]\n10 1 3\n11 2 4\n1 2 3 end\n",
+  "problem": ""
+ },
+ "containers: strict zip": {
+  "output": "",
+  "problem": "ValueError: zip() argument 2 is longer than argument 1"
+ },
+ "containers: next at the end": {
+  "output": "",
+  "problem": "StopIteration"
+ },
+ "containers: nested changes": {
+  "output": "[[0, 5, 0], [0, 0, 1]] [[0, 0], [5, 0], [0, 1]] [5, 1] 6\n[[0, 1], [0, 1]]\n[1, 2, 3] [1, 2, 3, 4]\n[1, 9, 9, 9, 3]\n[0, 1, 9, 9, 9, 3]\n[1, 9, 3]\n{'a': [1, 2]} {'a': [1, 2]} {'a': [1]}\n[1]\n",
+  "problem": ""
+ },
+ "containers: grouping by hand": {
+  "output": "{'fruit': [('apple', 3), ('pear', 2)], 'veg': [('kale', 1)]}\n{'fruit': 5, 'veg': 1} [('fruit', 5), ('veg', 1)]\n",
+  "problem": ""
+ },
+ "containers: big loops": {
+  "output": "599994\n303 1999\n10007 15726 50065021\n14472334024676221\n18890\n",
+  "problem": ""
+ },
+ "containers: iterators run out": {
+  "output": "[(1, 3), (2, 4)] []\n['1'] []\n[2, 1] []\n(0, 'a') []\n",
+  "problem": ""
+ },
+ "containers: index with a float": {
+  "output": "",
+  "problem": "TypeError: list indices must be integers or slices, not float"
+ },
+ "containers: pop from empty": {
+  "output": "",
+  "problem": "IndexError: pop from empty list"
+ },
+ "containers: remove what isn't there": {
+  "output": "",
+  "problem": "ValueError: list.remove(x): x not in list"
+ },
+ "containers: index of what isn't there": {
+  "output": "",
+  "problem": "ValueError: list.index(x): x not in list"
+ },
+ "decimals: decimals are exact": {
+  "output": "0.3 True 2.10 7.00 2.50 2.5 0.3333333333333333333333333333 3.333333333333333333333333333 0.6666666666666666666666666667 0.00\n3 -3 -1 1.5 1.62889462677744140625 0.25 1 -1.5 1.5 2.50 (Decimal('3'), Decimal('1.5'))\n[Decimal('1.50'), Decimal('5'), Decimal('-3.10'), Decimal('1000.5'), Decimal('0.5'), Decimal('5'), Decimal('0.0015'), Decimal('12.5'), Decimal('0.5'), Decimal('1'), Decimal('0')] (Decimal('1'),) {'a': Decimal('2.0')}\n0.000001 1E-7 1.2E-7 0.000 0E-7 123456789012345678.90\n37037036703703703670.37037034 0.135802467913580246790 100000000000000.00\n",
+  "problem": ""
+ },
+ "decimals: amounts are rounded": {
+  "output": "2.68 2.68 2.67 [Decimal('2.68'), Decimal('2.68'), Decimal('2.67'), Decimal('2.67'), Decimal('2.68')] 2.68 2.7 3 2 2.675\n2.66 2.67 2.66 [Decimal('2.67'), Decimal('2.67'), Decimal('2.66'), Decimal('2.66'), Decimal('2.66')] 2.66 2.7 3 2 2.665\n-2.68 -2.68 -2.67 [Decimal('-2.68'), Decimal('-2.67'), Decimal('-2.68'), Decimal('-2.67'), Decimal('-2.68')] -2.68 -2.7 -3 -2 -2.675\n2.67 2.67 2.67 [Decimal('2.68'), Decimal('2.68'), Decimal('2.67'), Decimal('2.67'), Decimal('2.67')] 2.67 2.7 3 2 2.671\n2.00 2.00 2.00 [Decimal('2.00'), Decimal('2.00'), Decimal('2.00'), Decimal('2.00'), Decimal('2.00')] 2.00 2.0 2 2 2.0\n1234567.90 1234567.90 1234567.89 [Decimal('1234567.90'), Decimal('1234567.90'), Decimal('1234567.89'), Decimal('1234567.89'), Decimal('1234567.90')] 1234567.90 1234567.9 1234568 1234567 1234567.895\n2 3 3.5 2 2 1.500\n-3 3 -2 4.0 1.50 Decimal('1.50') <class 'decimal.Decimal'> Decimal False True\n",
+  "problem": ""
+ },
+ "decimals: decimals in text": {
+  "output": "1234567.90|1,234,567.90|1,234,567.895|1234567.895|      1234567.9|1234567.895    |000001234567.90|+1234568|-1,234,567.90|25.6%|25%|1.5|1.5000|3.00|1.23456789|0.12|0.38\n1234567.90 1234567.895 1234567 1234567.90 1,234,567.9 ['1234567', '895']     5|1E-7|0.0000001\n",
+  "problem": ""
+ },
+ "decimals: decimals and other numbers": {
+  "output": "True True False True True True True True False True True False False\na b 1 2 2.9 [1, Decimal('2.5'), 2.75, Decimal('3')] 3.30 1.0 0.00\nTrue False False False True -1 2 0.30000000000000004 9\n",
+  "problem": ""
+ },
+ "decimals: a decimal and a float": {
+  "output": "",
+  "problem": "TypeError: unsupported operand type(s) for *: 'decimal.Decimal' and 'float'"
+ },
+ "decimals: a float and a decimal": {
+  "output": "",
+  "problem": "TypeError: unsupported operand type(s) for +: 'float' and 'decimal.Decimal'"
+ },
+ "decimals: a decimal is divided by zero": {
+  "output": "caught True True\ncaught\ninvalid\ninvalid\ninvalid\ninvalid\ninvalid\ninvalid\ninvalid\ninvalid\ninvalid\n",
+  "problem": ""
+ },
+ "decimals: statistics of decimals": {
+  "output": "2.5 2.20 2.20 2.5\n{'x': Decimal('2.00'), 'y': Decimal('2')} 2.00 4.00 [(Decimal('2.20'), 2)] [('x', Decimal('2.00')), ('y', Decimal('2'))]\n",
+  "problem": ""
+ },
+ "decimals: json with a function for the rest": {
+  "output": "{\"a\": [1.5, [{\"on\": \"2025-01-02\", \"of\": [2025]}, null]], \"b\": [1, 2, 3], \"c\": {\"d\": true}}\n{\n \"a\": [\n  \"?\",\n  [\n   \"?\",\n   null\n  ]\n ],\n \"b\": \"?\",\n \"c\": {\n  \"d\": true\n }\n}\n[1, \"\\u00e5\"]\nwhat is function?\n",
+  "problem": ""
+ },
+ "decimals: decimals aren't json": {
+  "output": "{\"a\": \"1.50\"} [1.5]\n",
+  "problem": "TypeError: Object of type Decimal is not JSON serializable"
+ },
+ "decimals: an invoice": {
+  "output": "Paper     3 x   49.90 =   149.70 +  37.43 (25%)\nCoffee   12 x    7.35 =    88.20 +  10.58 (12%)\nBook      1 x  219.00 =   219.00 +  13.14 (6%)\nNet 456.90, VAT 61.15, total 518.05\n",
+  "problem": ""
+ },
+ "decimals: interest": {
+  "output": "1 350.00 10350.00\n2 362.25 10712.25\n3 374.93 11087.18\n1.108717875 1.008350694444444444444444445\n",
+  "problem": ""
+ },
+ "generators: simple": {
+  "output": "[0, 1, 2, 3] 10 [0, 2, 4] 2 (0, 1) [2, 1, 0] True {0, 1}\n0 1 end []\n0 a 1 b 2 c {'a': 0, 'b': 1} [(5, 0), (6, 1)] [1, 2, 3] [1, 3] 012\n0 1 2\n0 1 2\n[0, 1, 0]\n",
+  "problem": ""
+ },
+ "generators: delegating": {
+  "output": "got result\n[1, 2, 10, 20, 3]\n",
+  "problem": ""
+ },
+ "generators: infinite": {
+  "output": "[0, 1, 2, 3, 4] [0, 1, 2, 3] 11 True\n[0, 1, 2] 4\n",
+  "problem": ""
+ },
+ "generators: exceptions inside": {
+  "output": "1\ncaught in generator\nclosed\n[1, 2]\n",
+  "problem": ""
+ },
+ "generators: uncaught inside": {
+  "output": "",
+  "problem": "KeyError: 'key'"
+ },
+ "generators: recursive": {
+  "output": "[1, 2, 3, 4, 5]\n['abc', 'acb', 'bac', 'bca', 'cab', 'cba']\n",
+  "problem": ""
+ },
+ "generators: generator expressions are lazy": {
+  "output": "made\nloud 0\n0\nloud 1\nloud 2\n[1, 2]\nloud 0\nloud 1\nloud 1\nloud 0\nTrue False\n",
+  "problem": ""
+ },
+ "generators: pipelines": {
+  "output": "{'a': 1, 'b': 2, 'c': 3}\n",
+  "problem": ""
+ },
+ "generators: itertools": {
+  "output": "[1, 2, 3, 'a'] [1, 2, 3] [5, 7, 9] ['a', 'b', 'a', 'b', 'a'] [1, 1, 1]\n[1, 3, 6, 10] [1, 2, 6] [10, 11, 13] [('a', 1), ('a', 2), ('b', 1), ('b', 2)] [(0, 0), (0, 1), (1, 0), (1, 1)]\n[(1, 2), (1, 3), (2, 1), (2, 3), (3, 1), (3, 2)] [('a', 'b'), ('a', 'c'), ('a', 'd'), ('b', 'c'), ('b', 'd'), ('c', 'd')] [('a', 'a'), ('a', 'b'), ('b', 'b')] 120 []\n[('a', ['a', 'a']), ('b', ['b', 'b', 'b']), ('c', ['c']), ('a', ['a'])] [(1, 2), (2, 1)] [(1, 'a'), (2, 'b'), (3, '-')] [(1, 2), (2, 3)] [('a', 'b'), ('c', 'd'), ('e',)]\n[3, 1] ['a', 'c'] [8, 9] [0, 2, 4] ['b', 'd'] [] ['a', 'b', 'c']\n[1, 2] [1, 2]\n",
+  "problem": ""
+ },
+ "generators: functools": {
+  "output": "6 7 32 5 (1, 2, 3)\n23416728348467685\ncomputing 2\ncomputing 3\n4 4 6\n3\n['hi x', 'hi x', 'hi x']\n",
+  "problem": ""
+ },
+ "generators: reduce of nothing": {
+  "output": "",
+  "problem": "TypeError: reduce() of empty iterable with no initial value"
+ },
+ "modules: math": {
+  "output": "3.141592653589793 2.718281828459045 6.283185307179586 inf 4.0 1.4142135623730951 2 -3 3 -2 -2 3.0\n8.0 2.718281828459045 2.302585092994046 3.0 3.0 3.0 0.6931471805599453 1.7182818284590453 5.0 3.0\n[0.8414709848079, 0.54030230586814, 1.5574077246549, 1.5707963267949, 1.5707963267949, 0.78539816339745, 0.46364760900081, 1.1752011936438, 1.54308063481524, 0.76159415595576, 180.0, 3.14159265358979]\n6 5 3 12 3628800 2432902008176640000 120 126410606437752 20 120 4 24 2.0\nTrue True True True False -3.0 1.0 1.0 -1.0 (0.25, 3.0) 5.0\n",
+  "problem": ""
+ },
+ "modules: square root of a negative": {
+  "output": "",
+  "problem": "ValueError: expected a nonnegative input, got -1.0"
+ },
+ "modules: log of zero": {
+  "output": "",
+  "problem": "ValueError: expected a positive input"
+ },
+ "modules: json": {
+  "output": "{\"name\": \"\\u00c5sa\", \"n\": 1, \"x\": 1.5, \"l\": [1, null, true, {\"a\": []}], \"e\": {}, \"s\": \"q\\\"\\\\\\n\\t/\"}\n{\"name\": \"Åsa\", \"n\": 1, \"x\": 1.5, \"l\": [1, null, true, {\"a\": []}], \"e\": {}, \"s\": \"q\\\"\\\\\\n\\t/\"}\n{\n  \"name\": \"Åsa\",\n  \"n\": 1,\n  \"x\": 1.5,\n  \"l\": [\n    1,\n    null,\n    true,\n    {\n      \"a\": []\n    }\n  ],\n  \"e\": {},\n  \"s\": \"q\\\"\\\\\\n\\t/\"\n}\n{\"e\":{},\"l\":[1,null,true,{\"a\":[]}],\"n\":1,\"name\":\"\\u00c5sa\",\"s\":\"q\\\"\\\\\\n\\t/\",\"x\":1.5}\n[] {} \"\\u00e5\\ud83d\\udc4d\" null [1, 2] {\"1\": \"c\", \"null\": \"b\", \"1.5\": \"d\"} [1.0, 1e+20, 1e-07, Infinity] [\n [],\n {}\n] [\n--1,\n--[\n----2\n--]\n]\n{'a': [1, 2.5, None, True, 'xå\\n'], 'b': {'c': {}}} 5 a [1000.0, 0, 0.01] True\n{\"d\": \"2025-01-02\"}\n",
+  "problem": ""
+ },
+ "modules: json refuses dates": {
+  "output": "",
+  "problem": "TypeError: Object of type date is not JSON serializable"
+ },
+ "modules: bad json": {
+  "output": "bad True\n",
+  "problem": "json.decoder.JSONDecodeError: Expecting ',' delimiter: line 1 column 6 (char 5)"
+ },
+ "modules: re": {
+  "output": "['08', '123', '45', '67', '070', '765', '43', '21'] [('b', 'example', 'com'), ('c', 'd', 'se')] ['a.b@example.com', 'c@d.se']\n08-123 08 123 ('08', '123') 5 11 (5, 11) (8, 11) 08 True\nNone Call True <re.Match object; span=(0, 2), match='ab'> None\nCall ##-### ## ## or ###-### ## ##. Mail: a.b@example.com, c@d.se Call 08-123 45 67 or 070-765 43 21. Mail: a.example at b.com, d at c.se a b c bba ('bbb', 3)\n2 and 44 ['a', 'b', 'c'] ['a', ',', 'b'] ['a', 'b  c']\n2025 {'year': '2025', 'month': '03'} 03 [('2025', '01'), ('2026', '02')] 03/2025 (?P<year>\\d{4})-(?P<month>\\d\\d)\n['a', 'bc', 'd'] [1, 3] ['a', 'A', 'a'] ['x', 'x'] ['a\\nb'] []\na\\.b\\*c ['', 'aa', '', ''] [('a', ''), ('', 'b')] ['åäö', 'ål'] 2 -a-b- ['foo', 'foo']\n['5', '10'] ['hi', 'you'] ['a', 'b'] ['Hello', 'hello'] ['abc', 'd', 'e'] ['ababab', 'ab']\n['12'] [('a', '1'), ('b', 'two words'), ('c', '')] ['aaa'] ['a', 'b'] ['5 kg', '10kg']\n",
+  "problem": ""
+ },
+ "modules: collections": {
+  "output": "Counter({'a': 5, 'b': 2, 'r': 2, 'c': 1, 'd': 1}) 5 0 [('a', 5), ('b', 2)] [('a', 5), ('b', 2), ('r', 2), ('c', 1), ('d', 1)] 11 {'a': 5, 'b': 2, 'r': 2, 'c': 1, 'd': 1} 11\nCounter({'a': 8, 'b': 2, 'r': 2, 'c': 1, 'd': 1, 'q': 1}) Counter({'a': 3, 'b': 1}) Counter({'a': 1}) ['a', 'b'] True Counter()\ndefaultdict(<class 'list'>, {'a': [1, 2], 'b': []}) {'a': [1, 2], 'b': []} 2 False None\ndefaultdict(<class 'int'>, {'x': 5, 'y': 0}) 0 ['x', 'y']\n{'p': [0, 3]}\n{'a': {'b': 1}}\ndeque([3], maxlen=3) 2 4 1 [3]\ndeque([7, 8, 9], maxlen=3)\ndeque([4, 1, 2, 3]) 4 3\n[6, 5, 2, 3, 4, 1]\n[('b', 1), ('a', 2)]\n",
+  "problem": ""
+ },
+ "modules: statistics": {
+  "output": "2.5 2 2.0 2 2.5 1 ['a', 'b'] 1.2909944487358056 1.118033988749895 1.6666666666666667 1.5 2 3 1\n[1.5, 3.0, 4.5] [10.1, 20.2, 30.3, 40.4, 50.5, 60.6, 70.7, 80.8, 90.9] [1.75, 2.5, 3.25] 48.0 36.0\n",
+  "problem": ""
+ },
+ "modules: mean of nothing": {
+  "output": "",
+  "problem": "statistics.StatisticsError: mean requires at least one data point"
+ },
+ "modules: dates": {
+  "output": "2024-02-29 13:05:09 datetime.datetime(2024, 2, 29, 13, 5, 9) 2024-02-29T13:05:09 2024-02-29 13:05:09 2024 2 29 13 5 9 3 4 9\n2024-02-29 13:05:09 24 060 Thursday Thu February Feb PM 01 29/02 % 08 09 09 29 Feb 2024 2024-03-01 13:05:09 2024-02-28 23:05:09 2025-02-01 13:05:09 59\n2024-02-07 28 days, 0:00:00 28 True 2024-05-06 datetime.date(2024, 5, 6) 2024-05-06 2024-05-06\n2024-03-05 14:30:00 2024-03-05 00:00:00 2024-03-05 14:30:00 2024-03-05 14:30:00+02:00 2024-03-05 00:00:00 2024-03-05 14:30:00+00:00\n1 day, 2:03:04 datetime.timedelta(days=1, seconds=7384) 93784.0 1 7384 2 days, 4:06:08 13:01:32 26.051111111111112 -2 days, 21:56:56 0:01:30 True 1 day, 2:03:04 0:00:00 3 days, 0:00:00\n2024-01-01 12:00:00+00:00 2024-01-01 14:00:00+02:00 2024-01-01T12:00:00+00:00 datetime.datetime(2024, 1, 1, 12, 0, tzinfo=datetime.timezone.utc) 1704110400.0 UTC 1970-01-01 00:00:00+00:00 True 09:30:00 True 2024-01-02 03:04:00\n[datetime.date(2024, 1, 1), datetime.date(2024, 2, 1)] 2024-02-01 1 2024-02-29 13:05 True True\n29 True March Monday Dec\n",
+  "problem": ""
+ },
+ "modules: bad date": {
+  "output": "",
+  "problem": "ValueError: day 30 must be in range 1..29 for month 2 in year 2024"
+ },
+ "modules: bad time text": {
+  "output": "",
+  "problem": "ValueError: time data 'hello' does not match format '%Y-%m-%d'"
+ },
+ "modules: leftover time text": {
+  "output": "",
+  "problem": "ValueError: unconverted data remains:  10:00"
+ },
+ "modules: bad iso date": {
+  "output": "",
+  "problem": "ValueError: Invalid isoformat string: 'nope'"
+ },
+ "modules: naive and aware": {
+  "output": "",
+  "problem": "TypeError: can't compare offset-naive and offset-aware datetimes"
+ },
+ "modules: string, operator, bisect, heapq, textwrap": {
+  "output": "abcdefghijklmnopqrstuvwxyz 0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ A Bc D\n[(1, 'b'), (0, 'c')] 3 (1, 2)\n[1, 3, 4, 5] 1 2 4\n[2, 3, 8, 5, 9] 1 [2, 3, 8, 5, 9]\n[0, 3, 2, 5, 9, 8] [9, 8] [0, 2] [{'a': 5}]\n'a\\n  b\\nc' the quick brown fox\njumps over the lazy\ndog ['aaa bbb', 'ccc'] the quick [...] '> a\\n> b\\n'\n",
+  "problem": ""
+ },
+ "modules: random stays within its limits": {
+  "output": "True True 5 [0, 1, 2, 3, 4] 4\n[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]\n",
+  "problem": ""
+ },
+ "modules: unknown module": {
+  "output": "",
+  "problem": "ModuleNotFoundError: No module named 'notthere'"
+ },
+ "modules: unknown name in a module": {
+  "output": "",
+  "problem": "ImportError: cannot import name 'nothing' from 'math' (/opt/homebrew/Cellar/python@3.14/3.14.3_1/Frameworks/Python.framework/Versions/3.14/lib/python3.14/lib-dynload/math.cpython-314-darwin.so)"
+ },
+ "realistic: expenses": {
+  "output": "Total: 35,000 SEK\n- train       20,000 (57.1%)\n- flight      15,000 (42.9%)\n('Report 7', 8750) {\n  \"train\": 20000,\n  \"flight\": 15000\n}\n",
+  "problem": ""
+ },
+ "realistic: markdown table": {
+  "output": "| name | score | ok |\n|---|---|---|\n| Ann | 91.3 | True |\n| Björn | 78 | False |\nAnn    91.256  True \nBjörn  78      False\n",
+  "problem": ""
+ },
+ "realistic: dates and deadlines": {
+  "output": "Retro      Sun 20 Dec 2026 4 days ago\nReview     Mon 28 Dec 2026 in 4 days\nRelease    Fri 15 Jan 2027 in 22 days\n23 ['2025-12-31', '2026-01-31', '2026-02-28', '2026-03-31']\n",
+  "problem": ""
+ },
+ "realistic: word counts": {
+  "output": "[('en', 3), ('var', 2), ('katt', 2)] 16 10 3.69\n{'en': 3, 'katt': 2, 'katten': 2, 'måns': 2}\n",
+  "problem": ""
+ },
+ "realistic: csv by hand": {
+  "output": "[{'name': 'Pen', 'qty': '10', 'price': '1.5', 'total': 15.0}, {'name': 'Book', 'qty': '3', 'price': '12.25', 'total': 36.75}, {'name': 'Bag', 'qty': '1', 'price': '40', 'total': 40.0}]\n91.75 30.58\n",
+  "problem": ""
+ },
+ "realistic: binary search and recursion": {
+  "output": "14 -1\n63 [('A', 'B'), ('A', 'C'), ('B', 'C')]\n[1, 2, 2, 3, 6, 8, 9]\n[1, 2, 3, 4, 5]\n292\n",
+  "problem": ""
+ },
+ "realistic: matrix and graph": {
+  "output": "{'A': 0, 'B': 1, 'C': 3, 'D': 4}\n['A', 'B', 'C', 'D']\n[[19, 22], [43, 50]]\n..#\n.#.\n#.. 3\n",
+  "problem": ""
+ },
+ "realistic: money and rounding": {
+  "output": "1628.89 59.97 0.3 1 234.50 kr 6 -2 0 1000000000\n11226.12\n9.583333333333334 7.145833333333333 2.6731691553909065 9.583 ± 2.673\n",
+  "problem": ""
+ },
+ "realistic: validation with classes of errors": {
+  "output": "42\nnot a number: 'x'\nnot a number: None\nout of range: 200\n7\n",
+  "problem": ""
+ },
+ "realistic: pagination": {
+  "output": "[0, 1, 2, 3, 4, 5, 6, 7]\n",
+  "problem": ""
+ },
+ "realistic: nested data": {
+  "output": "A x, y Växjö\nB - unknown\nTrue ['A'] True\n{'users[0].name': 'A', 'users[0].tags[0]': 'x', 'users[0].tags[1]': 'y', 'users[0].address.city': 'Växjö', 'users[1].name': 'B', 'users[1].address': None}\n",
+  "problem": ""
+ },
+ "realistic: last expression": {
+  "output": "",
+  "problem": ""
+ },
+ "realistic: time zones and stamps": {
+  "output": "['04:59', '08:00', '09:30'] 4.500277777777778 2026-12-24T10:30:00+01:00 2026-12-24T05:59:59+01:00\n4h 30m\n",
+  "problem": ""
+ },
+ "realistic: simulation with counts": {
+  "output": "....#.#...\n...#...#..\n..#.#.#.#.\n.#.......#\n",
+  "problem": ""
+ },
+ "realistic: string building": {
+  "output": "id  name\n1   first\n22  second\n--------------------\n=====>\n\t|\na\\b\nsågrömskäR RÄKSMÖRGÅS 10 gkmrsäåö  3\nTrue uryyb, jbeyq\n",
+  "problem": ""
+ },
+ "review: 1": {
+  "output": "1\ncleanup\nend\n",
+  "problem": ""
+ },
+ "review: 2": {
+  "output": "10.0 15.0 30.0\n",
+  "problem": ""
+ },
+ "review: 3": {
+  "output": "[0, 4]\n",
+  "problem": ""
+ },
+ "review: 4": {
+  "output": "[0, 4]\n",
+  "problem": ""
+ },
+ "review: 5": {
+  "output": "0\n1\n2\n",
+  "problem": ""
+ },
+ "review: 6": {
+  "output": "9\n",
+  "problem": ""
+ },
+ "review: 7": {
+  "output": "0\n1\n2\n9\n",
+  "problem": ""
+ },
+ "review: 8": {
+  "output": "gone\n",
+  "problem": ""
+ },
+ "review: 9": {
+  "output": "1\n2\n3\n",
+  "problem": ""
+ },
+ "review: 10": {
+  "output": "start 3\nstart 1\nstart 2\nend 3\nend 1\nend 2\n",
+  "problem": ""
+ },
+ "review: 11": {
+  "output": "abcd_ef12 ab_cdef_1234 1111_1111 1_234_567 0x0000face\n",
+  "problem": ""
+ },
+ "review: 12": {
+  "output": "['hello well-', 'known world']\n['ab ab', 'cdefg', 'hijk']\nThe quick-\nbrown fox.\nJumped over\nthe lazy dog\n",
+  "problem": ""
+ },
+ "review: 13": {
+  "output": "Hello [...]\n",
+  "problem": ""
+ },
+ "review: 14": {
+  "output": "3 -3\n",
+  "problem": ""
+ },
+ "review: 15": {
+  "output": "True True True 1\n",
+  "problem": ""
+ },
+ "review: 16": {
+  "output": "False False True None\n",
+  "problem": ""
+ },
+ "review: 17": {
+  "output": "4503599627370496.0 3.0744573456182584e+18 1234567890123456.8 1.4285714285714286e+17\n",
+  "problem": ""
+ },
+ "review: 18": {
+  "output": "1e+16 1000000000000000.0 1.2345678901234568e+17 1.5e-05 0.0001 1e+22 1e+100 -0.0 5e-324 1.7976931348623157e+308\n",
+  "problem": ""
+ },
+ "review: 19": {
+  "output": "5\n",
+  "problem": ""
+ },
+ "review: 20": {
+  "output": "True False True True list NoneType function\n",
+  "problem": ""
+ },
+ "review: 21": {
+  "output": "h ['e', 'l', 'l', 'o']\n[1, 2] 3\n",
+  "problem": ""
+ },
+ "review: 22": {
+  "output": "[1, 7, 8, 9, 3]\n['a', 7, 'b', 9, 'c']\n[7, 9]\n",
+  "problem": ""
+ },
+ "review: 23": {
+  "output": "['a', 'b', '', 'c'] ['a', 'b', '', 'c'] ['a', 'b'] ['a,b', 'c'] ('a', 'b', 'c') ('a.b', '.', 'c')\n",
+  "problem": ""
+ },
+ "review: 24": {
+  "output": "*abc** **abc** **ab* **ab** --abc---\n",
+  "problem": ""
+ },
+ "review: 25": {
+  "output": "[1, 2] [1, 2] [3]\n",
+  "problem": ""
+ },
+ "review: 26": {
+  "output": "((1, 2), 3, {'z': 4}) ((1, 2), 9, {'q': 1})\n",
+  "problem": ""
+ },
+ "review: 27": {
+  "output": "",
+  "problem": "UnboundLocalError: cannot access local variable 'x' where it is not associated with a value"
+ },
+ "review: 28": {
+  "output": "3\n",
+  "problem": ""
+ },
+ "review: 29": {
+  "output": "fin\ntry\n",
+  "problem": ""
+ },
+ "review: 30": {
+  "output": "fin\nKeyError('b') ValueError('a')\n",
+  "problem": ""
+ },
+ "review: 31": {
+  "output": "0\nf 0\nf 1\n2\nf 2\nf 3\n",
+  "problem": ""
+ },
+ "review: 32": {
+  "output": "r 5\n[1]\n",
+  "problem": ""
+ },
+ "review: 33": {
+  "output": "1\nerr x\ndone\n",
+  "problem": ""
+ },
+ "review: 34": {
+  "output": "7\n",
+  "problem": ""
+ },
+ "review: 35": {
+  "output": "[(1, 2)]\n1 [2, 3] []\n",
+  "problem": ""
+ },
+ "review: 36": {
+  "output": "[1, 2, 3, 11, 12]\n",
+  "problem": ""
+ },
+ "review: 37": {
+  "output": "True True False True False True True\n",
+  "problem": ""
+ },
+ "review: 38": {
+  "output": "<re.Match object; span=(0, 3), match='abc'>\n",
+  "problem": ""
+ },
+ "review: 39": {
+  "output": "['', 'a', ''] ['', 'hello', '', '', 'you', ''] -a-b--d- ['', 'a', ' ', 'b', ''] ['a', ',', 'b', ',', 'c']\n",
+  "problem": ""
+ },
+ "review: 40": {
+  "output": "{'a': '12', 'b': None} ('12', None) (-1, -1) 1 12- 12 0 3\n",
+  "problem": ""
+ },
+ "review: 41": {
+  "output": "badc bAnAna ('bbb', 3)\n",
+  "problem": ""
+ },
+ "review: 42": {
+  "output": "['ab', 'cd'] <re.Match object; span=(1, 2), match='b'> ['a\\nc', 'abc'] ['a', 'b', 'c'] [('a', ''), ('', 'b')]\n",
+  "problem": ""
+ },
+ "review: 43": {
+  "output": "[(0, 1), (2, 3), (4, 5)] [('a', 'b', 'c'), ('d', 'e', 'f')]\n",
+  "problem": ""
+ },
+ "review: 44": {
+  "output": "[(1, 10), (2, 20)] [4]\n",
+  "problem": ""
+ },
+ "review: 45": {
+  "output": "[2, 3, 4]\n",
+  "problem": ""
+ },
+ "review: 46": {
+  "output": "True [3, 4, 5]\nTrue [2, 3, 4, 5]\nTrue [3, 4, 5]\n",
+  "problem": ""
+ },
+ "review: 47": {
+  "output": "{'a': 'b'}\n",
+  "problem": ""
+ },
+ "review: 48": {
+  "output": "h\n[1, 2]\n",
+  "problem": ""
+ },
+ "review: 49": {
+  "output": "1 and b\n",
+  "problem": ""
+ },
+ "review: 50": {
+  "output": "1\n",
+  "problem": ""
+ },
+ "review: 51": {
+  "output": "{1}\n",
+  "problem": ""
+ },
+ "review: 52": {
+  "output": "[(1, 'b'), (3, 'a')]\n",
+  "problem": ""
+ },
+ "review: 53": {
+  "output": "1\n",
+  "problem": ""
+ },
+ "review: 54": {
+  "output": "1\n",
+  "problem": ""
+ },
+ "review: 55": {
+  "output": "{(1, 2)}\n",
+  "problem": ""
+ },
+ "review: 56": {
+  "output": "(1, 5)\n",
+  "problem": ""
+ },
+ "review: 57": {
+  "output": "caught this tool is broken\nout\n",
+  "problem": ""
+ },
+ "review: 58": {
+  "output": "caught\n",
+  "problem": ""
+ },
+ "review: 59": {
+  "output": "caught\n",
+  "problem": ""
+ },
+ "review: 60": {
+  "output": "fin\n1\n",
+  "problem": ""
+ },
+ "review: 61": {
+  "output": "[0, 1, 2] 3 [1, 2, 3]\n",
+  "problem": ""
+ },
+ "review: 62": {
+  "output": "False True int True 2 True\n",
+  "problem": ""
+ },
+ "review: 63": {
+  "output": "{0: 1, 1: 1, 2: 1} True\n",
+  "problem": ""
+ },
+ "review: 64": {
+  "output": "{1, 2} 2\n",
+  "problem": ""
+ },
+ "review: 65": {
+  "output": "{1: 2, 2: 1}\n",
+  "problem": ""
+ },
+ "review: 66": {
+  "output": "{(1, 1, 2): 1} True True\n",
+  "problem": ""
+ },
+ "review: 67": {
+  "output": "2\n",
+  "problem": ""
+ },
+ "review: 68": {
+  "output": "{0: [0, 2], 1: [1, 3]} Counter({0: 2, 1: 2})\n",
+  "problem": ""
+ },
+ "review: 69": {
+  "output": "True True\n",
+  "problem": ""
+ },
+ "review: 70": {
+  "output": "1.5 3.0 2 [2, 3]\n",
+  "problem": ""
+ },
+ "review: 71": {
+  "output": "[1, 2, 3]\n{'x': [1, 2]}\n",
+  "problem": ""
+ },
+ "review: 72": {
+  "output": "0 3 [0, 1, 2]\n",
+  "problem": ""
+ },
+ "review: 73": {
+  "output": "[{'n': 0, 'x': 0}, {'n': 1, 'x': 1}, {'n': 2, 'x': 2}]\n",
+  "problem": ""
+ },
+ "review: 74": {
+  "output": "{\"a\": [1, {\"b\": \"x\"}]} {\"a\": 1}\n",
+  "problem": ""
+ },
+ "review: 75": {
+  "output": "a=1, b=2\n",
+  "problem": ""
+ },
+ "review: 76": {
+  "output": "{'n': 2, 'm': 2} [{'n': 1, 'm': 1}, {'n': 2, 'm': 2}] 3\n",
+  "problem": ""
+ },
+ "review: 77": {
+  "output": "done 0\ndone 1\ndone 2\ndone 3\n[0, 1, ValueError('two'), 3]\n",
+  "problem": ""
+ },
+ "review: 78": {
+  "output": "E this tool is broken\n1 2\n5 6\n",
+  "problem": ""
+ },
+ "review: 79": {
+  "output": "[0, 1, 2, 3, 4, 5]\n",
+  "problem": ""
+ },
+ "review: 80": {
+  "output": "[0, 1, 2, 3, 4]\n",
+  "problem": ""
+ },
+ "review: 81": {
+  "output": "3 [2, 3, 4] 6\n",
+  "problem": ""
+ },
+ "review: 82": {
+  "output": "no\nTrue 5 6 7\n",
+  "problem": ""
+ },
+ "review: 83": {
+  "output": "[1, 2] [2, 2, 3]\n",
+  "problem": ""
+ },
+ "review: 84": {
+  "output": "[2]\n",
+  "problem": ""
+ },
+ "review: 85": {
+  "output": "{1, 2} frozenset({1})\n",
+  "problem": ""
+ },
+ "review: 86": {
+  "output": "2 [2, 3] a 2\n",
+  "problem": ""
+ },
+ "review: 87": {
+  "output": "[1, 2]\n[1, 2] 1 1\n[1]\n",
+  "problem": ""
+ },
+ "review: 88": {
+  "output": "[(1, 1), (2, 2), (3, 3)]\n",
+  "problem": ""
+ },
+ "review: 89": {
+  "output": "[1, 2, 3]\n",
+  "problem": ""
+ },
+ "review: 90": {
+  "output": "True (1, 'b') [(1, 'b'), (3, 'a')] True\n",
+  "problem": ""
+ },
+ "review: 91": {
+  "output": "got 5\n2\n",
+  "problem": ""
+ },
+ "review: 92": {
+  "output": "435\n",
+  "problem": ""
+ },
+ "review: 93": {
+  "output": "[(0, [0, 3, 15, 36]), (1, [0, 6, 21, 45]), (2, [1, 10, 28, 55])] [3, '{\"i\": 3, \"l\": [0, 1, 2]}'] 12\n",
+  "problem": ""
+ },
+ "review: 94": {
+  "output": "{'k3': 2929, 'k2': 2900, 'k1': 2871, 'k0': 2842, 'k6': 2814, 'k5': 2786, 'k4': 2758}\n",
+  "problem": ""
+ },
+ "review: 95": {
+  "output": "1a2b3c [[1, 1], [2], [3, 3]] [0, 2, 4, 6, 8]\n['c', 'b', 'A'] [(1, 3), (2, 4)] {'a': 1, 'b': [2]}\n[1, 2, 3] [('a', 'b'), ('a', 'c'), ('b', 'c')] [(1, 'a'), (1, 'b'), (2, 'a'), (2, 'b')] [1, 3, 6]\n",
+  "problem": ""
+ },
+ "review: 96": {
+  "output": "([0, 1, (2,), {'z': '000'}], 1)\n([1, 2, (3,), {'z': '111'}], 2)\n([2, 3, (4,), {'z': '222'}], 3)\n",
+  "problem": ""
+ },
+ "review: 97": {
+  "output": "['2024-01-31', '2024-02-01', '2024-02-02'] 1.0 2\n",
+  "problem": ""
+ },
+ "review: 98": {
+  "output": "({'a': [1, 2]},) ['0', '1', '2', '3', '4']\n",
+  "problem": ""
+ },
+ "review: 99": {
+  "output": "{'x': [1, [2, 3, 9]], 'y': (4, [5])} {'x': [1, [2, 3]], 'y': (4, [5])} False\n",
+  "problem": ""
+ },
+ "review: 100": {
+  "output": "vspmjgdaxurolifczwtqnkhebyvspmjgda ['abcdefghijklmnopqrstuvwxy', 'abcdefghijklmnopqrstuvwxy', 'abcdefghijklmnopqrstuvwxy', 'abcdefghijklmnopqrstuv'] a-b-c-d-e XdefghijklmnopqrstuvwxyzXdefghijklmnopqrstuvwxyzXdefghijklmnopqrstuvwxyzXdefghijklmnopqrstuv\n",
+  "problem": ""
+ },
+ "review: 101": {
+  "output": "{('a', 'x'): 2, ('b', 'x'): 1}\n",
+  "problem": ""
+ },
+ "review: 102": {
+  "output": "{('a', 'x'): 2, ('b', 'x'): 1}\n",
+  "problem": ""
+ },
+ "review: 103": {
+  "output": "{('a', 1): ['a', 'a'], ('b', 1): ['b']}\n",
+  "problem": ""
+ },
+ "review: 104": {
+  "output": "Counter({('a', 1): 2, ('b', 1): 1})\n",
+  "problem": ""
+ },
+ "review: 105": {
+  "output": "2 [('a', 1), ('b', 1)]\n",
+  "problem": ""
+ },
+ "review: 106": {
+  "output": "{'a': 2, 'b': 1} {'a': 2, 'b': 1} 2 True\n",
+  "problem": ""
+ },
+ "review: 107": {
+  "output": "[3, 2, 1] 1\n",
+  "problem": ""
+ },
+ "review: 108": {
+  "output": "6\n2 1.0\n",
+  "problem": ""
+ },
+ "review: 109": {
+  "output": "3 [1, 3]\n",
+  "problem": ""
+ },
+ "review: 110": {
+  "output": "6 [1]\n",
+  "problem": ""
+ },
+ "review: 111": {
+  "output": "6\n",
+  "problem": ""
+ },
+ "review: 112": {
+  "output": "[1]\n",
+  "problem": ""
+ },
+ "review: 113": {
+  "output": "{'a': 1, 'b': 2} {'a': 1} {'a': 1, 'c': 3} ('a', 1) None ['a', 'b']\n",
+  "problem": ""
+ },
+ "review: 114": {
+  "output": "[('b', 1), ('d', 1), ('a', 3), ('c', 3)] [('a', 3), ('c', 3), ('b', 1), ('d', 1)] [('a', 3), ('c', 3), ('b', 1), ('d', 1)] ('a', 3) ('b', 1)\n",
+  "problem": ""
+ },
+ "review: 115": {
+  "output": "[0, 1, 2] [2, 2, 2]\n",
+  "problem": ""
+ },
+ "review: 116": {
+  "output": "[10, 10, 10]\n",
+  "problem": ""
+ },
+ "review: 117": {
+  "output": "[0, 2, 4]\n",
+  "problem": ""
+ },
+ "review: 118": {
+  "output": "1 2\n",
+  "problem": ""
+ },
+ "review: 119": {
+  "output": "[3, 2, 1, 0]\n",
+  "problem": ""
+ },
+ "review: 120": {
+  "output": "[0, 1, 2] [(1, 0), (2, 1)] {0: 4, 1: 3} {0, 1, 2}\n",
+  "problem": ""
+ },
+ "review: 121": {
+  "output": "caught\n2\n",
+  "problem": ""
+ },
+ "review: 122": {
+  "output": "inner 0\nouter 0\ninner 1\nouter 1\n(1,)\n",
+  "problem": ""
+ },
+ "review: 123": {
+  "output": "x\ndone\n",
+  "problem": ""
+ },
+ "review: 124": {
+  "output": "         a|1    |  mid  |1,234,567.891|12.34%|1.234568e+04 1 5 {'a': 1}     3.14\n",
+  "problem": ""
+ },
+ "review: 125": {
+  "output": "      3.14|   3.14159|----a-----|x=3.14|w = 10|{}|3\n",
+  "problem": ""
+ },
+ "review: 126": {
+  "output": "1.0 1e+20 0.3333333333333333 66.66666666666666 0.30000000000000004 1e-07 123456789.12345679 inf -inf 1.0 -4 2 -2 0.5 (-4, 1) 0.5 1.4142135623730951\n",
+  "problem": ""
+ },
+ "review: 127": {
+  "output": "a   b a 4 00abc -005 +00a 2 ['a', 'b', 'c'] True True False True ['a', 'b', 'c', 'd', 'e'] ['a\\n']\n",
+  "problem": ""
+ },
+ "review: 128": {
+  "output": "[2, 9, 3, 7, 'x', 'y'] True 1 1 [2, 9, 3, 7, 'x', 'y'] None [2, 9, 3, 7, 'x', 'y'] None [2, 9, 3, 7, 'x', 'y'] None [2, 9, 3, 7, 'x', 'y']\n",
+  "problem": ""
+ },
+ "review: 129": {
+  "output": "[1, 5]\n[1, 5, 7]\n[1, 5, 7, 1, 5, 7] [7, 1, 5]\n[0, 5, 0, 1, 0, 7]\n",
+  "problem": ""
+ },
+ "review: 130": {
+  "output": "{1: 'c'} 1\n{'a': 1, 'b': 2} {'x': 1} {'a': 0, 'b': 0} {'a': 9, 'b': 2}\n['b', 'a'] ['a', 'b']\n",
+  "problem": ""
+ },
+ "review: 131": {
+  "output": "2024-03-31 02:30:00 7 31 March 2024, 01:30 300 1 day, 12:00:00 -1 day, 23:00:00 2024-01-05 10:20:30+02:00 2024-01-05 10:20:30+00:00 2024-01-05 08:20:30.123456+00:00\n",
+  "problem": ""
+ },
+ "review: 132": {
+  "output": "{\"\\u00e5\": 1, \"b\": [1.0, null, true, \"\\n\\u2028\\\"<\"], \"1\": 5, \"null\": 3, \"2.5\": 4} {\n  \"a\": [],\n  \"b\": 1\n} \"å\" [1,2] NaN [1, 2] {} [\n []\n] 1e+16 \"\\ud83d\\ude00\"\n",
+  "problem": ""
+ },
+ "review: 133": {
+  "output": "a [('a', 3), ('b', 1), ('n', 2)] ['b', 'd', 'f'] ['a', '3'] ['a', 'c'] [8] [('a', 'c'), ('b', '-')] [1, 1] [('a', 'a'), ('a', 'b'), ('b', 'b')] [0]\n",
+  "problem": ""
+ },
+ "review: 134": {
+  "output": "['a', 'b', 'a', 'b', 'a']\n1 [1, 2, 3] [2, 3]\n5 7\n[(0, 'a'), (1, 'b')]\n",
+  "problem": ""
+ },
+ "review: 135": {
+  "output": "3 1\n[1, 3, 3, 4, 5] [5, 4] [5, 4]\n[5, 9] 1 0 4 [5, 9]\n",
+  "problem": ""
+ },
+ "review: 136": {
+  "output": "True True False True x 0 True True True True True True 6 -6 6 9 1024 -3 True\n",
+  "problem": ""
+ },
+ "review: 137": {
+  "output": "([0, 1, 2], 6) 6\nname 'x' is not defined\n",
+  "problem": ""
+ },
+ "review: 138": {
+  "output": "10\n[1, 1] [2, 4] 4\n",
+  "problem": ""
+ },
+ "review: 139": {
+  "output": "a\n  b\nc > a\n\n> b [...] ['aaa bbb', 'ccc']\n",
+  "problem": ""
+ },
+ "review: 140": {
+  "output": "Counter({'a': 5, 'b': 2, 'r': 2, 'c': 1, 'd': 1}) [('a', 5), ('b', 2)] 0 11 Counter({'a': 3, 'r': 2, 'b': 1, 'c': 1, 'd': 1}) Counter({'a': 10, 'b': 4, 'r': 4, 'c': 2, 'd': 2}) Counter({'a': 1, 'b': 1}) Counter({'a': 5, 'b': 2, 'r': 2, 'z': 2, 'c': 1, 'd': 1})\nCounter({'a': 2, 'b': 2, 'r': 2, 'c': 1, 'd': 1})\nCounter({'a': 7, 'b': 2, 'r': 2, 'c': 1, 'd': 1}) 13 True\n",
+  "problem": ""
+ },
+ "review: 141": {
+  "output": "1.0 3.5 1.0 [1, 2] a 3 2.0 1 24 -0xff 0b101 0o10 € 8364 0 0 1200.0 1.1 1.2 -2\n",
+  "problem": ""
+ },
+ "review: 142": {
+  "output": "6 12 10 20 2432902008176640000 4 5.0 inf True 3.0 2.0 2.9999999999999996 3.0 True 5.0 0 -1 -1 0 5 1.0\n",
+  "problem": ""
+ },
+ "review: 143": {
+  "output": "[1, 2] 18 []\n",
+  "problem": ""
+ },
+ "review: 144": {
+  "output": "3 [4, 5, 6]\n",
+  "problem": ""
+ },
+ "review: 145": {
+  "output": "[(1, 2), (3, 4), (5, 6)]\n",
+  "problem": ""
+ },
+ "review: 146": {
+  "output": "[0, 1, 2] [3, 4, 5] [6, 7] [9]\n",
+  "problem": ""
+ },
+ "review: 147": {
+  "output": "[[0, 1, 2], [3, 4, 5], [6]]\n",
+  "problem": ""
+ },
+ "review: 148": {
+  "output": "make 0\nmake 1\nmake 2\n[(0, 1), (1, 2)]\n",
+  "problem": ""
+ },
+ "review: 149": {
+  "output": "make 0\nuse 0\nmake 1\nuse 2\n",
+  "problem": ""
+ },
+ "review: 150": {
+  "output": "make 0\nmake 1\nmake 0\nmake 1\nmake 0\nmake 1\nTrue False True\n",
+  "problem": ""
+ },
+ "review: 151": {
+  "output": "a 0\nb 1\n[0, 1, 2] 4 True\n2\n",
+  "problem": ""
+ },
+ "review: 152": {
+  "output": "True\n0 1\n",
+  "problem": ""
+ },
+ "review: 153": {
+  "output": "1 [2] []\n['1', '2'] []\n[(1, 2)] []\n(0, 'a') [(1, 'b')]\n2 [1]\n",
+  "problem": ""
+ },
+ "review: 154": {
+  "output": "c\n",
+  "problem": ""
+ },
+ "review: 155": {
+  "output": "[2, 3, 4]\ndictionary changed size during iteration\n",
+  "problem": ""
+ },
+ "review: 156": {
+  "output": "['n/a', 'n/a']\n",
+  "problem": ""
+ },
+ "review: 157": {
+  "output": "n/a\n",
+  "problem": ""
+ },
+ "review: 158": {
+  "output": "n/a\n",
+  "problem": ""
+ },
+ "review: 159": {
+  "output": "{'a': None, 'b': None}\n",
+  "problem": ""
+ },
+ "review: 160": {
+  "output": "[None, None]\n",
+  "problem": ""
+ },
+ "review: 161": {
+  "output": "[('a', 'a'), None, ('b', 'b'), None]\n",
+  "problem": ""
+ },
+ "review: 162": {
+  "output": "6 sum: 4 xy 2 1 1\n",
+  "problem": ""
+ },
+ "review: 163": {
+  "output": "{'items': [{'id': 1, 'd': 10}, {'id': 2, 'd': 20}]} [11, 21]\n",
+  "problem": ""
+ },
+ "review: 164": {
+  "output": "3 items, x 1 1 2\n",
+  "problem": ""
+ },
+ "review: 165": {
+  "output": "[(1, 1), (2, 2)] [True, True] True\n(2, 2)\n(2, 2)\n",
+  "problem": ""
+ },
+ "review: 166": {
+  "output": "[(1, 1), (2, 2), (3, 3)]\n",
+  "problem": ""
+ },
+ "review: 167": {
+  "output": "(3, 3) (1, 1) [(3, 3), (2, 2), (1, 1)] 3\n",
+  "problem": ""
+ },
+ "review: 168": {
+  "output": "{0: 0, 1: 1, 2: 2} 1\n{1}\n",
+  "problem": ""
+ },
+ "review: 169": {
+  "output": "4 3 True True False\n",
+  "problem": ""
+ },
+ "review: 170": {
+  "output": "none\nTrue True def\n",
+  "problem": ""
+ },
+ "review: 171": {
+  "output": "[1] [True, False] 1\n",
+  "problem": ""
+ },
+ "review: 172": {
+  "output": "{0: 5} True [0]\n",
+  "problem": ""
+ },
+ "review: 173": {
+  "output": "1 {\"r\": [\"{\\\"a\\\":1}\"]} {\"a\":1} {\"a\":1}\n",
+  "problem": ""
+ },
+ "review: 174": {
+  "output": "Counter({'a': 2}) Counter({'a': 2}) {1} [1]\n",
+  "problem": ""
+ },
+ "review: 175": {
+  "output": "Counter({'a': 3})\nCounter({'a': 4})\n{'k': 6}\n",
+  "problem": ""
+ },
+ "review: 176": {
+  "output": "dup 1\n{1, 2}\n",
+  "problem": ""
+ },
+ "review: 177": {
+  "output": "['a', 'a', 'a'] ['x', 'y'] A bc True [1, 2] ('a', 'b')\n",
+  "problem": ""
+ },
+ "review: 178": {
+  "output": "3 6 3 4\n",
+  "problem": ""
+ },
+ "review: 179": {
+  "output": "1 2 3\n1 [2, 3]\n",
+  "problem": ""
+ },
+ "review: 180": {
+  "output": "2024-01-05 2.5 2.0 2.0 2024-01-05 2 days, 0:00:00 1.25\n",
+  "problem": ""
+ },
+ "review: 181": {
+  "output": "[{'n': 2}, {'n': 1}, {'n': 0}]\n{'n': 0} 3 [2, 1]\n",
+  "problem": ""
+ },
+ "review: 182": {
+  "output": "[[1]] [[1, 2]]\n[[1, 3]]\n",
+  "problem": ""
+ },
+ "review: 183": {
+  "output": "True False True True False\n",
+  "problem": ""
+ },
+ "review: 184": {
+  "output": "[1, 1] [[0, 0], [1, 1]] True\n",
+  "problem": ""
+ },
+ "review: 185": {
+  "output": "ok 0\nzero True False True True\n",
+  "problem": ""
+ },
+ "review: 186": {
+  "output": "0 1 2 [1, 2] aaa [(5, 'a'), (6, 'b')] 2.6 1.5 5 2.50    a 1\n",
+  "problem": ""
+ },
+ "review: 187": {
+  "output": "{'a': 1, 'c': 3, 'q': 9} {'x': 1} {'a': 1, 'b': 2, 'c': 3, 'y': 1} 1 2 9 {'a': 1, 'c': 3, 'q': 9}\n",
+  "problem": ""
+ },
+ "review: 188": {
+  "output": "[0, 2] {0, 2}\n",
+  "problem": ""
+ },
+ "review: 189": {
+  "output": "call 1\ncall 2\n2 2\n",
+  "problem": ""
+ },
+ "review: 190": {
+  "output": "True True True False\n",
+  "problem": ""
+ },
+ "review: 191": {
+  "output": "timeout\n",
+  "problem": ""
+ },
+ "review: 192": {
+  "output": "cancelled\n",
+  "problem": ""
+ },
+ "review: 193": {
+  "output": "main\nx\nend\n",
+  "problem": ""
+ },
+ "review: 194": {
+  "output": "0 1 [2]\ncaught no\n5 11 111 None over\n1\nx 7\nr 7\nstop None\n",
+  "problem": ""
+ },
+ "review: 195": {
+  "output": "['', 'a', ''] <re.Match object; span=(0, 3), match='abc'> -a-b--d- ['a', ',', 'b'] ['5', '17'] (2, 4)\n['a\\\\\"b', 'c'] world hello bar foo ('2024', '05')\n['', '', '', '', 'a', ''] ['é', 'É', 'K'] ['aab', 'B'] ['a', '', '']\n(1, 2) ['b', 'c'] cd\nerror error error error error error error error error error error error ",
+  "problem": ""
+ },
+ "review: 196": {
+  "output": "['Hello', 'there --', 'you goof-', 'ball, use', 'the -b', 'option!'] a verylo\nngwordin\ndeed b ['  two', 'spaces', 'and a tab'] ['one-', 'two-', 'three', 'four--', 'five']\n",
+  "problem": ""
+ },
+ "review: 197": {
+  "output": "13.03 1.2345e+3 25.6% 1,234,567.89 10.0 0.00001 0.00e+2\nabcd_ef12 00,000,001 0b1111_1111 True True False\n",
+  "problem": ""
+ },
+ "review: 198": {
+  "output": "[None, None]\n",
+  "problem": ""
+ },
+ "review: 199": {
+  "output": "[0, 1, ValueError('two'), 3]\nfailed two\n",
+  "problem": ""
+ },
+ "review: 200": {
+  "output": "b\ndivision by zero\n3\n",
+  "problem": ""
+ },
+ "texts: cases": {
+  "output": "'HELLO WORLD' 'hello world' 'Hello World' 'Hello world' 'HELLO wORLD' 'hello world'\nFalse False False False False False False False\n'ÅÄÖ ÅÄÖ' 'åäö åäö' 'Åäö Åäö' 'Åäö åäö' 'åäö ÅÄÖ' 'åäö åäö'\nFalse False False False False False False False\n'STRASSE' 'straße' 'Straße' 'Straße' 'STRASSE' 'strasse'\nFalse True True True False False False True\n\"IT'S A DOG'S LIFE\" \"it's a dog's life\" \"It'S A Dog'S Life\" \"It's a dog's life\" \"IT'S A DOG'S LIFE\" \"it's a dog's life\"\nFalse True False False False False False False\n'X1Y2 Z' 'x1y2 z' 'X1Y2 Z' 'X1y2 z' 'X1Y2 Z' 'x1y2 z'\nFalse True False False False False False False\n'' '' '' '' '' ''\nFalse False False False False False False False\n'ALL' 'all' 'All' 'All' 'all' 'all'\nTrue False True True False False False True\n'123' '123' '123' '123' '123' '123'\nFalse False False True True False False False\n",
+  "problem": ""
+ },
+ "texts: strip and split": {
+  "output": "'a b  c\\t\\nd' 'a b  c\\t\\nd  ' '  a b  c\\t\\nd' ['a', 'b', 'c', 'd'] ['a', 'b  c\\t\\nd  '] ['', '', 'a', 'b', '', 'c\\t\\nd', '', ''] ['  a b  c', 'd']\n['a', 'b', '', 'c'] ['a', 'b,,c'] ['a,b,', 'c'] ['a,b'] [] ['']\nhi hi c a ['a', 'b', 'c'] ['a--b', 'c']\n['a', 'b', 'c', 'd'] ['a\\n', 'b\\n'] [] [''] ['a', '', 'b']\n('k', '=', 'v=w') ('k=v', '=', 'w') ('kv', '', '') ('', '', 'kv')\n",
+  "problem": ""
+ },
+ "texts: find and count": {
+  "output": "2 9 -1 6 7 3 11 3 -1 2 0 10 -1\nTrue True True False True False\nXXåX XXåabc -a-b-c-a-b-c-å-a-b-c- abcabcåabc aaa\nTrue True True False\n",
+  "problem": ""
+ },
+ "texts: padding": {
+  "output": "ab   |   ab|  ab | abc  |**ab*|abc*|00042|-0042|+004|abc\na   b   cc  d a       b 'x' x x\n",
+  "problem": ""
+ },
+ "texts: join and multiply": {
+  "output": "a,b  a-b-c x, y ababab  xxx ---------- ac\n",
+  "problem": ""
+ },
+ "texts: join refuses numbers": {
+  "output": "",
+  "problem": "TypeError: sequence item 1: expected str instance, int found"
+ },
+ "texts: translate": {
+  "output": "hippo heo Xc a_b\n",
+  "problem": ""
+ },
+ "texts: indexes count characters": {
+  "output": "5 å 日 日 åb c日båa ['a', 'å', 'b', '日', 'c'] 4 3 [(0, 'a'), (1, 'å'), (2, 'b'), (3, '日'), (4, 'c')]\n",
+  "problem": ""
+ },
+ "texts: f-strings": {
+  "output": "Ann 42 3.14159 {'k': [1, 2]} 1 43 42 'Ann'   Ann nested {braces}\n   42|42   |   42| 42  |00042|+42| 42|42|1,234,567|1_234_567|2a|2A|0x2a|101010|0b101010|52|*|00101010|4.200000e+01\n3.14|   3.142|3.142   |00003.14|+3.1|3|3.141590e+00|3.14e+00|3.14159|3.14|314.159000%|314.2%|   314.16%|3.14159\n1,234,567.89|1_234_567.9|-1,234,568|10,000,000,000.0|1e+20|1e-07|100000|1e+06|0.0001|1e-05\nAnn       |       Ann|   Ann    |***Ann****|An|A    |     |  åäö|True|    1|None\n     3.142|   3.14159|       Ann|0000000042\nn=42 x=3.14 name = 'Ann' n + 1=43\n0, 1, 2 a 6 [0, 1, 2] {'a': 1}\nmulti\n42\nline \\d42 42plain3.1\ninf|nan|inf|-inf|0.0|-0.0|-0.0|1e+16|1e-05\n1.235e+04|12345.6789|0|2|2|2.67|1.00|123.5|100.00|5.00|500%\n3e+00|3.14|1.2e+03|1e+02|0.1|1e+10\n-0005|-   5|50000|-1,234|00,001,234|0x00ff|-ff|3.7|7\n",
+  "problem": ""
+ },
+ "texts: format method": {
+  "output": "1 a 2 1 1 2.00 5 7     a|b    |  c   {} 'x' a   \n1,234,567 25.6% 1,234.50 3.14   a 42 ff\n",
+  "problem": ""
+ },
+ "texts: percent formats": {
+  "output": "a 3 2.50    42|42   |00042 ff 10 1.234500e+03 0.0001 % 'q' z\none [1, 2] 1 2     a|b    |cd +5  5 3 None å 1.0\n",
+  "problem": ""
+ },
+ "texts: percent with too few": {
+  "output": "",
+  "problem": "TypeError: not enough arguments for format string"
+ },
+ "texts: percent with too many": {
+  "output": "",
+  "problem": "TypeError: not all arguments converted during string formatting"
+ },
+ "texts: format code for text": {
+  "output": "",
+  "problem": "ValueError: Unknown format code 'd' for object of type 'str'"
+ },
+ "texts: format code for float": {
+  "output": "",
+  "problem": "ValueError: Unknown format code 'd' for object of type 'float'"
+ },
+ "texts: format of a list": {
+  "output": "",
+  "problem": "TypeError: unsupported format string passed to list.__format__"
+ },
+ "texts: numbers and characters": {
+  "output": "a å 日 97 26085 0xff -0xff 0o10 0b101 -0b101 True\n['a', 'a', 'a', 'b', 'n', 'n'] ['A', 'B', 'a', 'b'] ['A', 'a', 'b', 'B'] c a\nTrue True True True True True\n",
+  "problem": ""
+ },
+ "texts: escapes and raw": {
+  "output": "tab\there single 'quoted' back\\slash raw\\n True A ab triple \"quoted\" text it's\n'a\\nb\\tc\\\\d\\'e\"f' '\"' \"'\" '\\r\\x07\\x7f\\xa0é' '👍'\n",
+  "problem": ""
+ },
+ "texts: strings are iterable": {
+  "output": "['a', 'b', 'c'] ('a', 'b') {'a'} {'a': 'c', 'b': 'd'} cba ['A', 'B', 'C'] [0, 1, 2]\nx y p q\n",
+  "problem": ""
+ },
+ "texts: text to numbers and back": {
+  "output": "5 5.0 None [1] 'a' 6 True 55 0 100000.0 100000.0 1000000000000000 1e-10\n",
+  "problem": ""
+ },
+ "texts: index error on empty": {
+  "output": "",
+  "problem": "IndexError: string index out of range"
+ },
+ "texts: string methods as functions": {
+  "output": "['a', 'b'] [1, 2] a,b ['1', '2']\n",
+  "problem": ""
+ },
+ "texts: floats with many digits": {
+  "output": "['0', '0.0', '0.00', '0.00470000000000000', '0.0047000000000000002', '0.004700000000000000185', '0.0047000000000000001845745778', '0.0047000000000000001845745778439322748454'] ['5e-03', '4.7e-03', '4.70e-03', '4.700000000000000e-03', '4.70000000000000018e-03', '4.700000000000000185e-03', '4.700000000000000184574577844e-03'] ['0.005', '0.0047', '0.0047', '0.0047000000000000002', '0.00470000000000000018', '0.004700000000000000184574577844'] 0.0047 0.0 -0.0047\n['0', '0.1', '0.10', '0.10000000000000001', '0.1000000000000000056', '0.100000000000000005551', '0.1000000000000000055511151231', '0.1000000000000000055511151231257827021182'] ['1e-01', '1.0e-01', '1.00e-01', '1.000000000000000e-01', '1.00000000000000006e-01', '1.000000000000000056e-01', '1.000000000000000055511151231e-01'] ['0.1', '0.1', '0.1', '0.10000000000000001', '0.100000000000000006', '0.1000000000000000055511151231'] 0.1 0.1 -0.1\n['1', '1.1', '1.10', '1.10000000000000009', '1.1000000000000000888', '1.100000000000000088818', '1.1000000000000000888178419700', '1.1000000000000000888178419700125232338905'] ['1e+00', '1.1e+00', '1.10e+00', '1.100000000000000e+00', '1.10000000000000009e+00', '1.100000000000000089e+00', '1.100000000000000088817841970e+00'] ['1', '1.1', '1.1', '1.1000000000000001', '1.10000000000000009', '1.10000000000000008881784197'] 1.1 1.1 -1.1\n['330487600', '330487599.6', '330487599.65', '330487599.64682102203369141', '330487599.6468210220336914062', '330487599.646821022033691406250', '330487599.6468210220336914062500000000', '330487599.6468210220336914062500000000000000000000'] ['3e+08', '3.3e+08', '3.30e+08', '3.304875996468210e+08', '3.30487599646821022e+08', '3.304875996468210220e+08', '3.304875996468210220336914062e+08'] ['3e+08', '3.3e+08', '3.3e+08', '330487599.64682102', '330487599.646821022', '330487599.6468210220336914062'] 330487599.646821 330487599.65 -330487599.646821\n['0', '0.0', '0.00', '0.00000010000000000', '0.0000001000000000000', '0.000000100000000000000', '0.0000000999999999999999954748', '0.0000000999999999999999954748111825886259'] ['1e-07', '1.0e-07', '1.00e-07', '1.000000000000000e-07', '9.99999999999999955e-08', '9.999999999999999547e-08', '9.999999999999999547481118259e-08'] ['1e-07', '1e-07', '1e-07', '9.9999999999999995e-08', '9.99999999999999955e-08', '9.999999999999999547481118259e-08'] 1e-07 0.0 -1e-07\n['123', '123.5', '123.46', '123.45600000000000307', '123.4560000000000030695', '123.456000000000003069545', '123.4560000000000030695446184836', '123.4560000000000030695446184836328029632568'] ['1e+02', '1.2e+02', '1.23e+02', '1.234560000000000e+02', '1.23456000000000003e+02', '1.234560000000000031e+02', '1.234560000000000030695446185e+02'] ['1e+02', '1.2e+02', '123', '123.456', '123.456000000000003', '123.4560000000000030695446185'] 123.456 123.46 -123.456\n['0', '0.0', '0.00', '0.00000000000000000', '0.0000000000000000000', '0.000000000000000000000', '0.0000000000000000000000000000', '0.0000000000000000000000000000000000000000'] ['5e-324', '4.9e-324', '4.94e-324', '4.940656458412465e-324', '4.94065645841246544e-324', '4.940656458412465442e-324', '4.940656458412465441765687929e-324'] ['5e-324', '4.9e-324', '4.94e-324', '4.9406564584124654e-324', '4.94065645841246544e-324', '4.940656458412465441765687929e-324'] 0.0 0.0 -0.0\n['179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368', '179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.0', '179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.00', '179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.00000000000000000', '179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.0000000000000000000', '179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.000000000000000000000', '179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.0000000000000000000000000000', '179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.0000000000000000000000000000000000000000'] ['2e+308', '1.8e+308', '1.80e+308', '1.797693134862316e+308', '1.79769313486231571e+308', '1.797693134862315708e+308', '1.797693134862315708145274237e+308'] ['2e+308', '1.8e+308', '1.8e+308', '1.7976931348623157e+308', '1.79769313486231571e+308', '1.797693134862315708145274237e+308'] 1.7976931348623157e+308 1.7976931348623157e+308 -1.7976931348623157e+308\n['2', '2.5', '2.50', '2.50000000000000000', '2.5000000000000000000', '2.500000000000000000000', '2.5000000000000000000000000000', '2.5000000000000000000000000000000000000000'] ['2e+00', '2.5e+00', '2.50e+00', '2.500000000000000e+00', '2.50000000000000000e+00', '2.500000000000000000e+00', '2.500000000000000000000000000e+00'] ['2', '2.5', '2.5', '2.5', '2.5', '2.5'] 2.5 2.5 -2.5\n['12', '12.5', '12.50', '12.50000000000000000', '12.5000000000000000000', '12.500000000000000000000', '12.5000000000000000000000000000', '12.5000000000000000000000000000000000000000'] ['1e+01', '1.2e+01', '1.25e+01', '1.250000000000000e+01', '1.25000000000000000e+01', '1.250000000000000000e+01', '1.250000000000000000000000000e+01'] ['1e+01', '12', '12.5', '12.5', '12.5', '12.5'] 12.5 12.5 -12.5\n['0', '0.1', '0.12', '0.12500000000000000', '0.1250000000000000000', '0.125000000000000000000', '0.1250000000000000000000000000', '0.1250000000000000000000000000000000000000'] ['1e-01', '1.2e-01', '1.25e-01', '1.250000000000000e-01', '1.25000000000000000e-01', '1.250000000000000000e-01', '1.250000000000000000000000000e-01'] ['0.1', '0.12', '0.125', '0.125', '0.125', '0.125'] 0.125 0.12 -0.125\n['10', '10.0', '9.99', '9.99499999999999922', '9.9949999999999992184', '9.994999999999999218403', '9.9949999999999992184029906639', '9.9949999999999992184029906638897955417633'] ['1e+01', '1.0e+01', '9.99e+00', '9.994999999999999e+00', '9.99499999999999922e+00', '9.994999999999999218e+00', '9.994999999999999218402990664e+00'] ['1e+01', '10', '9.99', '9.9949999999999992', '9.99499999999999922', '9.994999999999999218402990664'] 9.995 9.99 -9.995\n['100', '100.0', '99.95', '99.95000000000000284', '99.9500000000000028422', '99.950000000000002842171', '99.9500000000000028421709430404', '99.9500000000000028421709430404007434844971'] ['1e+02', '1.0e+02', '1.00e+02', '9.995000000000000e+01', '9.99500000000000028e+01', '9.995000000000000284e+01', '9.995000000000000284217094304e+01'] ['1e+02', '1e+02', '100', '99.950000000000003', '99.9500000000000028', '99.95000000000000284217094304'] 99.95 99.95 -99.95\n['10000000000000000000000', '10000000000000000000000.0', '10000000000000000000000.00', '10000000000000000000000.00000000000000000', '10000000000000000000000.0000000000000000000', '10000000000000000000000.000000000000000000000', '10000000000000000000000.0000000000000000000000000000', '10000000000000000000000.0000000000000000000000000000000000000000'] ['1e+22', '1.0e+22', '1.00e+22', '1.000000000000000e+22', '1.00000000000000000e+22', '1.000000000000000000e+22', '1.000000000000000000000000000e+22'] ['1e+22', '1e+22', '1e+22', '1e+22', '1e+22', '10000000000000000000000'] 1e+22 1e+22 -1e+22\n['99999999999999991611392', '99999999999999991611392.0', '99999999999999991611392.00', '99999999999999991611392.00000000000000000', '99999999999999991611392.0000000000000000000', '99999999999999991611392.000000000000000000000', '99999999999999991611392.0000000000000000000000000000', '99999999999999991611392.0000000000000000000000000000000000000000'] ['1e+23', '1.0e+23', '1.00e+23', '9.999999999999999e+22', '9.99999999999999916e+22', '9.999999999999999161e+22', '9.999999999999999161139200000e+22'] ['1e+23', '1e+23', '1e+23', '9.9999999999999992e+22', '9.99999999999999916e+22', '99999999999999991611392'] 1e+23 1e+23 -1e+23\n['0', '0.5', '0.50', '0.50000000000000000', '0.5000000000000000000', '0.500000000000000000000', '0.5000000000000000000000000000', '0.5000000000000000000000000000000000000000'] ['5e-01', '5.0e-01', '5.00e-01', '5.000000000000000e-01', '5.00000000000000000e-01', '5.000000000000000000e-01', '5.000000000000000000000000000e-01'] ['0.5', '0.5', '0.5', '0.5', '0.5', '0.5'] 0.5 0.5 -0.5\n1.5e-19 1.3e-19 -0.0 0.0\n",
+  "problem": ""
+ },
+ "tools: without await": {
+  "output": "5 3 3 a [1, {'b': None}] 1.5\n10\n[0, 2, 4, 6] 6 {0: 0, 1: 1}\nyes\n2 is two 2 4 aa [1, 2]\n",
+  "problem": ""
+ },
+ "tools: errors of tools": {
+  "output": "failed: this tool is broken\nToolError this tool is broken\nruntime\ndone\n",
+  "problem": ""
+ },
+ "tools: uncaught error of a tool": {
+  "output": "before\n",
+  "problem": "ToolError: this tool is broken"
+ },
+ "tools: in functions": {
+  "output": "6 [0, 0, 1, 3] 3 [3, 2, 1]\n[0, 1, 2] 0 3\n[2, 3] [2, 3]\n10 True {'a': 1}\n",
+  "problem": ""
+ },
+ "tools: by name": {
+  "output": "3 5\n",
+  "problem": ""
+ },
+ "tools: await": {
+  "output": "5 4\n[1, 5, 'c']\n[0, 1, 2, 3, 4]\n1 ToolError this tool is broken\n8 [2, 4] [0, 2, 4]\n2 9\n10 True 10\nfailed this tool is broken\n{0: 0, 1: 10, 2: 20} 1\n",
+  "problem": ""
+ },
+ "tools: gather fails with the first": {
+  "output": "",
+  "problem": "ToolError: this tool is broken"
+ },
+ "tools: async main": {
+  "output": "[1, 2, 3, 4]\n[1, 2, 3]\n2\n[1, 2, 3]\nx\n",
+  "problem": ""
+ },
+ "tools: coroutine errors": {
+  "output": "in a coroutine\nValueError('in a coroutine') 1\n",
+  "problem": "ValueError: in a coroutine"
+ }
+}

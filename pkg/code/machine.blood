@@ -1,0 +1,957 @@
+namespace agent.code
+
+/// A function that the program can call, with the names of its parameters in order. If there is a
+/// `refusal`, a call fails with that.
+pub struct Tool { name: str, params: Vec<str> = [], refusal: str = "" }
+
+/// How much a program may do. `steps` count instructions, and more for those that take long.
+@derive(Copy)
+pub struct Limits { steps: u64 = 400000000, bytes: u64 = 64000000, output: u64 = 50000, calls: u64 = 200, call_bytes: u64 = 256000 }
+
+/// A call that the program made. `args` is a JSON object.
+pub struct Asked { call: u64, tool: str, args: str }
+
+/// Why a program stopped, for now or for good.
+pub enum Pause {
+    /// It can't go on before all of these calls are answered. See [[Machine.answer]].
+    Asks { calls: Vec<Asked> }
+    /// `problem` is empty if it got to its end. `result` is the value of its last line, if that has one.
+    Ended { output: str, result: str, problem: str }
+}
+
+/// What happens with the value that a function returns.
+@derive(Copy)
+enum Then {
+    Push
+    /// It takes the place of a value on the stack, and the instruction is run again.
+    Fill { slot: u64 }
+    /// It is what a defaultdict lacked.
+    Missing
+}
+
+@derive(Copy)
+struct TryBlock { to: u64, height: u64 }
+
+struct Frame { code: u64, pc: u64 = 0, base: u64 = 0, floor: u64 = 0, tries: Vec<TryBlock> = [], then: Then = .Push }
+
+@derive(Copy)
+enum ThreadState {
+    Runs
+    Ready
+    Waits { on: Value }
+    /// It runs a generator, which has a thread of its own.
+    Resumes
+    /// A generator that nobody has asked for its next value.
+    Idle
+    Over
+}
+
+/// Generators and coroutines have a stack of their own, so that they can stop anywhere. Only one runs at
+/// a time, and they always take turns in the same order.
+struct Thread { stack: Vec<Value> = [], frames: Vec<Frame> = [], frame: Frame = Frame { code: 0 }, state: ThreadState, object: u64 = std.u64.MAX, caller: u64 = 0, interrupt: Option<Value> = .None }
+
+/// What a generator gave to whoever asked it.
+@derive(Copy)
+enum Delivered { Item { v: Value }, End { v: Value } }
+
+fn Delivered.value(d: Delivered) -> Value { match d { .Item { v } | .End { v } => v } }
+
+@derive(Copy, Eq)
+enum Turn { GoesOn, IsReady, Asks, IsOver }
+
+/// A program that is running, or waiting for its tools. It can't do anything but calculate: what it
+/// wants from outside, it has to ask for.
+pub struct Machine {
+    priv codes: Vec<Code> = []
+    priv literals: Vec<Value> = []
+    priv names: Vec<str> = []
+    priv named: Vec<Vec<str>> = []
+    // Where the names are in the two above.
+    priv name_places: Map<str, u64>
+    priv named_places: Map<str, u64>
+    /// How much memory is used by what is never freed.
+    priv kept: u64 = 0
+    priv globals: Vec<Value> = []
+    priv global_names: Vec<str> = []
+    /// Functions of the library that are written in Python themselves.
+    priv ours: Map<str, Value>
+    priv natives: Map<str, u64>
+    /// What has to be known about each of them for every call.
+    priv traits: Vec<Trait> = []
+    priv heap: Vec<Object> = []
+    priv free: Vec<u64> = []
+    // The thread that runs now. Its own fields are in `threads` while it doesn't.
+    priv stack: Vec<Value> = []
+    priv frames: Vec<Frame> = []
+    priv frame: Frame = Frame { code: 0 }
+    priv threads: Vec<Thread> = []
+    /// Those that can be used again.
+    priv spare: Vec<u64> = []
+    priv current: u64 = 0
+    priv delivered: Option<Delivered> = .None
+    /// Whether the program knows `await`, and with that when to wait for what it calls.
+    priv is_async: bool = false
+    /// Whether there may be values that have to be waited for, or generators.
+    priv is_lazy: bool = false
+    /// How long the program has slept, in microseconds.
+    priv slept: i64 = 0
+    priv limits: Limits
+    priv steps: u64 = 0
+    priv bytes: u64 = 0
+    priv next_sweep: u64 = SMALLEST_SWEEP
+    priv tools: Vec<Tool>
+    /// What the program calls the tools.
+    priv tool_names: Vec<str>
+    priv asked: Vec<Asked> = []
+    priv waiting_calls: Vec<u64> = []
+    /// Calls whose result nobody has got yet.
+    priv unseen: Vec<u64> = []
+    priv unseen_coroutines: u64 = 0
+    priv has_answers: bool = false
+    /// An error that is raised once the calls that were made before it are answered.
+    priv held_back: Option<Value> = .None
+    priv calls: u64 = 0
+    priv output: str = ""
+    priv is_cut: bool = false
+    priv result: Value = .Nothing
+    priv trace: Vec<(u64, str)> = []
+    priv source: str
+    priv patterns: Vec<Expression> = []
+    /// Microseconds since 1970, which is the time for the whole run.
+    priv now: Option<i64>
+    priv seed: u64
+}
+
+/// Reads a program and gets it ready. `now` is what it is told is the time, in microseconds since 1970, if it has a clock,
+/// and `seed` is where its random numbers come from. With the same of all of these, a program always
+/// makes the same calls.
+pub fn Machine.start(source: str, move tools: Vec<Tool>, limits: Limits, now: Option<i64>, seed: u64) -> Machine fails { BadCode } {
+    let names = names_for(tools.map({ t => t.name.clone() }), true)
+    let m = Machine { ours: Map.new(), natives: Map.new(), name_places: Map.new(), named_places: Map.new(), limits, tools, tool_names: names, source: source.clone(), now, seed }
+    for i in 0..NATIVES.len() { m.natives.insert(NATIVES[i].clone(), i); m.traits.push(trait_of(NATIVES[i])) }
+    m.threads.push(Thread { state: .Runs })
+    // The library's own part only defines functions, so nothing can go wrong in it.
+    m.load(compiled(PRELUDE, Past {}, true)?)
+    let loaded = try m.work()
+    match loaded { .Err(.Wrong { why, .. }) => fail BadCode { why: "the library doesn't work: $why", line: 0 }, .Err(_) => fail BadCode { why: "the library doesn't work", line: 0 }, .Ok(_) => {} }
+    for i in 0..m.globals.len() { let v = m.globals[i]; if m.kind(v) is .Function { m.ours.insert(m.global_names[i].clone(), v) } }
+    m.steps = 0
+    m.output = ""
+    m.next_sweep = std.num.min(m.limits.bytes, SMALLEST_SWEEP)
+    m.is_lazy = false
+    let past = Past { codes: m.codes.len(), literals: m.literals.len(), names: m.names.len(), named: m.named.len(), globals: m.globals.len(), library: m.library() }
+    let first = m.codes.len()
+    m.load(compiled(source, past, false)?)
+    for i in first..m.codes.len() { if m.codes[i].is_async || m.has_await(i) { m.is_async = true } }
+    m
+}
+
+fn Machine.has_await(m: Machine, code: u64) -> bool {
+    for op in m.codes[code].ops {
+        match op {
+            .Await => return true
+            .Import { name } | .ImportFrom { module: name, .. } => if m.names[name] == "asyncio" { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The names in the modules, such as `math.sqrt`.
+fn Machine.library(m: Machine) -> Vec<str> {
+    let all: Vec<str> = []
+    for own in NATIVES { if own.contains(".") { all.push(own.clone()) } }
+    for own in CONSTANTS { all.push(own.clone()) }
+    for own in m.ours.keys_view() {
+        for module in MODULES { if own.starts_with("${module}_") { all.push("$module.${own[module.len() + 1..own.len()]}") } }
+    }
+    all
+}
+
+/// Adds a compiled program to what the machine knows, and goes to its start.
+fn Machine.load(mut m: Machine, move c: Compiled) {
+    for l in c.literals { let v: Value = match l { .Whole { n } => .Whole(n), .Real { x } => .Real(x), .Text { text } => m.text(text.clone()) }; m.literals.push(v) }
+    for name in c.globals { let v = m.built_in(name); m.globals.push(v); m.global_names.push(name.clone()) }
+    m.codes.append_move(move c.codes)
+    for i in 0..c.names.len() { if !m.name_places.contains(c.names[i]) { m.name_places.insert(c.names[i].clone(), m.names.len() + i) } }
+    m.names.append_move(move c.names)
+    m.named.append_move(move c.named)
+    m.stack.clear()
+    m.frames.clear()
+    for _i in 0..m.codes[c.top].places { m.stack.push(.Unbound) }
+    m.frame = Frame { code: c.top }
+    m.threads[0] = Thread { state: .Runs }
+    let cells = m.codes[c.top].cells.clone()
+    for i in cells { let cell = m.add(Object { kind: .Cell, items: [.Unbound] }); m.stack[i] = cell }
+}
+
+/// What a name means that the program doesn't define: a tool, or something that Python has.
+fn Machine.built_in(mut m: Machine, name: str) -> Value {
+    if m.tool_names.find_index({ n => n == name }) is .Some(i) { return .Native(NATIVES.len() + i) }
+    if name == "__name__" { return m.text("__main__") }
+    if m.natives.get_cloned(name) is .Some(i) { return .Native(i) }
+    .Unbound
+}
+
+/// The names of tools, or of the parameters of one, as a program can write them. No two are the same, and
+/// no tool takes the name of something that Python has.
+pub fn names_for(names: Vec<str>, are_tools: bool) -> Vec<str> {
+    let all = names.map({ name => if identifier(name) == name && is_free(name, are_tools) { name.clone() } else { "" } })
+    for i in 0..all.len() {
+        if !all[i].is_empty() { continue }
+        let base = identifier(names[i])
+        let name = if is_free(base, are_tools) { base.clone() } else { "${base}_" }
+        let n: u64 = 2
+        while all.contains(name) { name = "${base}_$n"; n += 1 }
+        all[i] = name
+    }
+    all
+}
+
+fn is_free(name: str, is_tool: bool) -> bool { !is_one_of(WORDS, name) && !(is_tool && is_one_of(NATIVES, name)) }
+
+fn identifier(name: str) -> str {
+    let out = ""
+    for c in name.chars() { let one = std.text.from_scalar(c); out.push(if is_letter(c) || is_digit(c) { one } else { "_" }) }
+    if out.is_empty() || is_digit(std.text.decode_char(out, 0).c) { "_$out" } else { out }
+}
+
+/// Goes on until the program ends or needs an answer. After [[Pause.Asks]], every call has to be answered first.
+pub fn Machine.go_on(mut m: Machine) -> Pause {
+    loop {
+        let turn = try m.work()
+        match turn {
+            .Ok(t) => { if t is .Asks { return .Asks(std.mem.take(mut m.asked)) }; return m.ending("") }
+            .Err(trouble) => {
+                let e = match trouble {
+                    .Stopped { why } => return m.ending(why)
+                    .Raised { e } => e
+                    .Wrong { kind, why } => m.exception(kind, why)
+                }
+                if !m.is_async && !m.unseen.is_empty() {
+                    m.held_back = .Some(e)
+                    m.threads[m.current].state = .Waits(.Ref(m.unseen[0]))
+                    continue
+                }
+                if m.is_caught(e) { continue }
+                let problem = if m.heap[m.at(e)].text == "SystemExit" { "" } else { m.traceback(e) }
+                return m.ending(problem)
+            }
+        }
+    }
+}
+
+/// How much of its steps the program has used.
+pub fn Machine.steps_taken(m: Machine) -> u64 { m.steps }
+
+/// The answer to a call that the program made: what the tool returned, or why it failed.
+pub fn Machine.answer(mut m: Machine, call: u64, content: str, is_error: bool) {
+    let .Some(i) = m.waiting_calls.find_index({ at => is_identical(m.heap[at].items[0], .Whole(call.to_i64())) }) else { return }
+    let at = m.waiting_calls[i]
+    let _ = m.waiting_calls.remove(i) ?? 0
+    m.has_answers = true
+    m.steps += content.len() / 4
+    let v = if is_error { m.exception("ToolError", content) } else { m.from_json(content) ?? m.text(content.clone()) }
+    m.heap[at].extra = v
+    m.heap[at].n = if is_error { FAILED } else { DONE }
+}
+
+fn Machine.ending(mut m: Machine, problem: str) -> Pause {
+    let result = if problem.is_empty() && !(m.result is .Nothing) { m.shown(m.result) } else { "" }
+    if m.is_cut { m.output.push("\n[the rest of the output was left out]\n") }
+    .Ended { output: std.mem.take(mut m.output), result, problem: m.shortened(problem) }
+}
+
+/// What the program has printed so far.
+pub fn Machine.printed(m: Machine) -> str { m.output.clone() }
+
+/// A value in words, or nothing if that isn't possible.
+fn Machine.shown(mut m: Machine, v: Value) -> str {
+    let out = ""
+    let _ = try m.write(mut out, v, !m.is_text(v), 0)
+    m.shortened(out)
+}
+
+fn Machine.shortened(m: Machine, s: str) -> str { if s.len() > m.limits.output { "${s[0..s.floor_char_boundary(m.limits.output)]}\n[the rest was left out]" } else { s.clone() } }
+
+fn Machine.exception(mut m: Machine, kind: str, why: str) -> Value {
+    let items: Vec<Value> = if why.is_empty() { [] } else { [m.text(why.clone())] }
+    m.add(Object { kind: .Exception, text: kind.clone(), items })
+}
+
+fn Machine.line(m: Machine) -> u64 {
+    let lines = m.codes[m.frame.code].lines.view_of()
+    if lines.len == 0 { return 0 }
+    lines[std.num.min(if m.frame.pc > 0 { m.frame.pc - 1 } else { 0 }, lines.len - 1)]
+}
+
+/// Goes to the nearest handler for an exception. False if there is none.
+fn Machine.is_caught(mut m: Machine, e: Value) -> bool {
+    let at = m.at(e)
+    m.trace.clear()
+    loop {
+        let own = !m.codes[m.frame.code].is_ours
+        if own && m.heap[at].n == 0 { m.heap[at].n = m.line().to_i64() }
+        let block = try m.frame.tries.pop()
+        if block is .Ok(t) {
+            m.stack.truncate(t.height)
+            m.stack.push(e)
+            m.frame.pc = t.to
+            return true
+        }
+        if own { m.trace.push((m.line(), m.codes[m.frame.code].name.clone())) }
+        let outer = try m.frames.pop()
+        if outer is .Ok(frame) { m.stack.truncate(m.frame.floor); m.frame = frame.clone(); continue }
+        let object = m.threads[m.current].object
+        if m.current == 0 || object == std.u64.MAX { return false }
+        if m.heap[object].kind is .Generator {
+            m.heap[object].n = FAILED
+            let caller = m.threads[m.current].caller
+            m.threads[m.current].state = .Over
+            m.switch_to(caller)
+            continue
+        }
+        m.heap[object].n = FAILED
+        m.heap[object].extra = e
+        m.threads[m.current].state = .Over
+        return true
+    }
+}
+
+fn Machine.traceback(mut m: Machine, e: Value) -> str {
+    let out = "Traceback (most recent call last):\n"
+    let lines = m.source.lines()
+    let origin = m.heap[m.at(e)].n.to_u64()
+    let steps = m.trace.clone()
+    steps.reverse()
+    if origin > 0 && (steps.is_empty() || steps[steps.len() - 1].0 != origin) { steps.push((origin, "")) }
+    for i in 0..steps.len() {
+        if steps.len() > 12 && i >= 6 && i < steps.len() - 6 { if i == 6 { out.push("  ...\n") }; continue }
+        let (line, name) = steps[i]
+        out.push("  line $line${if name.is_empty() { "" } else { ", in $name" }}")
+        if line > 0 && line <= lines.len() { out.push(": ${lines[line - 1].trim()}") }
+        out.push("\n")
+    }
+    let why = m.shown_error(e)
+    out.push(m.type_name(e))
+    if !why.is_empty() { out.push(": $why") }
+    out
+}
+
+fn Machine.shown_error(mut m: Machine, e: Value) -> str { let out = ""; let _ = try m.write(mut out, e, false, 0); out }
+
+// ---- Threads
+
+fn Machine.switch_to(mut m: Machine, to: u64) {
+    if to == m.current { m.threads[to].state = .Runs; return }
+    m.threads[m.current].stack = std.mem.take(mut m.stack)
+    m.threads[m.current].frames = std.mem.take(mut m.frames)
+    m.threads[m.current].frame = std.mem.replace(mut m.frame, Frame { code: 0 })
+    if m.threads[m.current].state is .Over { m.threads[m.current] = Thread { state: .Over }; m.spare.push(m.current) }
+    m.current = to
+    m.stack = std.mem.take(mut m.threads[to].stack)
+    m.frames = std.mem.take(mut m.threads[to].frames)
+    m.frame = std.mem.replace(mut m.threads[to].frame, Frame { code: 0 })
+    m.threads[to].state = .Runs
+}
+
+/// A thread for a function that doesn't run right away.
+fn Machine.new_thread(mut m: Machine, kind: Kind, code: u64, move locals: Vec<Value>) -> Value {
+    m.is_lazy = true
+    m.bytes += OBJECT_BYTES * 2 + locals.len() * VALUE_BYTES
+    let thread = m.spare.pop() ?? m.threads.len()
+    let made = m.add(Object { kind, text: m.codes[code].name.clone(), items: [.Whole(thread.to_i64())] })
+    if kind is .Coroutine { m.unseen_coroutines += 1 }
+    let t = Thread { stack: locals, frame: Frame { code }, state: .Idle, object: m.at(made) }
+    if thread == m.threads.len() { m.threads.push(t) } else { m.threads[thread] = t }
+    made
+}
+
+fn Machine.thread_of(m: Machine, at: u64) -> u64 { (whole_of(m.heap[at].items[0]) ?? 0).to_u64() }
+
+// ---- Calling
+
+@derive(Copy)
+struct Named { name: u64, value: Value }
+
+const DEEPEST_CALL: u64 = 3000
+
+/// Runs a function on its own part of the stack.
+fn Machine.enter(mut m: Machine, f: u64, move args: Vec<Value>, then: Then) fails { Trouble } {
+    let floor = m.stack.len()
+    m.stack.append_move(move args)
+    m.enter_at(f, floor, floor, then)?
+}
+
+/// Runs a function whose first places on the stack are already filled, from `base` on.
+fn Machine.enter_at(mut m: Machine, f: u64, base: u64, floor: u64, then: Then) fails { Trouble } {
+    if m.frames.len() >= DEEPEST_CALL { fail too_deep() }
+    let code = m.heap[f].n.to_u64()
+    let places = m.codes[code].places
+    while m.stack.len() < base + places { m.stack.push(.Unbound) }
+    for i in 0..m.codes[code].cells.len() {
+        let place = base + m.codes[code].cells[i]
+        let first = m.stack[place]
+        m.stack[place] = m.add(Object { kind: .Cell, items: [first] })
+    }
+    for i in 0..m.codes[code].brought.len() { m.stack[base + m.codes[code].brought[i]] = m.heap[f].items[i] }
+    if m.codes[code].is_generator || m.codes[code].is_async {
+        let locals = m.stack.slice(base, base + places)
+        m.stack.truncate(floor)
+        let kind: Kind = if m.codes[code].is_async { .Coroutine } else { .Generator }
+        let made = m.new_thread(kind, code, locals)
+        return m.stack.push(made)
+    }
+    let outer = std.mem.replace(mut m.frame, Frame { code, base, floor, then })
+    m.frames.push(outer)
+}
+
+fn Machine.taken(mut m: Machine, n: u64) -> Vec<Value> {
+    let from = m.stack.len() - n
+    let top = m.stack.slice(from, m.stack.len())
+    m.stack.truncate(from)
+    top
+}
+
+/// Calls what is below `n` arguments on the stack.
+fn Machine.call(mut m: Machine, n: u64, named: u64) fails { Trouble } {
+    let floor = m.stack.len() - n - 1
+    let f = m.stack[floor]
+    if f is .Ref(at) && m.heap[at].kind is .Function && named == 0 {
+        let code = m.heap[at].n.to_u64()
+        if m.codes[code].params.len() == n && m.codes[code].params.all({ p => p.kind is .Plain }) { return m.enter_at(at, floor + 1, floor, .Push)? }
+    }
+    let args = m.taken(n)
+    let _ = m.stack.pop() ?? .Nothing
+    let kw: Vec<Named> = []
+    let count = m.named[named].len()
+    for i in 0..count { kw.push(Named { name: m.name_at(m.named[named][i].clone())?, value: args[n - count + i] }) }
+    args.truncate(n - count)
+    m.call_with(f, args, kw)?
+}
+
+fn Machine.name_at(mut m: Machine, name: str) -> u64 fails { Trouble } {
+    if m.name_places.get_cloned(name) is .Some(i) { return i }
+    m.keeps_more(name.len() * 2 + 100)?
+    m.name_places.insert(name.clone(), m.names.len())
+    m.names.push(name.clone())
+    m.names.len() - 1
+}
+
+/// The place in `named` of these names of arguments.
+fn Machine.named_at(mut m: Machine, move names: Vec<str>) -> u64 fails { Trouble } {
+    let key = ""
+    for name in names { key.push("${name.len()}:$name") }
+    m.spend(key.len() / 8)?
+    if m.named_places.get_cloned(key) is .Some(i) { return i }
+    m.keeps_more(key.len() * 2 + names.len() * 24 + 100)?
+    m.named_places.insert(key, m.named.len())
+    m.named.push(names)
+    m.named.len() - 1
+}
+
+/// Counts memory that the program uses until it ends.
+fn Machine.keeps_more(mut m: Machine, bytes: u64) fails { Trouble } {
+    m.kept += bytes
+    m.bytes += bytes
+    if m.kept > m.limits.bytes { fail out_of_memory() }
+}
+
+/// Calls something, which leaves its result on the stack now or later.
+fn Machine.call_with(mut m: Machine, f: Value, move args: Vec<Value>, move kw: Vec<Named>) fails { Trouble } {
+    if f is .Native(i) {
+        if i >= NATIVES.len() { let made = m.call_tool(i - NATIVES.len(), args, kw)?; return m.stack.push(made) }
+        if m.is_written_in_python(i, args, kw)? { return }
+        let v = m.call_native(i, args, kw)?
+        return m.stack.push(v)
+    }
+    if f is .Ref(at) {
+        if m.heap[at].kind is .Function { let places = m.bound(at, args, kw)?; return m.enter(at, places, .Push)? }
+        if m.heap[at].kind is .Method {
+            let on = m.heap[at].extra
+            let name = m.heap[at].text.clone()
+            return m.call_method(on, name, args, kw)?
+        }
+    }
+    fail wrong("TypeError", "'${m.type_name(f)}' object is not callable")
+}
+
+fn quoted_list(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(if i + 1 < names.len() { ", " } else if names.len() == 2 { " and " } else { ", and " }) }
+        out.push("'${names[i]}'")
+    }
+    out
+}
+
+/// The arguments in the order of the function's places.
+fn Machine.bound(mut m: Machine, f: u64, args: Vec<Value>, kw: Vec<Named>) -> Vec<Value> fails { Trouble } {
+    let code = m.heap[f].n.to_u64()
+    let name = m.codes[code].name.clone()
+    let params = m.codes[code].params.clone()
+    let brought = m.codes[code].brought.len()
+    let places: Vec<Value> = []
+    let plain = params.filter({ p => p.kind is .Plain }).len()
+    let star = params.find_index({ p => p.kind is .Star })
+    let stars = params.find_index({ p => p.kind is .Stars })
+    for _p in params { places.push(.Unbound) }
+    for i in 0..std.num.min(args.len(), plain) { places[i] = args[i] }
+    if args.len() > plain && star is .None { fail wrong("TypeError", "$name() takes $plain positional argument${if plain == 1 { "" } else { "s" }} but ${args.len()} ${if args.len() == 1 { "was" } else { "were" }} given") }
+    if star is .Some(at) { let rest: Vec<Value> = if args.len() > plain { args.slice(plain, args.len()) } else { [] }; places[at] = m.tuple(rest) }
+    let others = m.new_dict()
+    for k in kw {
+        let its = m.names[k.name].clone()
+        if params.find_index({ p => p.name == its && (p.kind is .Plain | .Named) }) is .Some(at) {
+            if !(places[at] is .Unbound) { fail wrong("TypeError", "$name() got multiple values for argument '$its'") }
+            places[at] = k.value
+        } else {
+            if stars is .None { fail wrong("TypeError", "$name() got an unexpected keyword argument '$its'") }
+            let key = m.text(its)
+            m.put(m.at(others), key, k.value)?
+        }
+    }
+    if stars is .Some(at) { places[at] = others }
+    let missing: Vec<str> = []
+    let default = brought
+    let by_name = false
+    for i in 0..params.len() {
+        let given: Value = if params[i].has_default { default += 1; m.heap[f].items[default - 1] } else { .Unbound }
+        if !(places[i] is .Unbound) { continue }
+        if !params[i].has_default { missing.push(params[i].name.clone()); by_name = params[i].kind is .Named }
+        places[i] = given
+    }
+    if !missing.is_empty() { fail wrong("TypeError", "$name() missing ${missing.len()} required ${if by_name { "keyword-only" } else { "positional" }} argument${if missing.len() == 1 { "" } else { "s" }}: ${quoted_list(missing)}") }
+    places
+}
+
+/// Asks for a call of a tool. It is made once the program can't go on without a result.
+fn Machine.call_tool(mut m: Machine, i: u64, args: Vec<Value>, kw: Vec<Named>) -> Value fails { Trouble } {
+    let name = m.tool_names[i].clone()
+    if !m.tools[i].refusal.is_empty() { fail wrong("ToolError", m.tools[i].refusal) }
+    if m.calls >= m.limits.calls { fail wrong("RuntimeError", "a program can call at most ${m.limits.calls} tools") }
+    let params = m.tools[i].params.clone()
+    let own = names_for(params, false)
+    if args.len() > params.len() { fail wrong("TypeError", "$name() takes ${params.len()} arguments but ${args.len()} were given") }
+    let given = m.new_dict()
+    for k in 0..args.len() { let key = m.text(params[k].clone()); m.put(m.at(given), key, args[k])? }
+    for k in kw {
+        let called = m.names[k.name].clone()
+        let meant = if params.contains(called) { called.clone() } else if own.find_index({ n => n == called }) is .Some(at) { params[at].clone() } else { called.clone() }
+        let key = m.text(meant)
+        if m.find(m.at(given), key)? is .Some(_) { fail wrong("TypeError", "$name() got multiple values for argument '$called'") }
+        m.put(m.at(given), key, k.value)?
+    }
+    let json = m.to_json(given, JsonStyle { comma: ",", colon: ":", is_for_tools: true })?
+    if json.len() > m.limits.call_bytes { fail wrong("ValueError", "the arguments of $name() are too long: ${json.len()} bytes, and at most ${m.limits.call_bytes} are possible") }
+    m.calls += 1
+    m.is_lazy = true
+    let made = m.add(Object { kind: .ToolCall, text: name, items: [.Whole(m.calls.to_i64()), .Whole(m.current.to_i64())] })
+    m.waiting_calls.push(m.at(made))
+    m.unseen.push(m.at(made))
+    m.asked.push(Asked { call: m.calls, tool: m.tools[i].name.clone(), args: json })
+    made
+}
+
+// ---- Instructions
+
+fn Machine.pop(mut m: Machine) -> Value { m.stack.pop() ?? .Nothing }
+fn Machine.top(m: Machine) -> Value { m.stack[m.stack.len() - 1] }
+
+/// Runs instructions until the program ends, or none of its threads can go on.
+fn Machine.work(mut m: Machine) -> Turn fails { Trouble } {
+    if m.has_answers { m.receive()? }
+    if !(m.threads[m.current].state is .Runs) { if m.next_thread()? is .Asks { return .Asks } }
+    if m.held_back is .Some(e) { m.held_back = .None; fail .Raised(e) }
+    loop {
+        m.steps += 1
+        if m.steps > m.limits.steps { fail out_of_time() }
+        if m.bytes > m.next_sweep { m.sweep()? }
+        let op = m.codes[m.frame.code].ops[m.frame.pc]
+        m.frame.pc += 1
+        if m.is_lazy {
+            let turn = m.prepare(op)?
+            if turn is .Asks { return .Asks }
+            if turn is .GoesOn { continue }
+        }
+        match op {
+            .Literal { i } => m.stack.push(m.literals[i])
+            .Nothing => m.stack.push(.Nothing)
+            .Truth { is_true } => m.stack.push(.Truth(is_true))
+            .Pop => m.stack.truncate(m.stack.len() - 1)
+            .Again { back } => m.stack.push(m.stack[m.stack.len() - 1 - back])
+            .Under { depth } => {
+                let v = m.pop()
+                let at = m.stack.len() - depth
+                m.stack.push(v)
+                let i = m.stack.len() - 1
+                while i > at { m.stack[i] = m.stack[i - 1]; i -= 1 }
+                m.stack[at] = v
+            }
+            .Local { i } => {
+                let v = m.stack[m.frame.base + i]
+                if v is .Unbound { fail m.unbound(i) }
+                m.stack.push(v)
+            }
+            .SetLocal { i } => { let v = m.pop(); m.stack[m.frame.base + i] = v }
+            .ClearLocal { i } => { if m.stack[m.frame.base + i] is .Unbound { fail m.unbound(i) }; m.stack[m.frame.base + i] = .Unbound }
+            .Cell { i } => {
+                let v = m.heap[m.at(m.stack[m.frame.base + i])].items[0]
+                if v is .Unbound { fail m.unbound(i) }
+                m.stack.push(v)
+            }
+            .SetCell { i } => { let v = m.pop(); let cell = m.at(m.stack[m.frame.base + i]); m.heap[cell].items[0] = v }
+            .NewCell { i } => { let cell = m.add(Object { kind: .Cell, items: [.Unbound] }); m.stack[m.frame.base + i] = cell }
+            .ClearCell { i } => { let cell = m.at(m.stack[m.frame.base + i]); m.heap[cell].items[0] = .Unbound }
+            .Global { i } => {
+                if m.globals[i] is .Unbound { fail m.not_defined(m.global_names[i]) }
+                m.stack.push(m.globals[i])
+            }
+            .SetGlobal { i } => { let v = m.pop(); m.globals[i] = v }
+            .ClearGlobal { i } => { if m.globals[i] is .Unbound { fail m.not_defined(m.global_names[i]) }; let own = m.built_in(m.global_names[i].clone()); m.globals[i] = own }
+            .Group { kind, n } => {
+                let v = match kind {
+                    .List => { let items = m.taken(n); m.list(items) }
+                    .Tuple => { let items = m.taken(n); m.tuple(items) }
+                    .Set => { let items = m.taken(n); m.set_of(.Set, items)? }
+                    _ => {
+                        let items = m.taken(n * 2)
+                        let made = m.new_dict()
+                        for i in 0..n { m.put(m.at(made), items[i * 2], items[i * 2 + 1])? }
+                        made
+                    }
+                }
+                m.stack.push(v)
+            }
+            .Add { kind, back } => {
+                let v = m.pop()
+                if kind is .Dict { let key = m.pop(); m.put(m.at(m.stack[m.stack.len() - 1 - back]), key, v)? }
+                else {
+                    let to = m.at(m.stack[m.stack.len() - 1 - back])
+                    if kind is .Set { m.put(to, v, .Nothing)? } else { m.heap[to].items.push(v); m.grew(1)? }
+                }
+            }
+            .AddAll { kind } => {
+                let v = m.pop()
+                let to = m.at(m.top())
+                match kind {
+                    .Dict => {
+                        if !(m.kind(v) is .Dict) { fail wrong("TypeError", "'${m.type_name(v)}' object is not a mapping") }
+                        m.merge(to, m.at(v))?
+                    }
+                    .Set => for item in m.all_of(v)? { m.put(to, item, .Nothing)? }
+                    _ => { let items = m.all_of(v)?; m.extend(to, items)? }
+                }
+            }
+            .ToTuple => { let at = m.at(m.top()); m.heap[at].kind = .Tuple }
+            .Unary { op: how } => { let v = m.pop(); let made = m.unary(how, v)?; m.stack.push(made) }
+            .Binary { op: how, in_place } => {
+                let n = m.stack.len()
+                let b = m.stack[n - 1]
+                let a = m.stack[n - 2]
+                let made = m.binary(how, a, b, in_place)?
+                m.stack.truncate(n - 2)
+                m.stack.push(made)
+            }
+            .Compare { op: how } => { let b = m.pop(); let a = m.pop(); let is_so = m.compare(how, a, b)?; m.stack.push(.Truth(is_so)) }
+            .Attribute { name } => { let v = m.pop(); let made = m.attribute(v, m.names[name].clone())?; m.stack.push(made) }
+            .Slice => { let parts = m.taken(3); let made = m.add(Object { kind: .Slice, items: parts }); m.stack.push(made) }
+            .Index => {
+                let i = m.pop()
+                let v = m.pop()
+                if v is .Ref(at) && m.heap[at].kind is .Dict && m.heap[at].extra is .Ref(maker) && m.value_of(at, i)? is .None {
+                    if !(m.heap[maker].kind is .Function) { fail wrong("TypeError", "a defaultdict can only make values with a type or a function here, as in defaultdict(list)") }
+                    m.stack.push(v)
+                    m.stack.push(i)
+                    m.enter(maker, [], .Missing)?
+                    continue
+                }
+                let made = m.index(v, i)?
+                m.stack.push(made)
+            }
+            .SetIndex => { let i = m.pop(); let v = m.pop(); let to = m.pop(); m.set_index(v, i, to)? }
+            .DropIndex => { let i = m.pop(); let v = m.pop(); m.drop_index(v, i)? }
+            .Unpack { n } => {
+                let v = m.pop()
+                let items = m.unpacked(v)?
+                if items.len() < n { fail wrong("ValueError", "not enough values to unpack (expected $n, got ${items.len()})") }
+                if items.len() > n { fail wrong("ValueError", "too many values to unpack (expected $n, got ${items.len()})") }
+                let i = n
+                while i > 0 { i -= 1; m.stack.push(items[i]) }
+            }
+            .UnpackAround { before, after } => {
+                let v = m.pop()
+                let items = m.unpacked(v)?
+                let n = items.len()
+                if n < before + after { fail wrong("ValueError", "not enough values to unpack (expected at least ${before + after}, got $n)") }
+                let i = n
+                while i > n - after { i -= 1; m.stack.push(items[i]) }
+                let middle = m.list(items.slice(before, n - after))
+                m.stack.push(middle)
+                i = before
+                while i > 0 { i -= 1; m.stack.push(items[i]) }
+            }
+            .Iterate => { let v = m.pop(); let it = m.iterate(v)?; m.stack.push(it) }
+            .Next { to, is_loop } => {
+                let it = m.at(m.top())
+                if m.heap[it].kind is .Generator {
+                    match m.delivered {
+                        .Some(d) => {
+                            m.delivered = .None
+                            if is_loop && !m.is_async && !m.unseen.is_empty() && d is .Item(v) {
+                                m.stack.push(v)
+                                m.threads[m.current].state = .Waits(.Ref(m.unseen[0]))
+                                if m.next_thread()? is .Asks { return .Asks }
+                                continue
+                            }
+                            match d { .Item { v } => m.stack.push(v), .End { .. } => { m.stack.truncate(m.stack.len() - 1); m.frame.pc = to } }
+                        }
+                        .None => if !m.resume(it)? { m.stack.truncate(m.stack.len() - 1); m.frame.pc = to }
+                    }
+                } else {
+                    let next = m.next_of(it)?
+                    if next is .Some(v) { m.stack.push(v) } else { m.stack.truncate(m.stack.len() - 1); m.frame.pc = to }
+                }
+            }
+            .Function { code } => {
+                let brought = m.codes[code].brought.len()
+                let defaults: u64 = 0
+                for p in m.codes[code].params { if p.has_default { defaults += 1 } }
+                let items = m.taken(brought)
+                let given = m.taken(defaults)
+                items.append_copy(given)
+                let made = m.add(Object { kind: .Function, n: code.to_i64(), text: m.codes[code].name.clone(), items })
+                m.stack.push(made)
+            }
+            .Call { n, named } => m.call(n, named)?
+            .Method { name, n, named } => {
+                let args = m.taken(n)
+                let on = m.pop()
+                let kw: Vec<Named> = []
+                let count = m.named[named].len()
+                for i in 0..count { kw.push(Named { name: m.name_at(m.named[named][i].clone())?, value: args[n - count + i] }) }
+                args.truncate(n - count)
+                m.call_method(on, m.names[name].clone(), args, kw)?
+            }
+            .Spread => {
+                let by_name = m.at(m.pop())
+                let args = m.all_of(m.pop())?
+                let names: Vec<str> = []
+                for key in m.keys_at(by_name) {
+                    if !m.is_text(key) { fail wrong("TypeError", "keywords must be strings") }
+                    names.push(m.chars(key).to_owned())
+                    args.push(m.value_of(by_name, key)? ?? .Nothing)
+                }
+                m.spend(args.len())?
+                let named = m.named_at(names)?
+                m.stack.append_copy(args)
+                m.stack.push(.Whole(args.len().to_i64()))
+                m.stack.push(.Whole(named.to_i64()))
+            }
+            .CallSpread => {
+                let named = (whole_of(m.pop()) ?? 0).to_u64()
+                let n = (whole_of(m.pop()) ?? 0).to_u64()
+                m.call(n, named)?
+            }
+            .Return => match m.returned()? { .IsOver => return .IsOver, .Asks => return .Asks, _ => {} }
+            .Yield => {
+                let v = m.pop()
+                m.stack.push(.Nothing)
+                m.give(v)
+            }
+            .YieldFrom => {
+                let it = m.at(m.top())
+                if m.heap[it].kind is .Generator {
+                    let d = std.mem.replace(mut m.delivered, .None)
+                    if d is .None { if !m.resume(it)? { let _ = m.pop(); m.stack.push(.Nothing) }; continue }
+                    if d is .Some(got) {
+                        match got { .Item { v } => { m.frame.pc -= 1; m.give(v) }, .End { v } => { let _ = m.pop(); m.stack.push(v) } }
+                    }
+                } else {
+                    let next = m.next_of(it)?
+                    if next is .Some(v) { m.frame.pc -= 1; m.give(v) } else { let _ = m.pop(); m.stack.push(.Nothing) }
+                }
+            }
+            .Await => {
+                let v = m.top()
+                if !m.is_done(v) { if m.wait_for(v)? is .Asks { return .Asks }; continue }
+                let _ = m.pop()
+                let got = m.outcome(v)?
+                m.stack.push(got)
+            }
+            .Settle | .SettleAll => {}
+            .Show { conversion, has_format } => {
+                let format: Value = if has_format { m.pop() } else { .Nothing }
+                let v = m.pop()
+                let out = ""
+                if conversion != 0 { m.write(mut out, v, conversion != 's', 0)? }
+                if has_format { let shown = if conversion != 0 { m.text(out) } else { v }; out = m.formatted(shown, m.chars(format).to_owned())? }
+                else if conversion == 0 { m.write(mut out, v, false, 0)? }
+                let made = m.text(out)
+                m.stack.push(made)
+            }
+            .Join { n } => {
+                let bytes: u64 = 0
+                for i in m.stack.len() - n..m.stack.len() { bytes += m.chars(m.stack[i]).len() }
+                m.room(bytes)?
+                let out = str_with_room(bytes)
+                for v in m.taken(n) { out.push(m.chars(v)) }
+                let made = m.text(out)
+                m.stack.push(made)
+            }
+            .Jump { to } => m.frame.pc = to
+            .JumpIf { to } => { let v = m.pop(); if m.truth(v) { m.frame.pc = to } }
+            .JumpUnless { to } => { let v = m.pop(); if !m.truth(v) { m.frame.pc = to } }
+            .KeepIf { to } => if m.truth(m.top()) { m.frame.pc = to } else { m.stack.truncate(m.stack.len() - 1) }
+            .KeepUnless { to } => if m.truth(m.top()) { m.stack.truncate(m.stack.len() - 1) } else { m.frame.pc = to }
+            .Try { to } => m.frame.tries.push(TryBlock { to, height: m.stack.len() })
+            .EndTry => { let _ = m.frame.tries.pop() ?? TryBlock { to: 0, height: 0 } }
+            .Raise { has_cause } => {
+                let cause: Value = if has_cause { m.pop() } else { .Nothing }
+                let e = m.pop()
+                if e is .Native(i) && m.is_exception(i) { e = m.add(Object { kind: .Exception, text: NATIVES[i].clone() }) }
+                if !(m.kind(e) is .Exception) { fail wrong("TypeError", "exceptions must derive from BaseException") }
+                if has_cause { let at = m.at(e); m.heap[at].extra = cause }
+                fail .Raised(e)
+            }
+            .RaiseAgain => { let e = m.pop(); fail .Raised(e) }
+            .IsKind => { let kind = m.pop(); let e = m.pop(); let is_so = m.is_error_of(e, kind)?; m.stack.push(.Truth(is_so)) }
+            .FailAssert { has_message } => {
+                let items: Vec<Value> = if has_message { m.taken(1) } else { [] }
+                fail .Raised(m.add(Object { kind: .Exception, text: "AssertionError", items }))
+            }
+            .Import { name } => { let v = m.module(m.names[name])?; m.stack.push(v) }
+            .ImportFrom { module, name } => {
+                let from = m.module(m.names[module])?
+                let got = try m.attribute(from, m.names[name].clone())
+                match got {
+                    .Ok(v) => m.stack.push(v)
+                    .Err(_) => fail wrong("ImportError", "cannot import name '${m.names[name]}' from '${m.names[module]}'. It isn't supported here")
+                }
+            }
+            .Enter => {
+                let v = m.top()
+                if !(m.kind(v) is .Manager) { fail wrong("TypeError", "'${m.type_name(v)}' object can't be used with 'with' here") }
+                if m.heap[m.at(v)].text == "nullcontext" { let _ = m.pop(); let inner = m.heap[m.at(v)].items[0]; m.stack.push(inner) }
+            }
+            .Leave => {
+                // Only a group of tasks has something to wait for: its tasks.
+                let v = m.top()
+                let group = m.heap[m.at(v)].extra
+                if !m.is_done(group) { if m.wait_for(group)? is .Asks { return .Asks }; continue }
+                let _ = m.outcome(group)?
+                let _ = m.pop()
+            }
+            .Suppresses => {
+                let e = m.pop()
+                let at = m.at(m.pop())
+                let is_so = m.heap[at].text == "suppress" && !m.heap[at].items.is_empty() && m.is_error_of(e, m.heap[at].items[0])?
+                m.stack.push(.Truth(is_so))
+            }
+            .Result => { let v = m.pop(); m.result = v }
+        }
+    }
+}
+
+fn Machine.unpacked(mut m: Machine, v: Value) -> Vec<Value> fails { Trouble } {
+    if !(v is .Ref { .. }) { fail wrong("TypeError", "cannot unpack non-iterable ${m.type_name(v)} object") }
+    m.all_of(v)?
+}
+
+/// Has a generator run until its next value, which comes as `delivered` when the instruction is run
+/// again. False if it has none any more.
+fn Machine.resume(mut m: Machine, it: u64) -> bool fails { Trouble } {
+    if m.heap[it].n >= DONE { return false }
+    let thread = m.thread_of(it)
+    if !(m.threads[thread].state is .Idle) { fail wrong("ValueError", "generator already executing") }
+    m.heap[it].n = RUNNING
+    m.frame.pc -= 1
+    m.threads[m.current].state = .Resumes
+    m.threads[thread].caller = m.current
+    m.switch_to(thread)
+    m.interrupted()?
+    true
+}
+
+/// The generator that a paused one gets its values from, if it is in a `yield from`, and so on.
+fn Machine.innermost(m: Machine, it: u64) -> u64 {
+    let at = it
+    loop {
+        if m.heap[at].n >= DONE { return at }
+        let t = m.thread_of(at)
+        if !(m.threads[t].state is .Idle) || !(m.codes[m.threads[t].frame.code].ops[m.threads[t].frame.pc] is .YieldFrom) { return at }
+        let from = m.threads[t].stack[m.threads[t].stack.len() - 1]
+        if !(m.kind(from) is .Generator) { return at }
+        at = m.at(from)
+    }
+}
+
+/// Makes `x` the value of the `yield` that a generator is paused at.
+fn Machine.prime(mut m: Machine, it: u64, x: Value) fails { Trouble } {
+    let at = m.innermost(it)
+    if m.heap[at].n >= DONE { return }
+    let t = m.thread_of(at)
+    if !(m.threads[t].state is .Idle) { fail wrong("ValueError", "generator already executing") }
+    if m.threads[t].frame.pc == 0 { if !(x is .Nothing) { fail wrong("TypeError", "can't send non-None value to a just-started generator") }; return }
+    if m.codes[m.threads[t].frame.code].ops[m.threads[t].frame.pc] is .YieldFrom { return }
+    let last = m.threads[t].stack.len() - 1
+    m.threads[t].stack[last] = x
+}
+
+/// Has an exception raised where a generator is paused, once it goes on. False if it is over.
+fn Machine.interrupt(mut m: Machine, it: u64, e: Value) -> bool fails { Trouble } {
+    if !(m.kind(e) is .Exception) { fail wrong("TypeError", "exceptions must be classes or instances deriving from BaseException, not ${m.type_name(e)}") }
+    let at = m.innermost(it)
+    if m.heap[at].n >= DONE { return false }
+    let t = m.thread_of(at)
+    if !(m.threads[t].state is .Idle) { fail wrong("ValueError", "generator already executing") }
+    m.threads[t].interrupt = .Some(e)
+    true
+}
+
+/// Gives a value to whoever asked this generator for one.
+fn Machine.give(mut m: Machine, v: Value) {
+    m.delivered = .Some(.Item(v))
+    m.threads[m.current].state = .Idle
+    m.switch_to(m.threads[m.current].caller)
+}
+
+fn Machine.returned(mut m: Machine) -> Turn fails { Trouble } {
+    let v = m.pop()
+    let outer = try m.frames.pop()
+    if outer is .Ok(frame) {
+        m.stack.truncate(m.frame.floor)
+        let then = m.frame.then
+        m.frame = frame.clone()
+        match then {
+            .Push => m.stack.push(v)
+            .Fill { slot } => m.stack[slot] = v
+            .Missing => { let key = m.pop(); let d = m.pop(); m.put(m.at(d), key, v)?; m.stack.push(v) }
+        }
+        return .GoesOn
+    }
+    if m.current == 0 { return .IsOver }
+    let object = m.threads[m.current].object
+    m.heap[object].n = DONE
+    m.threads[m.current].state = .Over
+    if m.heap[object].kind is .Generator {
+        m.heap[object].extra = v
+        m.delivered = .Some(.End(v))
+        m.switch_to(m.threads[m.current].caller)
+        return .GoesOn
+    }
+    m.heap[object].extra = v
+    m.next_thread()?
+}
+
+fn Machine.unbound(m: Machine, i: u64) -> Trouble {
+    wrong("UnboundLocalError", "cannot access local variable '${m.codes[m.frame.code].place_names[i]}' where it is not associated with a value")
+}
+
+fn Machine.not_defined(m: Machine, name: str) -> Trouble {
+    let why = match name {
+        "open" | "input" | "exec" | "eval" | "compile" | "__import__" | "globals" | "locals" => ". It isn't supported here"
+        _ => ""
+    }
+    wrong("NameError", "name '$name' is not defined$why")
+}

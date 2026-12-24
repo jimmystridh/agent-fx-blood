@@ -1,0 +1,277 @@
+namespace agent.code
+
+// Python's `Decimal`, for amounts of money. As in Python, results have at most 28 digits. Unlike there, numbers
+// can't have more than 28 decimals, zero has no sign, and large ones are written out: `1000` and not `1E+3`.
+
+const MOST_DIGITS: u64 = 28
+/// A result that has fewer digits left than this, because it is so small, isn't worth going on with.
+const LEAST_DIGITS: u64 = 15
+
+fn Machine.new_decimal(mut m: Machine, d: decimal.Decimal) -> Value {
+    let (lo, hi, is_negative, scale) = d.to_parts()
+    m.add(Object { kind: .Decimal, n: lo.cast_signed(), extra: .Whole(hi.to_i64() | (scale.to_i64() << 32) | (if is_negative { 1i64 << 40 } else { 0 })) })
+}
+
+fn Machine.decimal_at(m: Machine, at: u64) -> decimal.Decimal {
+    let rest = whole_of(m.heap[at].extra) ?? 0
+    decimal.Decimal.from_parts(m.heap[at].n.cast_unsigned(), (rest & 0xFFFFFFFF).to_u32(), rest >> 40 != 0, (rest >> 32 & 0xFF).to_u8()) catch { decimal.InvalidScale { .. } => decimal.Decimal.ZERO }
+}
+
+/// A Decimal or a whole number as a Decimal.
+fn Machine.decimal_of(m: Machine, v: Value) -> Option<decimal.Decimal> {
+    if v is .Ref(at) && m.heap[at].kind is .Decimal { return .Some(m.decimal_at(at)) }
+    if whole_of(v) is .Some(n) { .Some(decimal.Decimal.from_i64(n)) } else { .None }
+}
+
+fn invalid_operation(why: str) -> Trouble { wrong("decimal.InvalidOperation", why) }
+fn no_division() -> Trouble { wrong("decimal.DivisionByZero", "division by zero") }
+fn too_large_decimal() -> Trouble { invalid_operation("the number is too large for a Decimal here") }
+
+/// The digits of a number without its point and sign.
+fn digits_of(d: decimal.Decimal) -> str {
+    let (lo, hi, _, _) = d.to_parts()
+    let whole: decimal.Decimal = decimal.Decimal.from_parts(lo, hi, false, 0) catch { decimal.InvalidScale { .. } => decimal.Decimal.ZERO }
+    whole.to_str()
+}
+
+/// The same number with no more digits than Python would have kept.
+fn fitting(d: decimal.Decimal) -> decimal.Decimal fails { Trouble } {
+    let extra = digits_of(d).len().saturating_sub(MOST_DIGITS)
+    if extra == 0 || extra > d.scale().to_u64() { return d }
+    d.round_dp(d.scale() - extra.to_u8()) catch { std.Overflow { .. } => fail too_large_decimal() }
+}
+
+/// Fails if a result is so small that too little of it is left.
+fn with_enough_left(d: decimal.Decimal, wanted_scale: u64) -> decimal.Decimal fails { Trouble } {
+    if wanted_scale > MOST_DIGITS && digits_of(d).len() < LEAST_DIGITS { fail invalid_operation("the result is too small for a Decimal here. Use floats") }
+    fitting(d)?
+}
+
+fn divided(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { Trouble } {
+    if b.is_zero() { fail if a.is_zero() { invalid_operation("0 / 0") } else { no_division() } }
+    if a.is_zero() { return a.rescale(if a.scale() > b.scale() { a.scale() - b.scale() } else { 0 }, .HalfEven) catch { decimal.InvalidScale { .. } => decimal.Decimal.ZERO, std.Overflow { .. } => decimal.Decimal.ZERO } }
+    let q = a.checked_div(b) catch { std.Overflow { .. } => fail too_large_decimal(), std.DivByZero { .. } => fail no_division() }
+    let extra = digits_of(q).len().saturating_sub(MOST_DIGITS)
+    if extra > 0 && extra <= q.scale().to_u64() { return a.div_rounded(b, q.scale() - extra.to_u8(), .HalfEven) catch { _ => fail too_large_decimal() } }
+    let exact: Option<decimal.Decimal> = if q.scale().to_u64() < MOST_DIGITS { .Some(q) } else { try a.div_exact(b) }
+    with_enough_left(q, if exact is .Some(_) { 0 } else { MOST_DIGITS + 1 })?
+}
+
+fn multiplied(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { Trouble } {
+    let product = a.checked_mul(b) catch { std.Overflow { .. } => fail too_large_decimal() }
+    if a.is_zero() || b.is_zero() { return product.rescale(std.num.min(a.scale() + b.scale(), 28), .HalfEven) catch { decimal.InvalidScale { .. } => product, std.Overflow { .. } => product } }
+    with_enough_left(product, a.scale().to_u64() + b.scale().to_u64())?
+}
+
+fn raised(base: decimal.Decimal, exponent: decimal.Decimal) -> decimal.Decimal fails { Trouble } {
+    if !exponent.is_integer() { fail invalid_operation("a Decimal can only be raised to a whole number here. Use floats") }
+    let n = exponent.to_i64_trunc() catch { std.Overflow { .. } => fail too_large_decimal() }
+    if n == 0 { if base.is_zero() { fail invalid_operation("0 ** 0") }; return decimal.Decimal.ONE }
+    let left = n.unsigned_abs()
+    let square = base
+    let out: decimal.Decimal = decimal.Decimal.ONE
+    while left > 0 {
+        if left & 1 == 1 { out = multiplied(out, square)? }
+        left = left >> 1
+        if left > 0 { square = multiplied(square, square)? }
+    }
+    if n < 0 { divided(decimal.Decimal.ONE, out)? } else { out }
+}
+
+/// What an operator gives, if both are Decimals or one of them is a whole number.
+fn Machine.decimal_result(mut m: Machine, op: BinaryOp, a: Value, b: Value) -> Option<Value> fails { Trouble } {
+    let .Some(x) = m.decimal_of(a) else { return .None }
+    let .Some(y) = m.decimal_of(b) else { return .None }
+    let result = match op {
+        .Add => fitting(x.checked_add(y) catch { std.Overflow { .. } => fail too_large_decimal() })?
+        .Subtract => fitting(x.checked_sub(y) catch { std.Overflow { .. } => fail too_large_decimal() })?
+        .Multiply => multiplied(x, y)?
+        .Divide => divided(x, y)?
+        .Power => raised(x, y)?
+        .Remainder => { if y.is_zero() { fail invalid_operation("division by zero") }; x.checked_rem(y) catch { std.DivByZero { .. } => fail invalid_operation("division by zero") } }
+        .FloorDivide => {
+            if y.is_zero() { let _ = divided(x, y)? }
+            // As in Python, this goes towards zero.
+            x.div_rounded(y, 0, .TowardZero) catch { std.Overflow { .. } => fail too_large_decimal(), std.DivByZero { .. } | decimal.InvalidScale { .. } => fail too_large_decimal() }
+        }
+        _ => return .None
+    }
+    .Some(m.new_decimal(result))
+}
+
+/// How a Decimal compares to another number, if it does.
+fn Machine.decimal_order(m: Machine, a: Value, b: Value) -> Option<Ordering> {
+    if b is .Real { x } {
+        let .Some(d) = m.decimal_of(a) else { return .None }
+        if x.is_nan() { return .None }
+        let own = d.to_f64()
+        if own < x { return .Some(.Less) }
+        if own > x { return .Some(.Greater) }
+        let .Ok(exact) = try real_decimal(x) else { return .Some(.Equal) }
+        return .Some(std.Ord.cmp(d, exact))
+    }
+    if a is .Real { .. } { return match m.decimal_order(b, a) { .Some(.Less) => .Some(.Greater), .Some(.Greater) => .Some(.Less), same => same } }
+    let .Some(x) = m.decimal_of(a) else { return .None }
+    let .Some(y) = m.decimal_of(b) else { return .None }
+    .Some(std.Ord.cmp(x, y))
+}
+
+/// A float as it is and not as it's written: `0.1` is a little more than that.
+fn real_decimal(x: f64) -> decimal.Decimal fails { Trouble } {
+    if !x.is_finite() { fail invalid_operation("a Decimal can't be infinite or NaN here") }
+    if x == 0.0 { return decimal.Decimal.ZERO }
+    if x == x.trunc() && x.abs() < 9.0e18 { return decimal.Decimal.from_i64(x.to_i64()) }
+    let (_, exponent) = rounded(x.abs(), 1)
+    let decimals = std.num.clamp(MOST_DIGITS.to_i64() - 1 - exponent, 0, MOST_DIGITS.to_i64()).to_u64()
+    let d = decimal.Decimal.parse("${if x < 0.0 { "-" } else { "" }}${fixed(x.abs(), decimals)}") catch { std.Overflow { .. } | std.Malformed { .. } => fail too_large_decimal() }
+    // `0.5` has no zeros at its end.
+    d.normalize()
+}
+
+/// `Decimal(…)`
+fn Machine.to_decimal(mut m: Machine, v: Value) -> decimal.Decimal fails { Trouble } {
+    if v is .Unbound { return decimal.Decimal.ZERO }
+    if v is .Real { x } { return real_decimal(x)? }
+    if m.decimal_of(v) is .Some(d) { return d }
+    if !m.is_text(v) { fail wrong("TypeError", "conversion from ${last_part(m.type_name(v))} to Decimal is not supported") }
+    m.spend(m.chars(v).len())?
+    let bad = invalid_operation("${quoted(m.chars(v))} is not a number")
+    let s = std.text.ascii_lower_str(stripped(m.chars(v), .None, true, true)).replace("_", "")
+    let e = s.find("e") ?? s.len()
+    let number = s[0..e].clone()
+    let point = number.find(".") ?? number.len()
+    let decimals = number.len().saturating_sub(point + 1).to_i64()
+    if e < s.len() {
+        let exponent = std.num.parse_i64(s[e + 1..s.len()].clone().replace("+", "")) catch { _ => fail bad }
+        // Rounding to such a number, as in `x.quantize(Decimal("1E+2"))`, would go wrong without a word.
+        if exponent > decimals { fail invalid_operation("Decimals like ${quoted(m.chars(v))} have to be written out here. To round to hundreds, use round(x, -2)") }
+    }
+    if number.ends_with(".") { number = number[0..number.len() - 1].clone() }
+    let sign = if number.starts_with("-") { "-" } else { "" }
+    if number.starts_with("-") || number.starts_with("+") { number = number[1..number.len()].clone() }
+    if number.starts_with(".") { number = "0$number" }
+    if number.is_empty() || !std.text.is_ascii_digit(number.byte(0)) { fail bad }
+    decimal.Decimal.parse("$sign$number${s[e..s.len()]}") catch { std.Malformed { .. } => fail bad, std.Overflow { .. } => fail too_large_decimal() }
+}
+
+/// How `str` shows it. Very small numbers have an exponent.
+fn decimal_text(d: decimal.Decimal) -> str {
+    let sign = if d.is_negative() { "-" } else { "" }
+    let digits = digits_of(d)
+    let scale = d.scale().to_u64()
+    if digits.len() + 6 <= scale {
+        let rest = if digits.len() > 1 { ".${digits[1..digits.len()]}" } else { "" }
+        return "$sign${digits[0..1]}${rest}E-${scale + 1 - digits.len()}"
+    }
+    "$sign${pointed(digits, scale)}"
+}
+
+/// Digits with a point before the last `scale` of them.
+fn pointed(digits: str, scale: u64) -> str {
+    if scale == 0 { return digits.clone() }
+    let all = if digits.len() <= scale { "${zeros(scale + 1 - digits.len())}$digits" } else { digits.clone() }
+    let at = all.len() - scale
+    "${all[0..at]}.${all[at..all.len()]}"
+}
+
+/// A positive number as the formats `e`, `f`, `g` and `%` have it, or as `str` does without one. This is the way that
+/// Python's own version in Python does it.
+fn decimal_digits(d: decimal.Decimal, kind: u8, precision: Option<u64>) -> str {
+    let how: u8 = if kind == 0 || kind == 'n' { 'g' } else { std.text.ascii_lower(kind) }
+    let is_fixed = how == 'f' || how == '%'
+    let digits = digits_of(d)
+    // The number is its digits times ten to the power of `exp`.
+    let exp = 0 - d.scale().to_i64() + if how == '%' { 2 } else { 0 }
+    if precision is .Some(p) {
+        let count = if is_fixed { 0u64 } else if how == 'e' { p + 1 } else { std.num.max(p, 1) }
+        if is_fixed {
+            let places = 0 - p.to_i64()
+            if exp > places { if !d.is_zero() { digits.push(zeros((exp - places).to_u64())) } }
+            else if exp < places {
+                let gone = (places - exp).to_u64()
+                if digits.len() <= gone { digits = "${zeros(gone + 1 - digits.len())}$digits" }
+                digits = cut_digits(digits, digits.len() - gone)
+                let first: u64 = 0
+                while first + 1 < digits.len() && digits.byte(first) == '0' { first += 1 }
+                digits = digits[first..digits.len()].clone()
+            }
+            exp = places
+        } else if digits.len() > count {
+            exp += (digits.len() - count).to_i64()
+            digits = cut_digits(digits, count)
+            // 9.99 becomes 10.0
+            if digits.len() > count { digits = digits[0..count].clone(); exp += 1 }
+        } else if how == 'e' && !d.is_zero() { exp -= (count - digits.len()).to_i64(); digits.push(zeros(count - digits.len())) }
+    }
+    if is_fixed && d.is_zero() && exp > 0 { exp = 0 }
+    let before = exp + digits.len().to_i64()
+    let point = if is_fixed || (how == 'g' && exp <= 0 && before > -6) { before } else if how == 'e' && d.is_zero() && precision is .Some(p) { 1 - p.to_i64() } else { 1 }
+    let out = if point <= 0 { "0" } else if point >= digits.len().to_i64() { "$digits${zeros(point.to_u64() - digits.len())}" } else { digits[0..point.to_u64()].clone() }
+    if point < 0 { out.push(".${zeros((0 - point).to_u64())}$digits") } else if point < digits.len().to_i64() { out.push(".${digits[point.to_u64()..digits.len()]}") }
+    let power = before - point
+    if power != 0 || how == 'e' { out.push("${if kind == 'e' || kind == 'g' { "e" } else { "E" }}${if power < 0 { "-" } else { "+" }}${power.unsigned_abs()}") }
+    out
+}
+
+fn Machine.rounding_of(m: Machine, v: Value) -> decimal.Rounding fails { Trouble } {
+    if v is .Unbound | .Nothing { return .HalfEven }
+    match m.text_arg(v, "rounding")? {
+        "ROUND_HALF_EVEN" => .HalfEven
+        "ROUND_HALF_UP" => .HalfAwayFromZero
+        "ROUND_HALF_DOWN" => .HalfTowardZero
+        "ROUND_UP" => .AwayFromZero
+        "ROUND_DOWN" => .TowardZero
+        "ROUND_CEILING" => .Ceiling
+        "ROUND_FLOOR" => .Floor
+        _ => fail wrong("TypeError", "valid values for rounding are: [ROUND_CEILING, ROUND_FLOOR, ROUND_UP, ROUND_DOWN, ROUND_HALF_UP, ROUND_HALF_DOWN, ROUND_HALF_EVEN]")
+    }
+}
+
+fn rescaled(d: decimal.Decimal, scale: u8, rounding: decimal.Rounding) -> decimal.Decimal fails { Trouble } {
+    let out = d.rescale(scale, rounding) catch { _ => fail invalid_operation("the result has too many digits") }
+    if digits_of(out).len() > MOST_DIGITS { fail invalid_operation("the result has too many digits") }
+    out
+}
+
+/// `round(d)` gives a whole number, and `round(d, 2)` a Decimal.
+fn Machine.rounded_decimal(mut m: Machine, d: decimal.Decimal, digits: Value) -> Value fails { Trouble } {
+    if digits is .Unbound | .Nothing { return whole_decimal(rescaled(d, 0, .HalfEven)?)? }
+    let n = m.whole_arg(digits)?
+    if n >= 0 { return m.new_decimal(rescaled(d, std.num.min(n, 100).to_u8(), .HalfEven)?) }
+    let unit = decimal.Decimal.from_i64(power(10, std.num.min(n.unsigned_abs(), 100).to_i64()) catch { std.Overflow { .. } => return .Whole(0) })
+    let whole = d.div_rounded(unit, 0, .HalfEven) catch { _ => fail too_large_decimal() }
+    m.new_decimal(multiplied(whole, unit)?)
+}
+
+/// A Decimal as a whole number, without its decimals.
+fn whole_decimal(d: decimal.Decimal) -> Value fails { Trouble } { .Whole(d.to_i64_trunc() catch { std.Overflow { .. } => fail overflow() }) }
+
+fn Machine.decimal_method(mut m: Machine, at: u64, name: str, move args: Vec<Value>, move kw: Vec<Named>) -> Value fails { Trouble } {
+    let d = m.decimal_at(at)
+    match name {
+        "quantize" => {
+            let g = m.fitted(name, args, kw, "exp rounding context", 1)?
+            let .Some(like) = m.decimal_of(g[0]) else { fail wrong("TypeError", "conversion from ${last_part(m.type_name(g[0]))} to Decimal is not supported") }
+            let rounding = m.rounding_of(g[1])?
+            m.new_decimal(rescaled(d, like.scale(), rounding)?)
+        }
+        "to_integral_value" | "to_integral" | "to_integral_exact" => {
+            let g = m.fitted(name, args, kw, "rounding context", 0)?
+            let rounding = m.rounding_of(g[0])?
+            m.new_decimal(if d.scale() == 0 { d } else { rescaled(d, 0, rounding)? })
+        }
+        "normalize" => m.new_decimal(d.normalize())
+        "copy_abs" => m.new_decimal(d.abs())
+        "copy_negate" => m.new_decimal(d.neg())
+        "is_zero" => .Truth(d.is_zero())
+        "is_signed" => .Truth(d.is_negative())
+        "is_finite" => .Truth(true)
+        "adjusted" => .Whole(digits_of(d).len().to_i64() - 1 - d.scale().to_i64())
+        "compare" => {
+            let g = m.fitted(name, args, kw, "other", 1)?
+            let .Some(order) = m.decimal_order(.Ref(at), g[0]) else { fail wrong("TypeError", "conversion from ${last_part(m.type_name(g[0]))} to Decimal is not supported") }
+            m.new_decimal(match order { .Less => decimal.Decimal.NEG_ONE, .Equal => decimal.Decimal.ZERO, .Greater => decimal.Decimal.ONE })
+        }
+        _ => .Truth(false)
+    }
+}

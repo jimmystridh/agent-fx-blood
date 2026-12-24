@@ -1,0 +1,235 @@
+namespace agent.code
+
+/// The pattern that a text or a pattern stands for, compiled only once.
+fn Machine.compiled_pattern(mut m: Machine, v: Value, flags: i64) -> Value fails { Trouble } {
+    if m.kind(v) is .Pattern { return v }
+    let source = m.text_arg(v, "first argument")?.clone()
+    m.spend(source.len() / 16 + m.patterns.len() / 4)?
+    let at = m.patterns.find_index({ p => p.flags == flags && p.source == source }) ?? m.patterns.len()
+    if at == m.patterns.len() {
+        if at >= 1000 { fail wrong("RuntimeError", "too many regular expressions") }
+        m.spend(100 + source.len() * 20)?
+        let e = compiled_expression(source, flags)?
+        m.keeps_more(e.steps.len() * 40 + source.len() + e.sets.len() * 100)?
+        m.patterns.push(e)
+    }
+    m.add(Object { kind: .Pattern, n: at.to_i64(), text: source })
+}
+
+/// Goes to the next match in the first `end` bytes of a text. False if there is none.
+fn Machine.next_match(mut m: Machine, pattern: u64, on: Value, end: u64, mut h: Hunt) -> bool fails { Trouble } {
+    m.room(0)?
+    m.spend(4)?
+    h.left = m.limits.steps - m.steps
+    h.room = m.limits.bytes * 2 - m.bytes
+    let found = try m.patterns[pattern].finds(m.chars(on)[0..end], mut h)
+    m.steps = m.limits.steps - h.left
+    match found { .Ok(is_there) => is_there, .Err(t) => fail t }
+}
+
+/// One match, with the text and place in bytes of each group.
+fn Machine.new_match(mut m: Machine, pattern: u64, on: Value, h: Hunt) -> Value {
+    let n = m.patterns[pattern].names.len()
+    let items: Vec<Value> = Vec.with_capacity(n * 3)
+    for i in 0..n {
+        if h.group(i) is .Some((lo, hi)) { items.push(m.text(m.chars(on)[lo..hi].clone())); items.push(.Whole(lo.to_i64())); items.push(.Whole(hi.to_i64())) }
+        else { items.push(.Nothing); items.push(.Whole(-1)); items.push(.Whole(-1)) }
+    }
+    m.add(Object { kind: .Match, n: pattern.to_i64(), items, extra: on })
+}
+
+fn Machine.group_text(mut m: Machine, on: Value, h: Hunt, i: u64) -> Option<Value> { if h.group(i) is .Some((lo, hi)) { .Some(m.text(m.chars(on)[lo..hi].clone())) } else { .None } }
+
+/// What `sub` puts in place of a match: a text with `\1` and `\g<name>` in it.
+fn Machine.expanded(mut m: Machine, pattern: u64, template: str, on: Value, groups: Vec<Option<(u64, u64)>>) -> str fails { Trouble } {
+    m.spend(1 + template.len() / 8)?
+    if !template.contains("\\") { return template.clone() }
+    let out = ""
+    let at: u64 = 0
+    while at < template.len() {
+        let next = template.find_from("\\", at) ?? template.len()
+        out.push(template[at..next])
+        if next + 1 >= template.len() { out.push(template[next..template.len()]); break }
+        let c = template.byte(next + 1)
+        at = next + 2
+        let group: Option<u64> = .None
+        if std.text.is_ascii_digit(c) {
+            let end = at
+            if c != '0' && end < template.len() && std.text.is_ascii_digit(template.byte(end)) { end += 1 }
+            group = .Some(std.num.parse_u64(template[next + 1..end].clone()) ?? 0)
+            at = end
+        } else if c == 'g' && at < template.len() && template.byte(at) == '<' {
+            let end = template.find_from(">", at) catch { std.NotFound {} => fail wrong("re.error", "missing >, unterminated name") }
+            let name = template[at + 1..end].clone()
+            let i: Option<u64> = try std.num.parse_u64(name)
+            group = if i is .Some(n) { .Some(n) } else { m.patterns[pattern].names.find_index({ n => n == name && !name.is_empty() }) }
+            if group is .None { fail wrong("IndexError", "unknown group name ${quoted(name)}") }
+            at = end + 1
+        } else {
+            match c { 'n' => out.push("\n"), 't' => out.push("\t"), 'r' => out.push("\r"), '\\' => out.push("\\"), _ => { if std.text.is_ascii_alpha(c) { fail wrong("re.error", "bad escape \\${std.text.from_scalar(c.to_u32())}") }; at = next + 1; let size = std.text.decode_char(template, at).len; out.push("\\"); out.push(template[at..at + size]); at += size } }
+            continue
+        }
+        if group is .Some(i) {
+            if i >= groups.len() { fail wrong("re.error", "invalid group reference $i") }
+            if groups[i] is .Some((lo, hi)) { out.push(m.chars(on)[lo..hi]) }
+        }
+    }
+    out
+}
+
+/// What a regular expression can do with a text. `args` are the text and then what else the method takes.
+fn Machine.apply(mut m: Machine, name: str, pattern: u64, on: Value, more: Value, most: Value) -> Value fails { Trouble } {
+    let end = m.text_arg(on, "the string to search")?.len()
+    let h = Hunt {}
+    let count: u64 = 0
+    let n = m.patterns[pattern].names.len()
+    match name {
+        "search" | "match" | "fullmatch" | "findall" | "finditer" => {
+            let length = m.heap[m.at(on)].n
+            if !(more is .Unbound | .Nothing) { h.at = m.byte_of(m.at(on), clamped(.Some(m.whole_arg(more)?), 0, 0, length, 0).to_u64()) }
+            if !(most is .Unbound | .Nothing) { end = m.byte_of(m.at(on), clamped(.Some(m.whole_arg(most)?), 0, 0, length, 0).to_u64()) }
+            h.anchor = if name == "match" { .Start } else if name == "fullmatch" { .Whole } else { .Anywhere }
+            if name != "findall" && name != "finditer" { return if m.next_match(pattern, on, end, mut h)? { m.new_match(pattern, on, h) } else { .Nothing } }
+            let all: Vec<Value> = []
+            while m.next_match(pattern, on, end, mut h)? {
+                m.grew(1)?
+                if name == "finditer" { all.push(m.new_match(pattern, on, h)); continue }
+                let texts: Vec<Value> = []
+                for i in (if n == 1 { 0u64 } else { 1 })..n { texts.push(m.group_text(on, h, i) ?? m.text("")) }
+                if texts.len() == 1 { all.push(texts[0]) } else { all.push(m.tuple(texts)) }
+            }
+            let made = m.list(all)
+            if name == "findall" { made } else { m.iterate(made)? }
+        }
+        "sub" | "subn" => {
+            let template = m.text_arg(more, "the replacement")?.clone()
+            let limit = if most is .Unbound { 0i64 } else { m.whole_arg(most)? }
+            let out = ""
+            let from: u64 = 0
+            while limit >= 0 && (limit == 0 || count < limit.to_u64()) && m.next_match(pattern, on, end, mut h)? {
+                let groups: Vec<Option<(u64, u64)>> = []
+                for i in 0..n { groups.push(h.group(i)) }
+                let new = m.expanded(pattern, template, on, groups)?
+                out.push(m.chars(on)[from..h.slots[0]])
+                out.push(new)
+                if out.len() > m.limits.bytes { fail out_of_memory() }
+                from = h.slots[1]
+                count += 1
+            }
+            out.push(m.chars(on)[from..end])
+            m.room(out.len())?
+            let made = m.text(out)
+            if name == "sub" { made } else { m.tuple([made, .Whole(count.to_i64())]) }
+        }
+        _ => {
+            let limit = if more is .Unbound { 0i64 } else { m.whole_arg(more)? }
+            let parts: Vec<Value> = []
+            let from: u64 = 0
+            while limit >= 0 && (limit == 0 || count < limit.to_u64()) && m.next_match(pattern, on, end, mut h)? {
+                m.grew(n)?
+                parts.push(m.text(m.chars(on)[from..h.slots[0]].clone()))
+                for i in 1..n { parts.push(m.group_text(on, h, i) ?? .Nothing) }
+                from = h.slots[1]
+                count += 1
+            }
+            parts.push(m.text(m.chars(on)[from..end].clone()))
+            m.list(parts)
+        }
+    }
+}
+
+fn Machine.pattern_method(mut m: Machine, at: u64, name: str, move args: Vec<Value>, move kw: Vec<Named>) fails { Trouble } {
+    let pattern = m.heap[at].n.to_u64()
+    let v = match name {
+        "sub" | "subn" => {
+            let g = m.fitted(name, args, kw, "repl string count", 2)?
+            if !m.is_text(g[0]) { return m.call_ours("_re_$name", [.Ref(at), g[0], g[1], if g[2] is .Unbound { .Whole(0) } else { g[2] }])? }
+            m.apply(name, pattern, g[1], g[0], g[2])?
+        }
+        "split" => { let g = m.fitted(name, args, kw, "string maxsplit", 1)?; m.apply(name, pattern, g[0], g[1], .Unbound)? }
+        _ => { let g = m.fitted(name, args, kw, "string pos endpos", 1)?; m.apply(name, pattern, g[0], g[1], g[2])? }
+    }
+    m.stack.push(v)
+}
+
+fn Machine.call_re(mut m: Machine, name: str, move args: Vec<Value>, move kw: Vec<Named>) -> Value fails { Trouble } {
+    let own = name[3..name.len()].clone()
+    match own {
+        "compile" => { let g = m.fitted(own, args, kw, "pattern flags", 1)?; m.compiled_pattern(g[0], whole_of(g[1]) ?? 0)? }
+        "escape" => {
+            let g = m.fitted(own, args, kw, "pattern", 1)?
+            m.spend(m.text_arg(g[0], "pattern")?.len())?
+            let out = ""
+            for c in m.chars(g[0]).chars() { if c < 128 && !std.text.is_ascii_alnum(c.to_u8()) && c != 95 && "()[]{}?*+-|^$\\.&~# \t\n\r".contains(std.text.from_scalar(c)) { out.push("\\") }; out.push(std.text.from_scalar(c)) }
+            m.text(out)
+        }
+        "purge" => .Nothing
+        "sub" | "subn" => { let g = m.fitted(own, args, kw, "pattern repl string count flags", 3)?; let p = m.compiled_pattern(g[0], whole_of(g[4]) ?? 0)?; m.apply(own, m.heap[m.at(p)].n.to_u64(), g[2], g[1], g[3])? }
+        "split" => { let g = m.fitted(own, args, kw, "pattern string maxsplit flags", 2)?; let p = m.compiled_pattern(g[0], whole_of(g[3]) ?? 0)?; m.apply(own, m.heap[m.at(p)].n.to_u64(), g[1], g[2], .Unbound)? }
+        _ => { let g = m.fitted(own, args, kw, "pattern string flags", 2)?; let p = m.compiled_pattern(g[0], whole_of(g[2]) ?? 0)?; m.apply(own, m.heap[m.at(p)].n.to_u64(), g[1], .Unbound, .Unbound)? }
+    }
+}
+
+/// Which group a number or name means.
+fn Machine.group_at(m: Machine, at: u64, v: Value) -> u64 fails { Trouble } {
+    let n = m.heap[at].items.len() / 3
+    if m.is_text(v) {
+        let name = m.chars(v).to_owned()
+        return m.patterns[m.heap[at].n.to_u64()].names.find_index({ other => other == name && !name.is_empty() }) ?? fail_no_group()?
+    }
+    let i = whole_of(v) ?? -1
+    if i < 0 || i >= n.to_i64() { fail wrong("IndexError", "no such group") }
+    i.to_u64()
+}
+
+fn fail_no_group() -> u64 fails { Trouble } { fail wrong("IndexError", "no such group") }
+
+fn Machine.group_of(m: Machine, at: u64, v: Value) -> Value fails { Trouble } { m.heap[at].items[m.group_at(at, v)? * 3] }
+
+/// Where a group begins or ends, in characters.
+fn Machine.edge(mut m: Machine, at: u64, group: u64, is_end: bool) -> i64 {
+    let byte = whole_of(m.heap[at].items[group * 3 + if is_end { 2 } else { 1 }]) ?? -1
+    if byte < 0 { return -1 }
+    m.character_at(m.at(m.heap[at].extra), byte.to_u64()).to_i64()
+}
+
+fn Machine.span_text(mut m: Machine, at: u64) -> str { "${m.edge(at, 0, false)}, ${m.edge(at, 0, true)}" }
+
+fn Machine.match_method(mut m: Machine, at: u64, name: str, move args: Vec<Value>) -> Value fails { Trouble } {
+    let n = m.heap[at].items.len() / 3
+    match name {
+        "group" => {
+            if args.is_empty() { return m.heap[at].items[0] }
+            if args.len() == 1 { return m.group_of(at, args[0])? }
+            let all: Vec<Value> = []
+            for v in args { all.push(m.group_of(at, v)?) }
+            m.tuple(all)
+        }
+        "groups" | "groupdict" => {
+            let g = m.fitted(name, args, [], "default", 0)?
+            let otherwise: Value = if g[0] is .Unbound { .Nothing } else { g[0] }
+            let all: Vec<Value> = []
+            for i in 1..n { let v = m.heap[at].items[i * 3]; all.push(if v is .Nothing { otherwise } else { v }) }
+            if name == "groups" { return m.tuple(all) }
+            let made = m.new_dict()
+            let names = m.patterns[m.heap[at].n.to_u64()].names.clone()
+            for i in 1..n { if !names[i].is_empty() { let key = m.text(names[i].clone()); m.put(m.at(made), key, all[i - 1])? } }
+            made
+        }
+        "start" | "end" | "span" => {
+            let g = m.fitted(name, args, [], "group", 0)?
+            let i = if g[0] is .Unbound { 0u64 } else { m.group_at(at, g[0])? }
+            let start = m.edge(at, i, false)
+            let end = m.edge(at, i, true)
+            match name { "start" => .Whole(start), "end" => .Whole(end), _ => m.tuple([.Whole(start), .Whole(end)]) }
+        }
+        _ => {
+            let g = m.fitted(name, args, [], "template", 1)?
+            let groups: Vec<Option<(u64, u64)>> = []
+            for i in 0..n { let lo = whole_of(m.heap[at].items[i * 3 + 1]) ?? -1; let hi = whole_of(m.heap[at].items[i * 3 + 2]) ?? -1; groups.push(if lo < 0 { .None } else { .Some((lo.to_u64(), hi.to_u64())) }) }
+            let template = m.text_arg(g[0], "template")?.clone()
+            let out = m.expanded(m.heap[at].n.to_u64(), template, m.heap[at].extra, groups)?
+            m.text(out)
+        }
+    }
+}

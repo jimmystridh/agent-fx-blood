@@ -1,0 +1,110 @@
+namespace agent.code
+
+struct JsonStyle { indent: str = "", comma: str = ", ", colon: str = ": ", sorts: bool = false, is_ascii: bool = false, shows_others: bool = false, is_for_tools: bool = false }
+
+/// What a tool answered, if it is JSON.
+fn Machine.from_json(mut m: Machine, text: str) -> Option<Value> {
+    let v = std.json.decode_value_bytes(std.bytes.of_str(text), DEEPEST_VALUE) catch { std.json.Bad { .. } => return .None }
+    try m.json_value(v)
+}
+
+fn Machine.json_value(mut m: Machine, v: std.json.Value) -> Value fails { Trouble } {
+    m.spend(1)?
+    match v {
+        .Null => .Nothing
+        .Bool { value } => .Truth(value)
+        .Number { .. } => {
+            let text = v.encode()
+            if !text.contains(".") && !text.contains("e") && !text.contains("E") && v.as_i64() is .Some(n) { return .Whole(n) }
+            // As they are too large for a whole number here, `Decimal` keeps all of their digits.
+            if std.text.is_ascii_digit(text.byte(text.len() - 1)) && !text.contains(".") && !text.contains("e") && !text.contains("E") && text.len() <= MOST_DIGITS {
+                let exact: Option<decimal.Decimal> = try decimal.Decimal.parse(text)
+                if exact is .Some(d) { return m.new_decimal(d) }
+            }
+            .Real(v.as_f64() ?? (if text.starts_with("-") { std.f64.NEG_INFINITY } else { std.f64.INFINITY }))
+        }
+        .Str { value } => m.text(value.clone())
+        .List { items } => {
+            let all: Vec<Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { all.push(m.json_value(items[i])?) }
+            m.list(all)
+        }
+        .Object { keys, values } => {
+            let made = m.new_dict()
+            for i in 0..keys.len() { let key = m.text(keys[i].clone()); let value = m.json_value(values[i])?; m.put(m.at(made), key, value)? }
+            made
+        }
+    }
+}
+
+fn Machine.to_json(mut m: Machine, v: Value, style: JsonStyle) -> str fails { Trouble } {
+    let out = ""
+    m.write_json(mut out, v, style, 0)?
+    out
+}
+
+fn write_json_text(mut out: str, s: str, is_ascii: bool) {
+    let json = std.json.encode(s)
+    if !is_ascii { out.push(json); return }
+    let at: u64 = 0
+    while at < json.len() {
+        let d = std.text.decode_char(json, at)
+        if d.c < 128 { out.push(json[at..at + d.len]) }
+        else if d.c < 0x10000 { out.push("\\u${hex(d.c.to_u64(), 4)}") }
+        else { let c = d.c.to_u64() - 0x10000; out.push("\\u${hex(0xD800 + c / 1024, 4)}\\u${hex(0xDC00 + c % 1024, 4)}") }
+        at += d.len
+    }
+}
+
+fn Machine.write_json(mut m: Machine, mut out: str, v: Value, style: JsonStyle, depth: u64) fails { Trouble } {
+    if depth > DEEPEST_VALUE { fail wrong("ValueError", "Circular reference detected, or nested too deeply") }
+    if out.len() > m.limits.bytes { fail out_of_memory() }
+    m.spend(2)?
+    match v {
+        .Unbound | .Nothing => return out.push("null")
+        .Truth { is_true } => return out.push(if is_true { "true" } else { "false" })
+        .Whole { n } => return out.push("$n")
+        .Real { x } => return out.push(if x.is_nan() { "NaN" } else if x.is_infinite() { if x < 0.0 { "-Infinity" } else { "Infinity" } } else { real_text(x) })
+        _ => {}
+    }
+    let at = m.at(v)
+    let kind = m.kind(v)
+    m.spend(style.indent.len() * (depth + 1) / 8)?
+    let line = if style.indent.is_empty() { "" } else { "\n${char_repeated(style.indent, depth + 1)}" }
+    let last = if style.indent.is_empty() { "" } else { "\n${char_repeated(style.indent, depth)}" }
+    let comma = if style.indent.is_empty() { style.comma.clone() } else { "${style.comma.trim_end()}$line" }
+    if kind is .Text { m.spend(m.heap[at].text.len() / 4)?; return write_json_text(mut out, m.heap[at].text, style.is_ascii) }
+    if kind is .List | .Tuple {
+        let items = m.heap[at].items.clone()
+        if items.is_empty() { return out.push("[]") }
+        out.push("[$line")
+        for i in 0..items.len() { if i > 0 { out.push(comma) }; m.write_json(mut out, items[i], style, depth + 1)? }
+        return out.push("$last]")
+    }
+    if kind is .Dict {
+        let keys = m.keys_at(at)
+        if keys.is_empty() { return out.push("{}") }
+        if style.sorts { keys = m.sorted_by(keys, .None, false)? }
+        out.push("{$line")
+        for i in 0..keys.len() {
+            if i > 0 { out.push(comma) }
+            let name = ""
+            match keys[i] {
+                .Ref { .. } => { if !m.is_text(keys[i]) { fail wrong("TypeError", "keys must be str, int, float, bool or None, not ${m.type_name(keys[i])}") }; name = m.chars(keys[i]).to_owned() }
+                key => m.write_json(mut name, key, style, depth + 1)?
+            }
+            write_json_text(mut out, name, style.is_ascii)
+            out.push(style.colon)
+            let value = m.value_of(at, keys[i])? ?? .Nothing
+            m.write_json(mut out, value, style, depth + 1)?
+        }
+        return out.push("$last}")
+    }
+    // What a program sends to a tool. In Python, `json.dumps` refuses these, and `default` decides.
+    if kind is .Decimal && (style.is_for_tools || m.is_large_whole(at)) { return out.push(m.decimal_at(at).to_str()) }
+    if style.shows_others { let text = ""; m.write(mut text, v, false, 0)?; return write_json_text(mut out, text, style.is_ascii) }
+    fail wrong("TypeError", "Object of type ${last_part(m.type_name(v))} is not JSON serializable")
+}
+
+/// Whether a Decimal is a whole number that a JSON text had, and that is too large for one here.
+fn Machine.is_large_whole(m: Machine, at: u64) -> bool { let d = m.decimal_at(at); d.scale() == 0 && (try d.to_i64_trunc()) is .Err(_) }

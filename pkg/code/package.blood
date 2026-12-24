@@ -1,0 +1,10 @@
+/// Runs short Python programs that a model wrote, without a computer beneath them: they can only
+/// calculate, print and call the tools they are given.
+Package {
+    name: "agent.code"
+    caps: []
+    test_caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "decimal", source: .Blood }
+    ]
+}

@@ -1,0 +1,675 @@
+namespace agent.code
+
+const WORDS: [str; 35] = [
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for",
+    "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
+]
+
+fn is_one_of(words: [str], word: str) -> bool { for w in words { if w == word { return true } }; false }
+
+/// How deep a program may be nested. What reads the tree goes down as far.
+const DEEPEST: u64 = 200
+
+struct Parser { tokens: Vec<Token>, library: Vec<str>, at: u64 = 0, depth: u64 = 0, nodes: Vec<Node> = [] }
+
+/// A program's nodes and the statements at its top.
+struct Parsed { nodes: Vec<Node>, body: Vec<u64> }
+
+fn parsed(source: str, move library: Vec<str>) -> Parsed fails { BadCode } {
+    let p = Parser { tokens: tokens_of(source)?, library }
+    let body: Vec<u64> = []
+    while !(p.kind() is .End) { p.statement(mut body)? }
+    Parsed { nodes: std.mem.take(mut p.nodes), body }
+}
+
+fn Parser.kind(p: Parser) -> TokenKind { p.tokens[p.at].kind }
+fn Parser.line(p: Parser) -> u64 { p.tokens[p.at].line }
+fn Parser.text(p: Parser) -> str { p.tokens[p.at].text.clone() }
+fn Parser.bad(p: Parser, why: str) -> BadCode { BadCode { why: why.clone(), line: p.line() } }
+
+fn Parser.unexpected(p: Parser) -> BadCode {
+    match p.kind() {
+        .End => p.bad("the program ends too early")
+        .Newline => p.bad("invalid syntax at the end of the line")
+        .Indent => p.bad("unexpected indent")
+        .Dedent => p.bad("unexpected end of a block")
+        .Text | .Format => p.bad("invalid syntax at a string")
+        .Name | .Whole | .Real | .Sign => p.bad("invalid syntax at '${p.text()}'")
+    }
+}
+
+fn Parser.is_sign(p: Parser, sign: str) -> bool { p.tokens[p.at].kind is .Sign && p.tokens[p.at].text == sign }
+fn Parser.is_word(p: Parser, word: str) -> bool { p.tokens[p.at].kind is .Name && p.tokens[p.at].text == word }
+fn Parser.next_is(p: Parser, text: str) -> bool { p.at + 1 < p.tokens.len() && !(p.tokens[p.at + 1].kind is .Text) && p.tokens[p.at + 1].text == text }
+
+fn Parser.take_sign(mut p: Parser, sign: str) -> bool { if p.is_sign(sign) { p.at += 1; return true }; false }
+fn Parser.take_word(mut p: Parser, word: str) -> bool { if p.is_word(word) { p.at += 1; return true }; false }
+
+fn Parser.expect(mut p: Parser, sign: str) fails { BadCode } {
+    if p.take_sign(sign) { return }
+    if sign == ":" && (p.kind() is .Newline) { fail p.bad("expected ':'") }
+    if p.kind() is .End { fail p.unexpected() }
+    fail p.bad("invalid syntax: expected '$sign'${if p.text().is_empty() { "" } else { " before '${p.text()}'" }}")
+}
+
+fn Parser.name(mut p: Parser) -> str fails { BadCode } {
+    if !(p.kind() is .Name) || is_one_of(WORDS, p.text()) { fail p.unexpected() }
+    let name = p.text()
+    p.at += 1
+    name
+}
+
+fn Parser.add(mut p: Parser, line: u64, what: What) -> u64 fails { BadCode } {
+    let depth: u64 = 0
+    for c in what.children() { depth = std.num.max(depth, p.nodes[c].depth + 1) }
+    if depth > DEEPEST { fail BadCode { why: "the program is nested too deeply", line } }
+    p.nodes.push(Node { line, depth, what: what.clone() })
+    p.nodes.len() - 1
+}
+
+fn Parser.deeper(mut p: Parser) fails { BadCode } {
+    p.depth += 1
+    if p.depth > DEEPEST { fail p.bad("the program is nested too deeply") }
+}
+
+// ---- Expressions
+
+/// `a, b, *c`, which is a tuple if there is a comma.
+fn Parser.several(mut p: Parser) -> u64 fails { BadCode } {
+    let line = p.line()
+    let first = p.item()?
+    if !p.is_sign(",") { return first }
+    let items: Vec<u64> = [first]
+    while p.take_sign(",") { if p.ends_items() { break }; items.push(p.item()?) }
+    p.add(line, .Group { kind: .Tuple, items })?
+}
+
+fn Parser.ends_items(p: Parser) -> bool {
+    match p.kind() {
+        .Newline | .End => true
+        .Sign => p.is_sign(")") || p.is_sign("]") || p.is_sign("}") || p.is_sign("=") || p.is_sign(":") || p.is_sign(";")
+        .Name => p.is_word("in")
+        _ => false
+    }
+}
+
+fn Parser.item(mut p: Parser) -> u64 fails { BadCode } {
+    let line = p.line()
+    if p.take_sign("*") { let x = p.level(5)?; return p.add(line, .Star { x })? }
+    p.named()?
+}
+
+fn Parser.named(mut p: Parser) -> u64 fails { BadCode } {
+    if p.kind() is .Name && p.next_is(":=") {
+        let line = p.line()
+        let name = p.name()?
+        p.at += 1
+        let x = p.expression()?
+        return p.add(line, .Walrus { name, x })?
+    }
+    p.expression()?
+}
+
+fn Parser.expression(mut p: Parser) -> u64 fails { BadCode } {
+    p.deeper()?
+    let line = p.line()
+    let x = if p.is_word("lambda") { p.lambda()? } else if p.is_word("yield") { p.yielded()? } else { p.level(1)? }
+    if p.is_word("if") {
+        p.at += 1
+        let cond = p.level(1)?
+        if !p.take_word("else") { fail p.bad("expected 'else' after 'if' expression") }
+        let no = p.expression()?
+        x = p.add(line, .IfElse { cond, yes: x, no })?
+    }
+    p.depth -= 1
+    x
+}
+
+fn Parser.lambda(mut p: Parser) -> u64 fails { BadCode } {
+    let line = p.line()
+    p.at += 1
+    let params = p.params(":")?
+    let x = p.expression()?
+    p.add(line, .Lambda { function: Function { name: "<lambda>", params, body: [x], is_lambda: true } })?
+}
+
+fn Parser.yielded(mut p: Parser) -> u64 fails { BadCode } {
+    let line = p.line()
+    p.at += 1
+    if p.take_word("from") { let x = p.expression()?; return p.add(line, .YieldFrom { x })? }
+    let x: Option<u64> = if p.ends_items() { .None } else { .Some(p.several()?) }
+    p.add(line, .Yield { x })?
+}
+
+/// How tightly the operator that comes next binds. 0 if there is none.
+fn Parser.binding(p: Parser) -> u64 {
+    let t = p.text()
+    match p.kind() {
+        .Name => match t { "or" => 1, "and" => 2, "in" | "is" => 4, "not" => if p.next_is("in") { 4 } else { 0 }, _ => 0 }
+        .Sign => match t {
+            "<" | ">" | "<=" | ">=" | "==" | "!=" => 4
+            "|" => 5
+            "^" => 6
+            "&" => 7
+            "<<" | ">>" => 8
+            "+" | "-" => 9
+            "*" | "/" | "//" | "%" | "@" => 10
+            _ => 0
+        }
+        _ => 0
+    }
+}
+
+/// An expression of operators that bind at least as tightly as `least`.
+fn Parser.level(mut p: Parser, least: u64) -> u64 fails { BadCode } {
+    p.deeper()?
+    let line = p.line()
+    let left = if least <= 3 && p.take_word("not") { let x = p.level(3)?; p.add(line, .Unary { sign: "not", x })? } else { p.unary()? }
+    loop {
+        let binding = p.binding()
+        if binding == 0 || binding < least { break }
+        if binding == 4 {
+            let rest: Vec<Step> = []
+            while p.binding() == 4 { let sign = p.comparison(); rest.push(Step { sign, x: p.level(5)? }) }
+            left = p.add(line, .Compare { first: left, rest })?
+            continue
+        }
+        let sign = p.text()
+        p.at += 1
+        let right = p.level(binding + 1)?
+        left = if binding <= 2 { p.add(line, .Either { is_and: binding == 2, left, right })? } else { p.add(line, .Binary { sign, left, right })? }
+    }
+    p.depth -= 1
+    left
+}
+
+fn Parser.comparison(mut p: Parser) -> str {
+    let sign = p.text()
+    p.at += 1
+    if sign == "not" { p.at += 1; return "not in" }
+    if sign == "is" && p.take_word("not") { return "is not" }
+    sign
+}
+
+fn Parser.unary(mut p: Parser) -> u64 fails { BadCode } {
+    let line = p.line()
+    if p.is_sign("-") || p.is_sign("+") || p.is_sign("~") {
+        p.deeper()?
+        let sign = p.text()
+        p.at += 1
+        let x = p.unary()?
+        p.depth -= 1
+        return p.add(line, .Unary { sign, x })?
+    }
+    let base = if p.take_word("await") { let x = p.primary()?; p.add(line, .Await { x })? } else { p.primary()? }
+    if p.take_sign("**") {
+        p.deeper()?
+        let right = p.unary()?
+        p.depth -= 1
+        return p.add(line, .Binary { sign: "**", left: base, right })?
+    }
+    base
+}
+
+fn Parser.primary(mut p: Parser) -> u64 fails { BadCode } {
+    let x = p.atom()?
+    loop {
+        let line = p.line()
+        if p.take_sign(".") { let name = p.name()?; x = p.add(line, .Attribute { x, name })?; continue }
+        if p.take_sign("(") { let args = p.args()?; x = p.add(line, .Call { f: x, args })?; continue }
+        if p.take_sign("[") { let index = p.index()?; p.expect("]")?; x = p.add(line, .Subscript { x, index })?; continue }
+        return x
+    }
+}
+
+fn Parser.args(mut p: Parser) -> Vec<Arg> fails { BadCode } {
+    let args: Vec<Arg> = []
+    while !p.take_sign(")") {
+        let line = p.line()
+        if p.take_sign("**") { args.push(Arg { kind: .Stars, x: p.expression()? }) }
+        else if p.take_sign("*") { args.push(Arg { kind: .Star, x: p.expression()? }) }
+        else if p.kind() is .Name && p.next_is("=") {
+            let name = p.name()?
+            p.at += 1
+            if args.any({ a => a.kind is .Named && a.name == name }) { fail p.bad("keyword argument repeated: $name") }
+            args.push(Arg { kind: .Named, name, x: p.expression()? })
+        } else {
+            let x = p.named()?
+            if p.is_clause() { x = p.each(line, .Generator, x, .None)? }
+            else if args.any({ a => a.kind is .Named || a.kind is .Stars }) { fail p.bad("positional argument follows keyword argument") }
+            args.push(Arg { kind: .Plain, x })
+        }
+        if !p.is_sign(")") { p.expect(",")? }
+    }
+    args
+}
+
+fn Parser.index(mut p: Parser) -> u64 fails { BadCode } {
+    let line = p.line()
+    let first = p.one_index()?
+    if !p.is_sign(",") { return first }
+    let items: Vec<u64> = [first]
+    while p.take_sign(",") { if p.is_sign("]") { break }; items.push(p.one_index()?) }
+    p.add(line, .Group { kind: .Tuple, items })?
+}
+
+fn Parser.one_index(mut p: Parser) -> u64 fails { BadCode } {
+    let line = p.line()
+    let from: Option<u64> = if p.is_sign(":") { .None } else { .Some(p.item()?) }
+    if !p.take_sign(":") { return from ?? 0 }
+    let to: Option<u64> = if p.is_sign(":") || p.is_sign("]") || p.is_sign(",") { .None } else { .Some(p.expression()?) }
+    let step: Option<u64> = if p.take_sign(":") && !p.is_sign("]") && !p.is_sign(",") { .Some(p.expression()?) } else { .None }
+    p.add(line, .Slice { from, to, step })?
+}
+
+fn Parser.is_clause(p: Parser) -> bool { p.is_word("for") || (p.is_word("async") && p.next_is("for")) }
+
+/// The rest of a comprehension, after what it makes of each.
+fn Parser.each(mut p: Parser, line: u64, kind: GroupKind, item: u64, value: Option<u64>) -> u64 fails { BadCode } {
+    let clauses: Vec<Clause> = []
+    while p.is_clause() {
+        let _ = p.take_word("async")
+        p.at += 1
+        let target = p.target()?
+        if !p.take_word("in") { fail p.unexpected() }
+        let source = p.level(1)?
+        let conds: Vec<u64> = []
+        while p.take_word("if") { conds.push(p.condition()?) }
+        clauses.push(Clause { target, source, conds })
+    }
+    p.add(line, .Each { kind, item, value, clauses })?
+}
+
+fn Parser.condition(mut p: Parser) -> u64 fails { BadCode } { if p.kind() is .Name && p.next_is(":=") { p.named()? } else { p.level(1)? } }
+
+/// What a `for` assigns to.
+fn Parser.target(mut p: Parser) -> u64 fails { BadCode } {
+    let line = p.line()
+    let one = p.one_target()?
+    if !p.is_sign(",") { return one }
+    let items: Vec<u64> = [one]
+    while p.take_sign(",") { if p.is_word("in") { break }; items.push(p.one_target()?) }
+    p.add(line, .Group { kind: .Tuple, items })?
+}
+
+fn Parser.one_target(mut p: Parser) -> u64 fails { BadCode } {
+    let line = p.line()
+    if p.take_sign("*") { let x = p.primary()?; return p.add(line, .Star { x })? }
+    p.primary()?
+}
+
+fn Parser.atom(mut p: Parser) -> u64 fails { BadCode } {
+    let line = p.line()
+    let text = p.text()
+    match p.kind() {
+        .Whole => { p.at += 1; p.add(line, .Whole { n: std.num.parse_i64(text) ?? 0 })? }
+        .Real => { p.at += 1; p.add(line, .Real { x: std.num.parse_f64(text) ?? 0.0 })? }
+        .Text | .Format => p.strings()?
+        .Name => {
+            match text {
+                "None" => { p.at += 1; p.add(line, .Nothing)? }
+                "True" | "False" => { p.at += 1; p.add(line, .Truth { is_true: text == "True" })? }
+                _ => { let name = p.name()?; p.add(line, .Name { name })? }
+            }
+        }
+        .Sign => {
+            p.at += 1
+            match text {
+                "(" => p.parenthesised(line)?
+                "[" => {
+                    if p.take_sign("]") { return p.add(line, .Group { kind: .List, items: [] })? }
+                    let first = p.item()?
+                    if p.is_clause() { let x = p.each(line, .List, first, .None)?; p.expect("]")?; return x }
+                    let items: Vec<u64> = [first]
+                    while p.take_sign(",") { if p.is_sign("]") { break }; items.push(p.item()?) }
+                    p.expect("]")?
+                    p.add(line, .Group { kind: .List, items })?
+                }
+                "{" => p.braces(line)?
+                "..." => p.add(line, .Nothing)?
+                _ => { p.at -= 1; fail p.unexpected() }
+            }
+        }
+        _ => fail p.unexpected()
+    }
+}
+
+fn Parser.parenthesised(mut p: Parser, line: u64) -> u64 fails { BadCode } {
+    if p.take_sign(")") { return p.add(line, .Group { kind: .Tuple, items: [] })? }
+    let first = p.item()?
+    if p.is_clause() { let x = p.each(line, .Generator, first, .None)?; p.expect(")")?; return x }
+    if !p.is_sign(",") { p.expect(")")?; return first }
+    let items: Vec<u64> = [first]
+    while p.take_sign(",") { if p.is_sign(")") { break }; items.push(p.item()?) }
+    p.expect(")")?
+    p.add(line, .Group { kind: .Tuple, items })?
+}
+
+fn Parser.braces(mut p: Parser, line: u64) -> u64 fails { BadCode } {
+    if p.take_sign("}") { return p.add(line, .Dict { pairs: [] })? }
+    let pairs: Vec<Pair> = []
+    let items: Vec<u64> = []
+    loop {
+        if p.take_sign("**") { pairs.push(Pair { key: .None, value: p.level(5)? }) }
+        else {
+            let item = p.item()?
+            if p.take_sign(":") {
+                let value = p.expression()?
+                if p.is_clause() && pairs.is_empty() && items.is_empty() { let x = p.each(line, .Dict, item, .Some(value))?; p.expect("}")?; return x }
+                pairs.push(Pair { key: .Some(item), value })
+            } else {
+                if p.is_clause() && pairs.is_empty() && items.is_empty() { let x = p.each(line, .Set, item, .None)?; p.expect("}")?; return x }
+                items.push(item)
+            }
+        }
+        if !pairs.is_empty() && !items.is_empty() { fail p.bad("':' expected after dictionary key") }
+        if !p.take_sign(",") || p.is_sign("}") { break }
+    }
+    p.expect("}")?
+    if pairs.is_empty() { p.add(line, .Group { kind: .Set, items })? } else { p.add(line, .Dict { pairs })? }
+}
+
+/// Strings next to each other are one.
+fn Parser.strings(mut p: Parser) -> u64 fails { BadCode } {
+    let line = p.line()
+    let plain = ""
+    let pieces: Vec<Shown> = []
+    let is_format = false
+    while p.kind() is .Text | .Format {
+        if p.kind() is .Text { plain.push(p.text()) }
+        else {
+            is_format = true
+            if !plain.is_empty() { pieces.push(Shown { text: std.mem.take(mut plain) }) }
+            let own = p.tokens[p.at].pieces.clone()
+            pieces.append_move(move p.shown(own, p.line())?)
+        }
+        p.at += 1
+    }
+    if !is_format { return p.add(line, .Text { text: plain })? }
+    if !plain.is_empty() { pieces.push(Shown { text: plain }) }
+    p.add(line, .Joined { pieces })?
+}
+
+fn Parser.shown(mut p: Parser, pieces: Vec<Piece>, line: u64) -> Vec<Shown> fails { BadCode } {
+    let all: Vec<Shown> = []
+    for piece in pieces {
+        if !piece.is_expression { all.push(Shown { text: piece.text.clone() }); continue }
+        // The expression is read as a program of its own, and its nodes are added to this one's.
+        let inner = tokens_of("(${piece.text}\n)") catch { BadCode { why, .. } => fail BadCode { why: "f-string: $why", line } }
+        for t in mut inner { t.line = line }
+        let outer = std.mem.replace(mut p.tokens, move inner)
+        let at = p.at
+        p.at = 0
+        let x = p.several()?
+        if !(p.kind() is .Newline) { fail BadCode { why: "f-string: invalid syntax", line } }
+        p.tokens = move outer
+        p.at = at
+        all.push(Shown { x: .Some(x), conversion: piece.conversion.clone(), format: p.shown(piece.format, line)? })
+    }
+    all
+}
+
+// ---- Statements
+
+fn Parser.block(mut p: Parser) -> Vec<u64> fails { BadCode } {
+    p.expect(":")?
+    let body: Vec<u64> = []
+    if !(p.kind() is .Newline) { p.simple(mut body)?; return body }
+    p.at += 1
+    if !(p.kind() is .Indent) { fail p.bad("expected an indented block") }
+    p.at += 1
+    p.deeper()?
+    while !(p.kind() is .Dedent | .End) { p.statement(mut body)? }
+    p.depth -= 1
+    if p.kind() is .Dedent { p.at += 1 }
+    body
+}
+
+/// Whether the line ends with a colon.
+fn Parser.begins_block(p: Parser) -> bool {
+    let at = p.at
+    while at + 1 < p.tokens.len() && !(p.tokens[at + 1].kind is .Newline | .End) { at += 1 }
+    p.tokens[at].kind is .Sign && p.tokens[at].text == ":"
+}
+
+fn Parser.statement(mut p: Parser, mut into: Vec<u64>) fails { BadCode } {
+    let line = p.line()
+    if p.kind() is .Newline { p.at += 1; return }
+    if p.is_sign("@") { let x = p.decorated()?; into.push(x); return }
+    if p.kind() is .Name {
+        let is_async = p.is_word("async")
+        if is_async { p.at += 1 }
+        let word = p.text()
+        if is_async && word != "def" && word != "for" && word != "with" { fail p.unexpected() }
+        if word == "match" && p.begins_block() { fail p.bad("'match' isn't supported here. Use if and elif instead") }
+        match word {
+            "if" => { let x = p.when(line)?; into.push(x); return }
+            "while" => {
+                p.at += 1
+                let cond = p.named()?
+                let body = p.block()?
+                let otherwise = p.otherwise()?
+                let x = p.add(line, .While { cond, body, otherwise })?
+                into.push(x)
+                return
+            }
+            "for" => {
+                p.at += 1
+                let target = p.target()?
+                if !p.take_word("in") { fail p.unexpected() }
+                let source = p.several()?
+                let body = p.block()?
+                let otherwise = p.otherwise()?
+                let x = p.add(line, .For { target, source, body, otherwise })?
+                into.push(x)
+                return
+            }
+            "def" => { let x = p.definition(line, is_async, [])?; into.push(x); return }
+            "try" => { let x = p.trying(line)?; into.push(x); return }
+            "with" => { let x = p.with(line)?; into.push(x); return }
+            "class" => fail p.bad("classes aren't supported here. Use functions and dicts instead")
+            _ => {}
+        }
+    }
+    p.simple(mut into)?
+}
+
+fn Parser.otherwise(mut p: Parser) -> Vec<u64> fails { BadCode } { if p.take_word("else") { p.block()? } else { [] } }
+
+fn Parser.when(mut p: Parser, line: u64) -> u64 fails { BadCode } {
+    let branches: Vec<Branch> = []
+    while p.take_word(if branches.is_empty() { "if" } else { "elif" }) {
+        let cond = p.named()?
+        branches.push(Branch { cond, body: p.block()? })
+    }
+    let otherwise = p.otherwise()?
+    p.add(line, .If { branches, otherwise })?
+}
+
+fn Parser.decorated(mut p: Parser) -> u64 fails { BadCode } {
+    let line = p.line()
+    let decorators: Vec<u64> = []
+    while p.take_sign("@") {
+        decorators.push(p.named()?)
+        if !(p.kind() is .Newline) { fail p.unexpected() }
+        p.at += 1
+    }
+    let is_async = p.take_word("async")
+    if p.is_word("class") { fail p.bad("classes aren't supported here. Use functions and dicts instead") }
+    if !p.is_word("def") { fail p.unexpected() }
+    p.definition(line, is_async, decorators)?
+}
+
+fn Parser.definition(mut p: Parser, line: u64, is_async: bool, decorators: Vec<u64>) -> u64 fails { BadCode } {
+    p.at += 1
+    let name = p.name()?
+    p.expect("(")?
+    let params = p.params(")")?
+    if p.take_sign("->") { let _ = p.expression()? }
+    let body = p.block()?
+    p.add(line, .Def { function: Function { name, params, body, is_async }, decorators: decorators.clone() })?
+}
+
+fn Parser.params(mut p: Parser, end: str) -> Vec<Param> fails { BadCode } {
+    let params: Vec<Param> = []
+    let kind: ArgKind = .Plain
+    while !p.take_sign(end) {
+        if p.take_sign("/") { if !p.is_sign(end) { p.expect(",")? }; continue }
+        if p.take_sign("**") { params.push(Param { kind: .Stars, name: p.param_name(end, params)? }) }
+        else if p.take_sign("*") {
+            if kind is .Named { fail p.bad("* argument may appear only once") }
+            kind = .Named
+            if !p.is_sign(",") { params.push(Param { kind: .Star, name: p.param_name(end, params)? }) }
+        } else {
+            let name = p.param_name(end, params)?
+            let default: Option<u64> = if p.take_sign("=") { .Some(p.expression()?) } else { .None }
+            if default is .None && kind is .Plain && params.any({ q => q.default is .Some(_) }) { fail p.bad("parameter without a default follows parameter with a default") }
+            params.push(Param { kind, name, default })
+        }
+        if !p.is_sign(end) { p.expect(",")? }
+    }
+    params
+}
+
+fn Parser.param_name(mut p: Parser, end: str, params: Vec<Param>) -> str fails { BadCode } {
+    let name = p.name()?
+    if params.any({ q => q.name == name }) { fail p.bad("duplicate argument '$name' in function definition") }
+    if params.any({ q => q.kind is .Stars }) { fail p.bad("arguments cannot follow var-keyword argument") }
+    if end == ")" && p.take_sign(":") { let _ = p.expression()? }
+    name
+}
+
+fn Parser.trying(mut p: Parser, line: u64) -> u64 fails { BadCode } {
+    p.at += 1
+    let body = p.block()?
+    let handlers: Vec<Handler> = []
+    while p.is_word("except") {
+        let at = p.line()
+        p.at += 1
+        if p.is_sign("*") { fail p.bad("exception groups aren't supported here") }
+        let kind: Option<u64> = if p.is_sign(":") { .None } else { .Some(p.several()?) }
+        let name = if p.take_word("as") { p.name()? } else { "" }
+        handlers.push(Handler { kind, name, body: p.block()?, line: at })
+    }
+    let otherwise = if handlers.is_empty() { [] } else { p.otherwise()? }
+    let last = if p.take_word("finally") { p.block()? } else { [] }
+    if handlers.is_empty() && last.is_empty() { fail p.bad("expected 'except' or 'finally' block") }
+    p.add(line, .Try { body, handlers, otherwise, last })?
+}
+
+fn Parser.with(mut p: Parser, line: u64) -> u64 fails { BadCode } {
+    p.at += 1
+    let entered: Vec<Entered> = []
+    loop {
+        let x = p.expression()?
+        entered.push(Entered { x, target: if p.take_word("as") { .Some(p.one_target()?) } else { .None } })
+        if !p.take_sign(",") { break }
+    }
+    let body = p.block()?
+    p.add(line, .With { entered, body })?
+}
+
+fn Parser.simple(mut p: Parser, mut into: Vec<u64>) fails { BadCode } {
+    loop {
+        let x = p.one_simple()?
+        into.push(x)
+        if p.take_sign(";") { if p.kind() is .Newline | .End { break }; continue }
+        break
+    }
+    if p.kind() is .End { return }
+    if !(p.kind() is .Newline) { fail p.unexpected() }
+    p.at += 1
+}
+
+const CHANGES: [str; 13] = ["+=", "-=", "*=", "/=", "//=", "%=", "**=", "&=", "|=", "^=", ">>=", "<<=", "@="]
+
+fn Parser.one_simple(mut p: Parser) -> u64 fails { BadCode } {
+    let line = p.line()
+    let word = if p.kind() is .Name { p.text() } else { "" }
+    if is_one_of(WORDS, word) { p.at += 1 }
+    match word {
+        "pass" => return p.add(line, .Pass)?
+        "break" => return p.add(line, .Break)?
+        "continue" => return p.add(line, .Continue)?
+        "return" => {
+            let x: Option<u64> = if p.kind() is .Newline | .End || p.is_sign(";") { .None } else { .Some(p.several()?) }
+            return p.add(line, .Return { x })?
+        }
+        "raise" => {
+            let x: Option<u64> = if p.kind() is .Newline | .End || p.is_sign(";") { .None } else { .Some(p.expression()?) }
+            let cause: Option<u64> = if p.take_word("from") { .Some(p.expression()?) } else { .None }
+            return p.add(line, .Raise { x, cause })?
+        }
+        "global" | "nonlocal" => {
+            let names: Vec<str> = [p.name()?]
+            while p.take_sign(",") { names.push(p.name()?) }
+            return if word == "global" { p.add(line, .Global { names })? } else { p.add(line, .Nonlocal { names })? }
+        }
+        "del" => {
+            let x = p.target()?
+            let targets: Vec<u64> = if p.nodes[x].what is .Group { items, .. } { items.clone() } else { [x] }
+            return p.add(line, .Delete { targets })?
+        }
+        "assert" => {
+            let cond = p.expression()?
+            let message: Option<u64> = if p.take_sign(",") { .Some(p.expression()?) } else { .None }
+            return p.add(line, .Assert { cond, message })?
+        }
+        "import" => {
+            let modules: Vec<Alias> = []
+            loop {
+                let name = p.dotted()?
+                let called = if p.take_word("as") { p.name()? } else { "" }
+                modules.push(Alias { name, called })
+                if !p.take_sign(",") { break }
+            }
+            return p.add(line, .Import { modules })?
+        }
+        "from" => return p.import_from(line)?
+        "yield" | "lambda" | "not" | "await" | "None" | "True" | "False" => p.at -= 1
+        "" => {}
+        _ => if is_one_of(WORDS, word) { p.at -= 1; fail p.unexpected() }
+    }
+    let first = p.several()?
+    if p.take_sign(":") {
+        // An annotation says nothing that matters when it runs.
+        let _ = p.expression()?
+        if !p.take_sign("=") { return p.add(line, .Pass)? }
+        let x = p.several()?
+        return p.add(line, .Assign { targets: [first], x })?
+    }
+    if p.kind() is .Sign && is_one_of(CHANGES, p.text()) {
+        let sign = p.text()
+        p.at += 1
+        let x = p.several()?
+        return p.add(line, .Change { target: first, sign: sign[0..sign.len() - 1].clone(), x })?
+    }
+    let targets: Vec<u64> = []
+    while p.take_sign("=") { targets.push(first); first = p.several()? }
+    if targets.is_empty() { p.add(line, .Do { x: first })? } else { p.add(line, .Assign { targets, x: first })? }
+}
+
+fn Parser.dotted(mut p: Parser) -> str fails { BadCode } {
+    let name = p.name()?
+    while p.take_sign(".") { name.push("."); name.push(p.name()?) }
+    name
+}
+
+fn Parser.import_from(mut p: Parser, line: u64) -> u64 fails { BadCode } {
+    let module = p.dotted()?
+    if !p.take_word("import") { fail p.unexpected() }
+    if p.take_sign("*") {
+        let all: Vec<Alias> = []
+        for own in p.library { if own.starts_with("$module.") && !own[module.len() + 1..own.len()].contains(".") && own.byte(module.len() + 1) != '_' { all.push(Alias { name: own[module.len() + 1..own.len()].clone(), called: "" }) } }
+        return p.add(line, .ImportFrom { module, names: all })?
+    }
+    let is_grouped = p.take_sign("(")
+    let names: Vec<Alias> = []
+    loop {
+        let name = p.name()?
+        names.push(Alias { name, called: if p.take_word("as") { p.name()? } else { "" } })
+        if !p.take_sign(",") || (is_grouped && p.is_sign(")")) { break }
+    }
+    if is_grouped { p.expect(")")? }
+    p.add(line, .ImportFrom { module, names })?
+}

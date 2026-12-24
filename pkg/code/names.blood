@@ -1,0 +1,61 @@
+namespace agent.code
+
+/// Everything of Python's own that is written in Blood here. A type is the function that makes one.
+/// The exceptions come last.
+const NATIVES: [str; 222] = [
+    "print", "len", "str", "int", "float", "bool", "list", "tuple",
+    "dict", "set", "frozenset", "range", "slice", "object", "type", "abs",
+    "round", "divmod", "pow", "sum", "min", "max", "sorted", "reversed",
+    "enumerate", "zip", "map", "filter", "any", "all", "iter", "next",
+    "isinstance", "issubclass", "callable", "repr", "chr", "ord", "hex", "oct",
+    "bin", "format", "hash", "id", "getattr", "hasattr", "exit", "quit",
+    "dict.fromkeys", "str.maketrans", "math.sqrt", "math.floor", "math.ceil", "math.trunc", "math.fabs", "math.pow",
+    "math.exp", "math.log", "math.log2", "math.log10", "math.log1p", "math.expm1", "math.sin", "math.cos",
+    "math.tan", "math.asin", "math.acos", "math.atan", "math.atan2", "math.sinh", "math.cosh", "math.tanh",
+    "math.hypot", "math.degrees", "math.radians", "math.gcd", "math.lcm", "math.factorial", "math.comb", "math.perm",
+    "math.isnan", "math.isinf", "math.isfinite", "math.isclose", "math.copysign", "math.fsum", "math.prod", "math.fmod",
+    "math.modf", "math.isqrt", "math.dist", "math.cbrt", "json.dumps", "json.loads", "re.compile", "re.search",
+    "re.match", "re.fullmatch", "re.findall", "re.finditer", "re.sub", "re.subn", "re.split", "re.escape",
+    "re.purge", "statistics.mean", "statistics.fmean", "statistics.median", "statistics.median_low", "statistics.median_high", "statistics.mode", "statistics.multimode",
+    "statistics.stdev", "statistics.pstdev", "statistics.variance", "statistics.pvariance", "collections.Counter", "collections.defaultdict", "collections.OrderedDict", "collections.deque",
+    "copy.copy", "copy.deepcopy", "asyncio.gather", "asyncio.create_task", "asyncio.ensure_future", "asyncio.wait_for", "asyncio.shield", "asyncio.sleep",
+    "asyncio.Semaphore", "asyncio.BoundedSemaphore", "asyncio.Lock", "asyncio.TaskGroup", "asyncio.timeout", "asyncio.iscoroutine", "contextlib.suppress", "contextlib.nullcontext",
+    "time.time", "time.perf_counter", "time.monotonic", "time.process_time", "time.sleep", "time.time_ns", "random._next", "datetime.date",
+    "datetime.datetime", "datetime.time", "datetime.timedelta", "datetime.timezone", "datetime.date.today", "datetime.datetime.today", "datetime.datetime.utcnow", "datetime.datetime.now",
+    "datetime.date.fromisoformat", "datetime.datetime.fromisoformat", "datetime.time.fromisoformat", "datetime.datetime.strptime", "datetime.datetime.fromtimestamp", "datetime.datetime.utcfromtimestamp", "datetime.date.fromtimestamp", "datetime.date.fromordinal",
+    "datetime.datetime.combine", "_sort_by", "_least", "_begin", "_returned", "_prime", "_interrupt", "call_tool", "NoneType", "function", "generator",
+    "module", "re.Pattern", "re.Match", "decimal.Decimal", "BaseException", "Exception", "ArithmeticError", "ZeroDivisionError", "OverflowError",
+    "FloatingPointError", "AssertionError", "AttributeError", "BufferError", "EOFError", "ImportError", "ModuleNotFoundError", "LookupError",
+    "IndexError", "KeyError", "MemoryError", "NameError", "UnboundLocalError", "OSError", "FileNotFoundError", "FileExistsError",
+    "PermissionError", "ConnectionError", "TimeoutError", "RuntimeError", "NotImplementedError", "RecursionError", "StopIteration", "StopAsyncIteration",
+    "SyntaxError", "TypeError", "ValueError", "UnicodeError", "UnicodeDecodeError", "UnicodeEncodeError", "Warning", "UserWarning",
+    "KeyboardInterrupt", "SystemExit", "GeneratorExit", "ToolError", "json.JSONDecodeError", "re.error", "statistics.StatisticsError", "asyncio.CancelledError",
+    "decimal.InvalidOperation", "decimal.DivisionByZero",
+]
+
+const FIRST_EXCEPTION: u64 = 175
+
+/// What each exception is a kind of.
+const PARENTS: [str; 47] = [
+    "", "BaseException", "Exception", "ArithmeticError", "ArithmeticError", "ArithmeticError", "Exception", "Exception",
+    "Exception", "Exception", "Exception", "ImportError", "Exception", "LookupError", "LookupError", "Exception",
+    "Exception", "NameError", "Exception", "OSError", "OSError", "OSError", "OSError", "OSError",
+    "Exception", "RuntimeError", "RuntimeError", "Exception", "Exception", "Exception", "Exception", "Exception",
+    "ValueError", "UnicodeError", "UnicodeError", "Exception", "Warning", "BaseException", "BaseException", "BaseException",
+    "RuntimeError", "ValueError", "Exception", "ValueError", "BaseException", "ArithmeticError", "ZeroDivisionError",
+]
+
+const MODULES: [str; 24] = [
+    "math", "json", "re", "statistics", "collections", "itertools", "functools", "asyncio",
+    "string", "operator", "time", "datetime", "random", "copy", "bisect", "heapq",
+    "calendar", "textwrap", "contextlib", "typing", "collections.abc", "pprint", "decimal", "__future__",
+]
+
+/// What else a module gives with `from module import *`.
+const CONSTANTS: [str; 37] = [
+    "math.pi", "math.e", "math.tau", "math.inf", "math.nan", "string.ascii_lowercase", "string.ascii_uppercase", "string.ascii_letters",
+    "string.digits", "string.hexdigits", "string.punctuation", "string.whitespace", "typing.Any", "typing.Callable", "typing.Dict", "typing.FrozenSet",
+    "typing.Generator", "typing.Iterable", "typing.Iterator", "typing.List", "typing.Literal", "typing.Mapping", "typing.MutableMapping", "typing.NamedTuple",
+    "typing.Optional", "typing.Sequence", "typing.Set", "typing.Tuple", "typing.Type", "typing.Union",
+    "decimal.ROUND_HALF_UP", "decimal.ROUND_HALF_EVEN", "decimal.ROUND_HALF_DOWN", "decimal.ROUND_UP", "decimal.ROUND_DOWN", "decimal.ROUND_CEILING", "decimal.ROUND_FLOOR",
+]

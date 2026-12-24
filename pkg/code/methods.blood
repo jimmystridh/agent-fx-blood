@@ -1,0 +1,812 @@
+namespace agent.code
+
+const TEXT_METHODS: str = " upper lower title capitalize casefold swapcase strip lstrip rstrip split rsplit splitlines join replace find rfind index rindex count startswith endswith isdigit isnumeric isdecimal isalpha isalnum isspace isupper islower isidentifier istitle zfill ljust rjust center format partition rpartition removeprefix removesuffix expandtabs translate "
+const LIST_METHODS: str = " append extend insert pop remove clear index count sort reverse copy "
+const DEQUE_METHODS: str = " append appendleft extend extendleft insert pop popleft remove clear index count reverse copy rotate "
+const DICT_METHODS: str = " get keys values items pop popitem setdefault update clear copy "
+const COUNTER_METHODS: str = " get keys values items pop popitem setdefault update clear copy most_common elements subtract total "
+const SET_METHODS: str = " add remove discard pop clear copy union intersection difference symmetric_difference update intersection_update difference_update symmetric_difference_update issubset issuperset isdisjoint "
+const DATE_METHODS: str = " isoformat strftime weekday isoweekday isocalendar replace toordinal "
+const DATETIME_METHODS: str = " isoformat strftime weekday isoweekday isocalendar replace toordinal date time timestamp astimezone utcoffset "
+const DECIMAL_METHODS: str = " quantize to_integral_value to_integral to_integral_exact normalize copy_abs copy_negate is_zero is_signed is_finite is_nan is_infinite adjusted compare "
+const PATTERN_METHODS: str = " match search fullmatch findall finditer sub subn split "
+const MATCH_METHODS: str = " group groups groupdict start end span expand "
+
+fn Machine.methods_of(m: Machine, at: u64) -> str {
+    match m.heap[at].kind {
+        .Text => TEXT_METHODS
+        .List => if m.heap[at].text.is_empty() { LIST_METHODS } else { DEQUE_METHODS }
+        .Tuple | .Range => " index count "
+        .Dict => if m.heap[at].text == "Counter" { COUNTER_METHODS } else { DICT_METHODS }
+        .Set => SET_METHODS
+        .FrozenSet => " copy union intersection difference symmetric_difference issubset issuperset isdisjoint "
+        .Date => DATE_METHODS
+        .DateTime => DATETIME_METHODS
+        .TimeOfDay => " isoformat strftime replace "
+        .TimeDelta => " total_seconds "
+        .Decimal => DECIMAL_METHODS
+        .Pattern => PATTERN_METHODS
+        .Match => MATCH_METHODS
+        .Task | .Coroutine | .ToolCall | .Gather => " result done cancel cancelled exception add_done_callback "
+        .Generator => " close send throw "
+        .Manager => " acquire release locked create_task "
+        _ => ""
+    }
+}
+
+fn has_word(words: str, word: str) -> bool { !word.is_empty() && !word.contains(" ") && words.contains(" $word ") }
+
+fn Machine.no_attribute(mut m: Machine, v: Value, name: str) -> Trouble {
+    let kind = m.type_name(v)
+    if v is .Ref(at) && m.heap[at].kind is .Dict {
+        let key = m.text(name.clone())
+        let has = try m.find(at, key)
+        if has is .Ok(found) && found is .Some(_) { return wrong("AttributeError", "'$kind' object has no attribute '$name'. Use [\"$name\"] instead") }
+    }
+    if v is .Native(i) { return wrong("AttributeError", "type object '${m.native_name(i)}' has no attribute '$name'") }
+    wrong("AttributeError", "'$kind' object has no attribute '$name'")
+}
+
+fn Machine.attribute(mut m: Machine, v: Value, name: str) -> Value fails { Trouble } {
+    match v {
+        .Module { i } => m.of_module(i, name)?
+        .Native { i } => {
+            if name == "__name__" || name == "__qualname__" { return m.text(m.native_name(i)) }
+            if i < NATIVES.len() {
+                if m.natives.get_cloned("${NATIVES[i]}.$name") is .Some(own) { return .Native(own) }
+                if m.ours.get_cloned("${NATIVES[i].replace(".", "_")}_$name") is .Some(own) { return own }
+                if m.constant_of(NATIVES[i], name)? is .Some(own) { return own }
+                if m.is_type(i) && !name.starts_with("__") { return m.add(Object { kind: .Method, extra: v, text: name.clone() }) }
+            }
+            fail m.no_attribute(v, name)
+        }
+        .Ref { at } => {
+            if name == "__class__" { return m.type_of(v) }
+            if m.field_of(at, name)? is .Some(own) { return own }
+            if has_word(m.methods_of(at), name) { return m.add(Object { kind: .Method, extra: v, text: name.clone() }) }
+            fail m.no_attribute(v, name)
+        }
+        _ => {
+            if name == "real" || name == "numerator" { return v }
+            if name == "__class__" { return m.type_of(v) }
+            if v is .Real { .. } && name == "is_integer" || v is .Whole { .. } && (name == "bit_length" || name == "is_integer") { return m.add(Object { kind: .Method, extra: v, text: name.clone() }) }
+            fail m.no_attribute(v, name)
+        }
+    }
+}
+
+/// What an object has besides methods.
+fn Machine.field_of(mut m: Machine, at: u64, name: str) -> Option<Value> fails { Trouble } {
+    match m.heap[at].kind {
+        .Function => match name {
+            "__name__" | "__qualname__" => .Some(m.text(m.heap[at].text.clone()))
+            "__doc__" => .Some(.Nothing)
+            _ => m.ours.get_cloned("${m.heap[at].text}_$name")
+        }
+        .Exception => match name {
+            "args" => .Some(m.tuple(m.heap[at].items.clone()))
+            "__cause__" => .Some(m.heap[at].extra)
+            "message" | "msg" => { let why = m.shown_error(.Ref(at)); .Some(m.text(why)) }
+            "value" if m.heap[at].text == "StopIteration" => .Some(if m.heap[at].items.is_empty() { .Nothing } else { m.heap[at].items[0] })
+            _ => .None
+        }
+        .Range => match name { "start" => .Some(m.heap[at].items[0]), "stop" => .Some(m.heap[at].items[1]), "step" => .Some(m.heap[at].items[2]), _ => .None }
+        .Date | .DateTime | .TimeOfDay | .TimeDelta => m.time_field(at, name)
+        .Pattern => match name {
+            "pattern" => .Some(m.text(m.heap[at].text.clone()))
+            "groups" => .Some(.Whole(m.patterns[m.heap[at].n.to_u64()].names.len().to_i64() - 1))
+            _ => .None
+        }
+        .Match => match name {
+            "string" => .Some(m.heap[at].extra)
+            "lastindex" => { let last: Option<Value> = .Some(.Nothing); for i in 1..m.heap[at].items.len() / 3 { if !(m.heap[at].items[i * 3] is .Nothing) { last = .Some(.Whole(i.to_i64())) } }; last }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// Arguments by position or name in the order of `names`. Those that weren't given are `.Unbound`.
+fn Machine.fitted(m: Machine, what: str, move args: Vec<Value>, kw: Vec<Named>, names: str, least: u64) -> Vec<Value> fails { Trouble } {
+    let words: Vec<str> = if names.is_empty() { [] } else { names.split(" ") }
+    let given = args.len()
+    if given > words.len() { fail wrong("TypeError", "$what() takes at most ${words.len()} argument${if words.len() == 1 { "" } else { "s" }} ($given given)") }
+    let all = args
+    while all.len() < words.len() { all.push(.Unbound) }
+    for k in kw {
+        let name = m.names[k.name].clone()
+        let .Some(i) = words.find_index({ w => w == name }) else { fail wrong("TypeError", "$what() got an unexpected keyword argument '$name'") }
+        if !(all[i] is .Unbound) { fail wrong("TypeError", "$what() got multiple values for argument '$name'") }
+        all[i] = k.value
+    }
+    for i in 0..least { if all[i] is .Unbound { fail wrong("TypeError", "$what() missing required argument '${words[i]}' (pos ${i + 1})") } }
+    all
+}
+
+fn Machine.text_arg(m: Machine, v: Value, what: str) -> str fails { Trouble } {
+    if !m.is_text(v) { fail wrong("TypeError", "$what must be str, not ${m.type_name(v)}") }
+    m.chars(v).to_owned()
+}
+
+fn Machine.whole_arg(m: Machine, v: Value) -> i64 fails { Trouble } {
+    if v is .Real { .. } { fail wrong("TypeError", "'float' object cannot be interpreted as an integer") }
+    let .Some(n) = whole_of(v) else { fail wrong("TypeError", "'${m.type_name(v)}' object cannot be interpreted as an integer") }
+    n
+}
+
+fn Machine.real_arg(m: Machine, v: Value) -> f64 fails { Trouble } {
+    if v is .Ref(at) && m.heap[at].kind is .Decimal { return m.decimal_at(at).to_f64() }
+    let .Some(x) = real_of(v) else { fail wrong("TypeError", "must be real number, not ${m.type_name(v)}") }
+    x
+}
+
+/// Calls a method. Its result comes to the stack now or later.
+fn Machine.call_method(mut m: Machine, on: Value, name: str, move args: Vec<Value>, move kw: Vec<Named>) fails { Trouble } {
+    if on is .Module { .. } { let f = m.attribute(on, name)?; return m.call_with(f, args, kw)? }
+    if on is .Native(i) {
+        let f = m.attribute(on, name)?
+        if m.kind(f) is .Method {
+            // `str.upper(s)` is `s.upper()`.
+            if args.is_empty() { fail wrong("TypeError", "unbound method ${m.native_name(i)}.$name() needs an argument") }
+            let first = args[0]
+            if !m.is_instance(first, on)? { fail wrong("TypeError", "descriptor '$name' for '${m.native_name(i)}' objects doesn't apply to a '${m.type_name(first)}' object") }
+            return m.call_method(first, name, args.slice(1, args.len()), kw)?
+        }
+        return m.call_with(f, args, kw)?
+    }
+    let .Ref(at) = on else {
+        let v: Value = match name {
+            "is_integer" => .Truth(if on is .Real { x } { x.is_finite() && x == x.trunc() } else { true })
+            "bit_length" if on is .Whole { .. } => { let n = whole_of(on) ?? 0; let size = if n < 0 { (-1 - n).cast_unsigned() + 1 } else { n.cast_unsigned() }; .Whole(64 - size.leading_zeros().to_i64()) }
+            _ => fail m.no_attribute(on, name)
+        }
+        return m.stack.push(v)
+    }
+    if !has_word(m.methods_of(at), name) {
+        // A dict may hold functions, but they are called differently.
+        let f = m.attribute(on, name)?
+        return m.call_with(f, args, kw)?
+    }
+    let v = match m.heap[at].kind {
+        .Text => m.text_method(at, name, args, kw)?
+        .List => {
+            if name == "sort" {
+                let given = m.fitted("sort", [], kw, "key reverse", 0)?
+                if !(given[0] is .Unbound | .Nothing) { return m.call_ours("_sort", [on, given[0], given[1]])? }
+                m.heap[at].items = m.sorted_by(m.heap[at].items.clone(), .None, m.truth(given[1]))?
+                return m.stack.push(.Nothing)
+            }
+            m.list_method(at, name, args)?
+        }
+        .Tuple | .Range => m.sequence_method(on, name, args)?
+        .Dict => m.dict_method(at, name, args, kw)?
+        .Set | .FrozenSet => m.set_method(at, name, args)?
+        .Date | .DateTime | .TimeOfDay | .TimeDelta => m.time_method(at, name, args, kw)?
+        .Decimal => m.decimal_method(at, name, args, kw)?
+        .Pattern => return m.pattern_method(at, name, args, kw)?
+        .Match => m.match_method(at, name, args)?
+        .Task | .Coroutine | .ToolCall | .Gather => return m.task_method(on, name, args)?
+        .Generator => {
+            let given = m.fitted(name, args, kw, if name == "close" { "" } else { "value" }, if name == "close" { 0 } else { 1 })?
+            return m.call_ours("_$name", if name == "close" { [on] } else { [on, given[0]] })?
+        }
+        .Manager => {
+            if name == "create_task" {
+                if args.len() == 0 { fail wrong("TypeError", "create_task() missing 1 required positional argument: 'coro'") }
+                let task = m.new_task("", args[0], .None)?
+                m.begin(task)
+                if !(m.heap[at].extra is .Ref { .. }) { let group = m.new_gather([], false)?; m.begin(group); m.heap[at].extra = group }
+                m.join_group(m.at(m.heap[at].extra), task)?
+                task
+            } else { Value.Truth(name == "acquire") }
+        }
+        _ => fail m.no_attribute(on, name)
+    }
+    m.stack.push(v)
+}
+
+/// Calls a function of the library that is written in Python.
+fn Machine.call_ours(mut m: Machine, name: str, move args: Vec<Value>) fails { Trouble } {
+    let .Some(f) = m.ours.get_cloned(name) else { fail wrong("RuntimeError", "$name is missing") }
+    for i in 0..args.len() { if args[i] is .Unbound { args[i] = .Nothing } }
+    m.call_with(f, args, [])?
+}
+
+// ---- Texts
+
+/// Letters, digits and spaces, also those outside of ASCII.
+fn is_letter(c: u32) -> bool { let .Some(char) = std.text.Char.check(c) else { return false }; std.text.is_alphabetic(char) }
+fn is_space(c: u32) -> bool { if c < 128 { return c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }; let .Some(char) = std.text.Char.check(c) else { return false }; std.text.is_whitespace(char) }
+fn is_digit(c: u32) -> bool { c >= 48 && c <= 57 }
+
+fn all_chars(s: str, is_so: |u32| -> bool) -> bool {
+    if s.is_empty() { return false }
+    for c in s.chars() { if !is_so(c) { return false } }
+    true
+}
+
+/// Upper case if `up`, or lower case. Only what has a case counts.
+fn has_case(s: str, up: bool) -> bool {
+    let other = if up { std.text.lower(s) } else { std.text.upper(s) }
+    other != s && (if up { std.text.upper(s) } else { std.text.lower(s) }) == s
+}
+
+/// Swedish and German letters have one upper case letter each, except for this one.
+fn upper(s: str) -> str { std.text.upper(s).replace("ß", "SS") }
+
+fn capitalized(s: str) -> str {
+    if s.is_empty() { return "" }
+    let first = std.text.decode_char(s, 0).len
+    "${upper(s[0..first].clone()).replace("SS", "Ss")}${std.text.lower(s[first..s.len()].clone())}"
+}
+
+fn titled(s: str) -> str {
+    let out = str_with_room(s.len())
+    let is_inside = false
+    for c in s.chars() {
+        let one = std.text.from_scalar(c)
+        if is_letter(c) { out.push(if is_inside { std.text.lower(one) } else { upper(one).replace("SS", "Ss") }); is_inside = true } else { out.push(one); is_inside = false }
+    }
+    out
+}
+
+fn is_cut(c: u32, cut: Option<Set<u32>>) -> bool { if cut is .Some(chars) { chars.contains(c) } else { is_space(c) } }
+
+/// Without the characters in `cut`, or without spaces if that is nothing.
+fn stripped(s: str, cut: Option<Set<u32>>, at_start: bool, at_end: bool) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    while at_start && from < to { let d = std.text.decode_char(s, from); if !is_cut(d.c, cut) { break }; from += d.len }
+    while at_end && to > from { let last = s.floor_char_boundary(to - 1); if !is_cut(std.text.decode_char(s, last).c, cut) { break }; to = last }
+    s[from..to].clone()
+}
+
+/// More than this many texts wouldn't fit into the memory of a program.
+const MOST_PARTS: u64 = 1000000
+
+fn put_part(mut parts: Vec<str>, move part: str) fails { Trouble } {
+    if parts.len() >= MOST_PARTS { fail out_of_memory() }
+    parts.push(part)
+}
+
+fn split_at_spaces(s: str, most: i64, from_end: bool) -> Vec<str> fails { Trouble } {
+    let parts: Vec<str> = []
+    if from_end {
+        let to = s.len()
+        loop {
+            while to > 0 { let last = s.floor_char_boundary(to - 1); if !is_space(std.text.decode_char(s, last).c) { break }; to = last }
+            if to == 0 { break }
+            if most >= 0 && parts.len().to_i64() >= most { put_part(mut parts, s[0..to].clone())?; break }
+            let start = to
+            while start > 0 { let last = s.floor_char_boundary(start - 1); if is_space(std.text.decode_char(s, last).c) { break }; start = last }
+            put_part(mut parts, s[start..to].clone())?
+            to = start
+        }
+        parts.reverse()
+        return parts
+    }
+    let at: u64 = 0
+    loop {
+        while at < s.len() { let d = std.text.decode_char(s, at); if !is_space(d.c) { break }; at += d.len }
+        if at >= s.len() { return parts }
+        if most >= 0 && parts.len().to_i64() >= most { put_part(mut parts, s[at..s.len()].clone())?; return parts }
+        let start = at
+        while at < s.len() { let d = std.text.decode_char(s, at); if is_space(d.c) { break }; at += d.len }
+        put_part(mut parts, s[start..at].clone())?
+    }
+}
+
+fn split_at(s: str, sep: str, most: i64, from_end: bool) -> Vec<str> fails { Trouble } {
+    let parts: Vec<str> = []
+    if from_end && most >= 0 {
+        let to = s.len()
+        while parts.len().to_i64() < most {
+            let .Ok(at) = try s[0..to].rfind(sep) else { break }
+            put_part(mut parts, s[at + sep.len()..to].clone())?
+            to = at
+        }
+        put_part(mut parts, s[0..to].clone())?
+        parts.reverse()
+        return parts
+    }
+    let from: u64 = 0
+    while most < 0 || parts.len().to_i64() < most {
+        let .Ok(at) = try s.find_from(sep, from) else { break }
+        put_part(mut parts, s[from..at].clone())?
+        from = at + sep.len()
+    }
+    put_part(mut parts, s[from..s.len()].clone())?
+    parts
+}
+
+fn lines_of(s: str, keeps_ends: bool) -> Vec<str> fails { Trouble } {
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let next = at + d.len
+        if d.c == 10 || d.c == 13 || d.c == 11 || d.c == 12 || (d.c >= 28 && d.c <= 30) || d.c == 133 || d.c == 0x2028 || d.c == 0x2029 {
+            if d.c == 13 && next < s.len() && s.byte(next) == '\n' { next += 1 }
+            put_part(mut lines, s[start..if keeps_ends { next } else { at }].clone())?
+            start = next
+        }
+        at = next
+    }
+    if start < s.len() { put_part(mut lines, s[start..s.len()].clone())? }
+    lines
+}
+
+fn Machine.texts(mut m: Machine, parts: Vec<str>) -> Value fails { Trouble } {
+    m.room(parts.len() * (OBJECT_BYTES + VALUE_BYTES))?
+    let items: Vec<Value> = Vec.with_capacity(parts.len())
+    for part in parts { items.push(m.text(part.clone())) }
+    m.list(items)
+}
+
+/// The part of a text that `find`, `count` and others look at, and how many characters come before it.
+fn Machine.searched(mut m: Machine, at: u64, from: Value, to: Value) -> Option<(str, i64)> fails { Trouble } {
+    let n = m.heap[at].n
+    let start = if from is .Unbound | .Nothing { 0i64 } else { clamped(.Some(m.whole_arg(from)?), n, 0, std.i64.MAX, 0) }
+    let end = if to is .Unbound | .Nothing { n } else { clamped(.Some(m.whole_arg(to)?), n, 0, n, n) }
+    if start > end { return .None }
+    .Some((m.piece(at, start.to_u64(), (end - start).to_u64()), start))
+}
+
+/// Whether `s` begins or ends with one of the texts in `v`.
+fn Machine.has_end(mut m: Machine, s: str, v: Value, at_start: bool) -> bool fails { Trouble } {
+    let what = if at_start { "startswith" } else { "endswith" }
+    let is_many = m.kind(v) is .Tuple
+    if !is_many && !m.is_text(v) { fail wrong("TypeError", "$what first arg must be str or a tuple of str, not ${m.type_name(v)}") }
+    let ends: Vec<Value> = if is_many { m.heap[m.at(v)].items.clone() } else { [v] }
+    for one in ends {
+        if !m.is_text(one) { fail wrong("TypeError", "tuple for $what must only contain str, not ${m.type_name(one)}") }
+        m.spend(1 + std.num.min(m.chars(one).len(), s.len()) / 32)?
+        if if at_start { s.starts_with(m.chars(one)) } else { s.ends_with(m.chars(one)) } { return true }
+    }
+    false
+}
+
+/// The methods of texts that don't look at each character.
+const READS_LITTLE: str = " find rfind index rindex count startswith endswith join replace format removeprefix removesuffix partition rpartition ljust rjust center zfill "
+
+fn Machine.text_method(mut m: Machine, at: u64, name: str, move args: Vec<Value>, move kw: Vec<Named>) -> Value fails { Trouble } {
+    let s = m.heap[at].text.clone()
+    m.spend(if has_word(READS_LITTLE, name) { s.len() / 64 } else { s.len() })?
+    match name {
+        "upper" | "lower" | "title" | "capitalize" | "casefold" | "swapcase" | "isdigit" | "isnumeric" | "isdecimal" | "isalpha" | "isalnum" | "isspace" | "isupper" | "islower" | "istitle" | "isidentifier" => {
+            let _ = m.fitted(name, args, kw, "", 0)?
+            let out = match name {
+                "upper" => upper(s)
+                "lower" => std.text.lower(s)
+                "casefold" => std.text.lower(s).replace("ß", "ss")
+                "title" => titled(s)
+                "capitalize" => capitalized(s)
+                "swapcase" => { let out = str_with_room(s.len()); for c in s.chars() { let one = std.text.from_scalar(c); let up = upper(one); out.push(if up == one { std.text.lower(one) } else { up }) }; out }
+                "isdigit" | "isnumeric" | "isdecimal" => return .Truth(all_chars(s, { c => is_digit(c) }))
+                "isalpha" => return .Truth(all_chars(s, { c => is_letter(c) }))
+                "isalnum" => return .Truth(all_chars(s, { c => is_letter(c) || is_digit(c) }))
+                "isspace" => return .Truth(all_chars(s, { c => is_space(c) }))
+                "isupper" => return .Truth(has_case(s, true))
+                "islower" => return .Truth(has_case(s, false))
+                "istitle" => return .Truth(titled(s) == s && std.text.lower(s) != s)
+                _ => return .Truth(!s.is_empty() && !is_digit(std.text.decode_char(s, 0).c) && all_chars(s, { c => is_letter(c) || is_digit(c) || c == 95 }))
+            }
+            m.text(out)
+        }
+        "strip" | "lstrip" | "rstrip" => {
+            let given = m.fitted(name, args, kw, "chars", 0)?
+            let cut: Option<Set<u32>> = .None
+            if !(given[0] is .Unbound | .Nothing) {
+                let chars: Set<u32> = Set.new()
+                m.spend(m.chars(given[0]).len())?
+                for c in m.text_arg(given[0], "strip arg")?.chars() { let _ = chars.insert(number_of(c)) }
+                cut = .Some(chars)
+            }
+            m.text(stripped(s, cut, name != "rstrip", name != "lstrip"))
+        }
+        "split" | "rsplit" => {
+            let given = m.fitted(name, args, kw, "sep maxsplit", 0)?
+            let most = if given[1] is .Unbound { -1i64 } else { m.whole_arg(given[1])? }
+            if given[0] is .Unbound | .Nothing { return m.texts(split_at_spaces(s, most, name == "rsplit")?)? }
+            let sep = m.text_arg(given[0], "sep")?.clone()
+            if sep.is_empty() { fail wrong("ValueError", "empty separator") }
+            m.texts(split_at(s, sep, most, name == "rsplit")?)?
+        }
+        "splitlines" => { let given = m.fitted(name, args, kw, "keepends", 0)?; m.texts(lines_of(s, m.truth(given[0]))?)? }
+        "join" => {
+            let given = m.fitted(name, args, kw, "iterable", 1)?
+            let items = m.all_of(given[0])?
+            let bytes: u64 = 0
+            for i in 0..items.len() {
+                if !m.is_text(items[i]) { fail wrong("TypeError", "sequence item $i: expected str instance, ${m.type_name(items[i])} found") }
+                bytes += m.chars(items[i]).len() + s.len()
+            }
+            m.room(bytes)?
+            let out = str_with_room(bytes)
+            for i in 0..items.len() { if i > 0 { out.push(s) }; out.push(m.chars(items[i])) }
+            m.text(out)
+        }
+        "replace" => {
+            let given = m.fitted(name, args, kw, "old new count", 2)?
+            let old = m.text_arg(given[0], "replace() argument 1")?.clone()
+            let new = m.text_arg(given[1], "replace() argument 2")?.clone()
+            let most = if given[2] is .Unbound { -1i64 } else { m.whole_arg(given[2])? }
+            let out = ""
+            if old.is_empty() {
+                m.room((s.len() + 1) * (new.len() + 1))?
+                let left = if most < 0 { std.i64.MAX } else { most }
+                for c in s.chars() { if left > 0 { out.push(new); left -= 1 }; out.push(std.text.from_scalar(c)) }
+                if left > 0 { out.push(new) }
+                return m.text(out)
+            }
+            let from: u64 = 0
+            let done: i64 = 0
+            while most < 0 || done < most {
+                m.spend(1)?
+                let .Ok(next) = try s.find_from(old, from) else { break }
+                out.push(s[from..next])
+                out.push(new)
+                if out.len() > m.limits.bytes { fail out_of_memory() }
+                from = next + old.len()
+                done += 1
+            }
+            out.push(s[from..s.len()])
+            m.room(out.len())?
+            m.text(out)
+        }
+        "find" | "rfind" | "index" | "rindex" | "count" => {
+            let given = m.fitted(name, args, kw, "sub start end", 1)?
+            let sub_text = m.text_arg(given[0], "$name() argument")?.clone()
+            let missing = wrong("ValueError", "substring not found")
+            let .Some((part, before)) = m.searched(at, given[1], given[2])? else {
+                if name == "count" { return .Whole(0) }
+                if name == "find" || name == "rfind" { return .Whole(-1) }
+                fail missing
+            }
+            if name == "count" { return .Whole(if sub_text.is_empty() { std.text.char_count(part).to_i64() + 1 } else { std.text.count(part, sub_text).to_i64() }) }
+            let found = if name.starts_with("r") { try part.rfind(sub_text) } else { try part.find(sub_text) }
+            match found {
+                .Ok(byte) => .Whole(before + std.text.char_count(part[0..byte].clone()).to_i64())
+                .Err(_) => if name.contains("find") { .Whole(-1) } else { fail missing }
+            }
+        }
+        "startswith" | "endswith" => {
+            let given = m.fitted(name, args, kw, "prefix start end", 1)?
+            if given[1] is .Unbound { return .Truth(m.has_end(s, given[0], name == "startswith")?) }
+            let .Some((part, _)) = m.searched(at, given[1], given[2])? else { return .Truth(false) }
+            .Truth(m.has_end(part, given[0], name == "startswith")?)
+        }
+        "zfill" => {
+            let given = m.fitted(name, args, kw, "width", 1)?
+            let width = std.num.max(m.whole_arg(given[0])?, 0).to_u64()
+            m.room(width)?
+            m.spend(width / 4)?
+            let n = m.heap[at].n.to_u64()
+            if n >= width { return .Ref(at) }
+            let has_sign = s.starts_with("-") || s.starts_with("+")
+            let sign = if has_sign { s[0..1].clone() } else { "" }
+            m.text("$sign${zeros(width - n)}${s[sign.len()..s.len()]}")
+        }
+        "ljust" | "rjust" | "center" => {
+            let given = m.fitted(name, args, kw, "width fillchar", 1)?
+            let width = std.num.max(m.whole_arg(given[0])?, 0).to_u64()
+            let fill = if given[1] is .Unbound { " " } else { m.text_arg(given[1], "the fill character")?.clone() }
+            if std.text.char_count(fill) != 1 { fail wrong("TypeError", "The fill character must be exactly one character long") }
+            m.room(width.saturating_mul(fill.len()))?
+            m.spend(width / 4)?
+            let n = m.heap[at].n.to_u64()
+            if n >= width { return .Ref(at) }
+            let lacks = width - n
+            // Python puts the odd one to the left if the width is odd.
+            let left = match name { "ljust" => 0u64, "rjust" => lacks, _ => lacks / 2 + (lacks & width & 1) }
+            m.text("${char_repeated(fill, left)}$s${char_repeated(fill, lacks - left)}")
+        }
+        "format" => { let out = m.filled_in(s, args, kw, 0)?; m.text(out) }
+        "partition" | "rpartition" => {
+            let given = m.fitted(name, args, kw, "sep", 1)?
+            let sep = m.text_arg(given[0], "sep")?.clone()
+            if sep.is_empty() { fail wrong("ValueError", "empty separator") }
+            let found = if name == "partition" { try s.find(sep) } else { try s.rfind(sep) }
+            let parts: Vec<str> = match found {
+                .Ok(i) => [s[0..i].clone(), sep.clone(), s[i + sep.len()..s.len()].clone()]
+                .Err(_) => if name == "partition" { [s.clone(), "", ""] } else { ["", "", s.clone()] }
+            }
+            let items: Vec<Value> = []
+            for part in parts { items.push(m.text(part.clone())) }
+            m.tuple(items)
+        }
+        "removeprefix" | "removesuffix" => {
+            let given = m.fitted(name, args, kw, "prefix", 1)?
+            let end = m.text_arg(given[0], "$name() argument")?.clone()
+            if name == "removeprefix" && s.starts_with(end) { return m.text(s[end.len()..s.len()].clone()) }
+            if name == "removesuffix" && s.ends_with(end) { return m.text(s[0..s.len() - end.len()].clone()) }
+            .Ref(at)
+        }
+        "expandtabs" => {
+            let given = m.fitted(name, args, kw, "tabsize", 0)?
+            let size = if given[0] is .Unbound { 8i64 } else { m.whole_arg(given[0])? }
+            m.room(s.len().saturating_mul(std.num.max(size, 1).to_u64()))?
+            let out = ""
+            let column: i64 = 0
+            for c in s.chars() {
+                if c == 9 { if size > 0 { let n = size - column % size; out.push(char_repeated(" ", n.to_u64())); column += n }; continue }
+                out.push(std.text.from_scalar(c))
+                column = if c == 10 || c == 13 { 0 } else { column + 1 }
+            }
+            m.text(out)
+        }
+        "translate" => {
+            let given = m.fitted(name, args, kw, "table", 1)?
+            if !(m.kind(given[0]) is .Dict) { fail wrong("TypeError", "translate() needs what str.maketrans() gives") }
+            let out = ""
+            for c in s.chars() {
+                match m.value_of(m.at(given[0]), .Whole(c.to_i64()))? {
+                    .None => out.push(std.text.from_scalar(c))
+                    .Some(to) => if m.is_text(to) { out.push(m.chars(to)) } else if whole_of(to) is .Some(n) { out.push(m.character(n)?) }
+                }
+                if out.len() > m.limits.bytes { fail out_of_memory() }
+            }
+            m.text(out)
+        }
+        _ => fail m.no_attribute(.Ref(at), name)
+    }
+}
+
+fn Machine.character(_m: Machine, n: i64) -> str fails { Trouble } {
+    if n < 0 || n > 0x10FFFF { fail wrong("ValueError", "chr() arg not in range(0x110000)") }
+    if n >= 0xD800 && n < 0xE000 { fail wrong("ValueError", "surrogates aren't supported here") }
+    std.text.from_scalar(n.to_u32())
+}
+
+// ---- Lists, tuples and ranges
+
+fn Machine.sequence_method(mut m: Machine, on: Value, name: str, move args: Vec<Value>) -> Value fails { Trouble } {
+    let given = m.fitted(name, args, [], "value start stop", 1)?
+    let items = m.all_of(on)?
+    m.spend(items.len())?
+    let n = items.len().to_i64()
+    let from = if given[1] is .Unbound { 0i64 } else { clamped(.Some(m.whole_arg(given[1])?), n, 0, n, 0) }
+    let to = if given[2] is .Unbound { n } else { clamped(.Some(m.whole_arg(given[2])?), n, 0, n, n) }
+    let count: i64 = 0
+    for i in from.to_u64()..to.to_u64() { if m.equal_inside(items[i], given[0], 0)? { if name == "index" { return .Whole(i.to_i64()) }; count += 1 } }
+    if name == "count" { return .Whole(count) }
+    let shown = ""
+    m.write(mut shown, given[0], true, 0)?
+    fail wrong("ValueError", if m.kind(on) is .Tuple { "tuple.index(x): x not in tuple" } else { "${m.type_name(on)}.index(x): x not in ${m.type_name(on)}" })
+}
+
+/// How many items a deque keeps.
+fn Machine.keeps(m: Machine, at: u64) -> Option<u64> { if m.heap[at].text.is_empty() { .None } else if whole_of(m.heap[at].extra) is .Some(n) { .Some(n.to_u64()) } else { .None } }
+
+fn Machine.list_method(mut m: Machine, at: u64, name: str, move args: Vec<Value>) -> Value fails { Trouble } {
+    let n = m.heap[at].items.len()
+    match name {
+        "append" | "appendleft" => {
+            let given = m.fitted(name, args, [], "object", 1)?
+            m.grew(1)?
+            if name == "append" { m.heap[at].items.push(given[0]) } else { m.spend(n / 16)?; m.heap[at].items.insert(0, given[0]) ?? {} }
+            if m.keeps(at) is .Some(most) && m.heap[at].items.len() > most { if name == "append" { m.spend(n / 16)?; let _ = m.heap[at].items.remove(0) ?? .Nothing } else { m.heap[at].items.truncate(most) } }
+            .Nothing
+        }
+        "extend" | "extendleft" => {
+            let given = m.fitted(name, args, [], "iterable", 1)?
+            let more = m.all_of(given[0])?
+            if name == "extendleft" { more.reverse(); more.append_copy(m.heap[at].items); m.room(more.len() * VALUE_BYTES)?; m.heap[at].items = more } else { m.extend(at, more)? }
+            if m.keeps(at) is .Some(most) && m.heap[at].items.len() > most { let len = m.heap[at].items.len(); m.heap[at].items = if name == "extend" { m.heap[at].items.slice(len - most, len) } else { m.heap[at].items.slice(0, most) } }
+            .Nothing
+        }
+        "insert" => {
+            let given = m.fitted(name, args, [], "index object", 2)?
+            let i = clamped(.Some(m.whole_arg(given[0])?), n.to_i64(), 0, n.to_i64(), 0)
+            m.spend(n / 16)?
+            m.grew(1)?
+            m.heap[at].items.insert(i.to_u64(), given[1]) ?? {}
+            .Nothing
+        }
+        "pop" | "popleft" => {
+            let given = m.fitted(name, args, [], if name == "pop" { "index" } else { "" }, 0)?
+            if n == 0 { fail wrong("IndexError", if m.heap[at].text.is_empty() { "pop from empty list" } else { "pop from an empty deque" }) }
+            let i = if name == "popleft" { 0u64 } else if given[0] is .Unbound { n - 1 } else { m.place(given[0], n, "pop")? }
+            m.spend((n - i) / 16)?
+            m.heap[at].items.remove(i) ?? .Nothing
+        }
+        "remove" => {
+            let given = m.fitted(name, args, [], "value", 1)?
+            for i in 0..n {
+                if i >= m.heap[at].items.len() { break }
+                if m.equal_inside(m.heap[at].items[i], given[0], 0)? { let _ = m.heap[at].items.remove(i) ?? .Nothing; return .Nothing }
+            }
+            fail wrong("ValueError", "list.remove(x): x not in list")
+        }
+        "clear" => { let _ = m.fitted(name, args, [], "", 0)?; m.heap[at].items.clear(); .Nothing }
+        "copy" => { let _ = m.fitted(name, args, [], "", 0)?; m.copy_of(.Ref(at))? }
+        "reverse" => { let _ = m.fitted(name, args, [], "", 0)?; m.spend(n / 8)?; m.heap[at].items.reverse(); .Nothing }
+        "rotate" => {
+            let given = m.fitted(name, args, [], "n", 0)?
+            if n == 0 { return .Nothing }
+            let by = (if given[0] is .Unbound { 1i64 } else { m.whole_arg(given[0])? }).rem_floor(n.to_i64()).to_u64()
+            m.spend(n / 8)?
+            let items = m.heap[at].items.slice(n - by, n)
+            items.append_copy(m.heap[at].items.slice(0, n - by))
+            m.heap[at].items = items
+            .Nothing
+        }
+        _ => m.sequence_method(.Ref(at), name, args)?
+    }
+}
+
+/// Sorts by the values in `by`, or by the items themselves. Those that are equal keep their order.
+fn Machine.sorted_by(mut m: Machine, items: Vec<Value>, by: Option<Vec<Value>>, is_reversed: bool) -> Vec<Value> fails { Trouble } {
+    let keys = by ?? items.clone()
+    let n = items.len()
+    m.room(n * VALUE_BYTES * 2)?
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    let width: u64 = 1
+    while width < n {
+        let next: Vec<u64> = Vec.with_capacity(n)
+        let from: u64 = 0
+        while from < n {
+            let middle = std.num.min(from + width, n)
+            let end = std.num.min(from + width * 2, n)
+            let left = from
+            let right = middle
+            while left < middle && right < end {
+                let a = keys[order[left]]
+                let b = keys[order[right]]
+                m.spend(2)?
+                let takes_right = if a is .Whole { n: x } && b is .Whole { n: y } { if is_reversed { x < y } else { y < x } } else if is_reversed { m.ordered(.Less, a, b, 0)? } else { m.ordered(.Less, b, a, 0)? }
+                if takes_right { next.push(order[right]); right += 1 } else { next.push(order[left]); left += 1 }
+            }
+            while left < middle { next.push(order[left]); left += 1 }
+            while right < end { next.push(order[right]); right += 1 }
+            from = end
+        }
+        order = next
+        width *= 2
+    }
+    let sorted: Vec<Value> = Vec.with_capacity(n)
+    for i in order { sorted.push(items[i]) }
+    sorted
+}
+
+// ---- Dicts and sets
+
+/// Puts what `update` and `dict` are given into a dict: another one, or pairs.
+fn Machine.fill(mut m: Machine, at: u64, from: Value) fails { Trouble } {
+    if m.kind(from) is .Dict { return m.merge(at, m.at(from))? }
+    let items = m.all_of(from)?
+    for i in 0..items.len() {
+        if !(items[i] is .Ref { .. }) { fail wrong("TypeError", "cannot convert dictionary update sequence element #$i to a sequence") }
+        let pair = m.all_of(items[i])?
+        if pair.len() != 2 { fail wrong("ValueError", "dictionary update sequence element #$i has length ${pair.len()}; 2 is required") }
+        m.put(at, pair[0], pair[1])?
+    }
+}
+
+/// Counts what is in `v`, in a Counter.
+fn Machine.tally(mut m: Machine, at: u64, v: Value, by: i64) fails { Trouble } {
+    if m.kind(v) is .Dict {
+        for key in m.keys_at(m.at(v)) {
+            let more = m.value_of(m.at(v), key)? ?? .Whole(0)
+            let old = m.value_of(at, key)? ?? .Whole(0)
+            let new = m.binary(if by < 0 { .Subtract } else { .Add }, old, more, false)?
+            m.put(at, key, new)?
+        }
+        return
+    }
+    for item in m.all_of(v)? { let old = whole_of(m.value_of(at, item)? ?? .Whole(0)) ?? 0; m.put(at, item, .Whole(old + by))? }
+}
+
+/// The keys of a Counter, those with the most first.
+fn Machine.by_count(mut m: Machine, at: u64) -> Vec<Value> fails { Trouble } {
+    let keys = m.keys_at(at)
+    let counts: Vec<Value> = []
+    for key in keys { counts.push(m.value_of(at, key)? ?? .Nothing) }
+    m.sorted_by(keys, .Some(counts), true)?
+}
+
+fn Machine.dict_method(mut m: Machine, at: u64, name: str, move args: Vec<Value>, move kw: Vec<Named>) -> Value fails { Trouble } {
+    match name {
+        "get" => { let given = m.fitted(name, args, kw, "key default", 1)?; m.value_of(at, given[0])? ?? (if given[1] is .Unbound { .Nothing } else { given[1] }) }
+        "keys" | "values" | "items" => {
+            let _ = m.fitted(name, args, kw, "", 0)?
+            let kind: Kind = match name { "keys" => .Keys, "values" => .Values, _ => .Items }
+            m.add(Object { kind, extra: .Ref(at) })
+        }
+        "pop" => {
+            let given = m.fitted(name, args, kw, "key default", 1)?
+            if m.take(at, given[0])? is .Some(v) { return v }
+            if given[1] is .Unbound { fail m.key_error(given[0]) }
+            given[1]
+        }
+        "popitem" => {
+            let _ = m.fitted(name, args, kw, "last", 0)?
+            let n = m.heap[at].items.len()
+            if m.heap[at].n == 0 { fail wrong("KeyError", "popitem(): dictionary is empty") }
+            let pair = m.heap[at].items.slice(n - 2, n)
+            m.remove_at(at, n - 2)
+            m.tuple(pair)
+        }
+        "setdefault" => {
+            let given = m.fitted(name, args, kw, "key default", 1)?
+            if m.value_of(at, given[0])? is .Some(v) { return v }
+            let v: Value = if given[1] is .Unbound { .Nothing } else { given[1] }
+            m.put(at, given[0], v)?
+            v
+        }
+        "update" | "subtract" => {
+            if args.len() > 1 { fail wrong("TypeError", "$name expected at most 1 argument, got ${args.len()}") }
+            let counts = m.heap[at].text == "Counter"
+            for v in args { if counts { m.tally(at, v, if name == "update" { 1 } else { -1 })? } else { m.fill(at, v)? } }
+            for k in kw { let key = m.text(m.names[k.name].clone()); m.put(at, key, k.value)? }
+            .Nothing
+        }
+        "clear" => { let _ = m.fitted(name, args, kw, "", 0)?; m.empty(at); .Nothing }
+        "copy" => { let _ = m.fitted(name, args, kw, "", 0)?; m.copy_of(.Ref(at))? }
+        "most_common" => {
+            let given = m.fitted(name, args, kw, "n", 0)?
+            let keys = m.by_count(at)?
+            if !(given[0] is .Unbound | .Nothing) { keys.truncate(std.num.max(m.whole_arg(given[0])?, 0).to_u64()) }
+            let pairs: Vec<Value> = []
+            for key in keys { let v = m.value_of(at, key)? ?? .Nothing; pairs.push(m.tuple([key, v])) }
+            m.list(pairs)
+        }
+        "elements" => {
+            let all: Vec<Value> = []
+            for key in m.keys_at(at) { let n = std.num.max(whole_of(m.value_of(at, key)? ?? .Nothing) ?? 0, 0); m.room((all.len() + n.to_u64()).saturating_mul(VALUE_BYTES))?; m.spend(n.to_u64())?; for _i in 0..n { all.push(key) } }
+            let made = m.list(all)
+            m.iterate(made)?
+        }
+        "total" => { let sum: Value = .Whole(0); for key in m.keys_at(at) { let v = m.value_of(at, key)? ?? .Nothing; sum = m.binary(.Add, sum, v, false)? }; sum }
+        _ => fail m.no_attribute(.Ref(at), name)
+    }
+}
+
+fn Machine.set_method(mut m: Machine, at: u64, name: str, move args: Vec<Value>) -> Value fails { Trouble } {
+    let on: Value = .Ref(at)
+    match name {
+        "add" => { let given = m.fitted(name, args, [], "elem", 1)?; m.put(at, given[0], .Nothing)?; .Nothing }
+        "remove" | "discard" => {
+            let given = m.fitted(name, args, [], "elem", 1)?
+            if m.take(at, given[0])? is .None && name == "remove" { fail m.key_error(given[0]) }
+            .Nothing
+        }
+        "pop" => {
+            if m.heap[at].n == 0 { fail wrong("KeyError", "pop from an empty set") }
+            let first = m.heap[at].first.to_u64()
+            let key = m.heap[at].items[first]
+            m.remove_at(at, first)
+            key
+        }
+        "clear" => { m.empty(at); .Nothing }
+        "copy" => m.copy_of(on)?
+        "issubset" | "issuperset" | "isdisjoint" => {
+            let given = m.fitted(name, args, [], "other", 1)?
+            let items = m.all_of(given[0])?
+            let other = m.set_of(.Set, items)?
+            if name == "issubset" { return .Truth(m.compare_sets(.LessEqual, on, other)?) }
+            if name == "issuperset" { return .Truth(m.compare_sets(.GreaterEqual, on, other)?) }
+            for item in m.keys_at(at) { if m.has(other, item)? { return .Truth(false) } }
+            .Truth(true)
+        }
+        _ => {
+            let op: BinaryOp = if name.starts_with("intersection") { .And } else if name.starts_with("difference") { .Subtract } else if name.starts_with("symmetric") { .Xor } else { .Or }
+            let made = if name.ends_with("update") { on } else { m.copy_of(on)? }
+            for other in args {
+                let items = m.all_of(other)?
+                let set = m.set_of(.Set, items)?
+                let result = m.set_result(op, made, set)?
+                let new = m.heap[m.at(result)].clone()
+                let to = m.at(made)
+                m.heap[to].items = new.items.clone()
+                m.heap[to].table = new.table.clone()
+                m.heap[to].n = new.n
+                m.heap[to].used = new.used
+                m.heap[to].first = new.first
+            }
+            if name.ends_with("update") { .Nothing } else { made }
+        }
+    }
+}

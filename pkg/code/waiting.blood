@@ -1,0 +1,396 @@
+namespace agent.code
+
+/// Everything that a program can wait for, and how it does. Besides calls of tools and coroutines these are:
+///
+/// - Gather: `items` are what it waits for, and `n` how many of these from the start are done. `text` isn't
+///   empty if errors are results too, and `extra` has the results once somebody wanted them.
+/// - Task: `extra` is what it waits for, and `text` is empty, `sleep`, `wait_for` or `cancelled`.
+///   `items[0]` is how long it may take in microseconds, and `n` when that is over.
+///
+/// `used` is how many of these are inside of each other, and `first` is 1 once it was begun.
+const DEEPEST_WAIT: u32 = 50
+
+fn Machine.waits(m: Machine, v: Value) -> bool { m.kind(v) is .ToolCall | .Coroutine }
+
+fn Machine.waiting_depth(m: Machine, v: Value) -> u32 { if v is .Ref(at) && m.heap[at].kind is .Gather | .Task { m.heap[at].used } else { 0 } }
+
+fn Machine.new_task(mut m: Machine, text: str, of: Value, within: Option<i64>) -> Value fails { Trouble } {
+    let depth = m.waiting_depth(of) + 1
+    if depth > DEEPEST_WAIT { fail too_deep() }
+    let delay: Value = if within is .Some(n) { .Whole(n) } else { .Nothing }
+    m.add(Object { kind: .Task, text: text.clone(), extra: of, items: [delay], used: depth })
+}
+
+fn Machine.new_gather(mut m: Machine, move items: Vec<Value>, keeps_errors: bool) -> Value fails { Trouble } {
+    let made = m.add(Object { kind: .Gather, text: if keeps_errors { "keeps errors" } else { "" }, used: 1 })
+    for item in items { m.join_group(m.at(made), item)? }
+    made
+}
+
+fn Machine.join_group(mut m: Machine, group: u64, v: Value) fails { Trouble } {
+    let depth = m.waiting_depth(v) + 1
+    if depth > DEEPEST_WAIT { fail too_deep() }
+    m.heap[group].used = std.num.max(m.heap[group].used, depth)
+    m.heap[group].items.push(v)
+    m.grew(1)?
+}
+
+/// Has something begin that is going to be waited for.
+fn Machine.begin(mut m: Machine, v: Value) {
+    let .Ref(at) = v else { return }
+    if m.heap[at].kind is .Coroutine {
+        if m.heap[at].n == NEW { m.heap[at].n = RUNNING; let thread = m.thread_of(at); m.threads[thread].state = .Ready }
+        return
+    }
+    if !(m.heap[at].kind is .Gather | .Task) || m.heap[at].first == 1 { return }
+    m.heap[at].first = 1
+    if m.heap[at].kind is .Gather { for i in 0..m.heap[at].items.len() { let of = m.heap[at].items[i]; m.begin(of) }; return }
+    if whole_of(m.heap[at].items[0]) is .Some(delay) { m.heap[at].n = m.slept.saturating_add(delay) }
+    let of = m.heap[at].extra
+    m.begin(of)
+}
+
+fn Machine.is_done(mut m: Machine, v: Value) -> bool {
+    let .Ref(at) = v else { return true }
+    match m.heap[at].kind {
+        .Coroutine | .ToolCall => m.heap[at].n >= DONE
+        .Task => {
+            let is_over = m.heap[at].first == 1 && m.heap[at].items[0] is .Whole { .. } && m.slept >= m.heap[at].n
+            if is_over || m.heap[at].text == "cancelled" { return true }
+            let of = m.heap[at].extra
+            m.heap[at].text != "sleep" && m.is_done(of)
+        }
+        .Gather => {
+            let i = m.heap[at].n.to_u64()
+            while i < m.heap[at].items.len() { let of = m.heap[at].items[i]; if !m.is_done(of) { break }; i += 1 }
+            m.heap[at].n = i.to_i64()
+            i == m.heap[at].items.len()
+        }
+        _ => true
+    }
+}
+
+/// What came of something that is done. Fails if it failed.
+fn Machine.outcome(mut m: Machine, v: Value) -> Value fails { Trouble } {
+    let .Ref(at) = v else { return v }
+    match m.heap[at].kind {
+        .Coroutine | .ToolCall => {
+            if m.heap[at].kind is .ToolCall { m.unseen.retain({ other => other != at }) }
+            if m.heap[at].kind is .Coroutine && !m.heap[at].is_seen { m.heap[at].is_seen = true; m.unseen_coroutines -= 1 }
+            if m.heap[at].n == FAILED { fail .Raised(m.heap[at].extra) }
+            m.heap[at].extra
+        }
+        .Task => {
+            let of = m.heap[at].extra
+            if m.heap[at].text == "cancelled" { fail wrong("asyncio.CancelledError", "") }
+            if m.heap[at].text == "sleep" { return of }
+            if m.heap[at].text == "wait_for" && !m.is_done(of) { m.cancel(of); fail wrong("TimeoutError", "") }
+            m.outcome(of)?
+        }
+        .Gather => {
+            if m.heap[at].extra is .Ref { .. } { return m.heap[at].extra }
+            let results: Vec<Value> = []
+            for i in 0..m.heap[at].items.len() {
+                let of = m.heap[at].items[i]
+                let one = try m.outcome(of)
+                match one {
+                    .Ok(r) => results.push(r)
+                    .Err(t) => {
+                        if m.heap[at].text.is_empty() { fail t }
+                        match t { .Raised { e } => results.push(e), .Wrong { kind, why } => results.push(m.exception(kind, why)), .Stopped { .. } => fail t }
+                    }
+                }
+            }
+            let made = m.list(results)
+            m.heap[at].extra = made
+            made
+        }
+        _ => v
+    }
+}
+
+/// Has something fail that isn't done. What it waits for itself is cancelled instead, and it hears of that.
+fn Machine.cancel(mut m: Machine, v: Value) -> bool {
+    let is_any = false
+    let open: Vec<Value> = [v]
+    while !open.is_empty() {
+        let v = open.pop() ?? .Nothing
+        let .Ref(at) = v else { continue }
+        if m.is_done(.Ref(at)) { continue }
+        match m.heap[at].kind {
+            .Task => if m.heap[at].text == "sleep" { m.heap[at].text = "cancelled"; is_any = true } else { open.push(m.heap[at].extra) }
+            .Gather => for item in m.heap[at].items { open.push(item) }
+            .ToolCall => {
+                let number = m.heap[at].items[0]
+                if !m.asked.any({ a => is_identical(.Whole(a.call.to_i64()), number) }) { continue }
+                m.asked.retain({ a => !is_identical(.Whole(a.call.to_i64()), number) })
+                m.waiting_calls.retain({ other => other != at })
+                m.fail_cancelled(at)
+                is_any = true
+            }
+            .Coroutine => {
+                is_any = true
+                let thread = m.thread_of(at)
+                if m.heap[at].n == NEW { m.fail_cancelled(at); m.threads[thread] = Thread { state: .Over }; m.spare.push(thread); continue }
+                if m.threads[thread].state is .Waits { on } && m.kind(on) is .Task | .Gather | .Coroutine | .ToolCall { open.push(on); continue }
+                m.threads[thread].interrupt = .Some(m.exception("asyncio.CancelledError", ""))
+                if m.threads[thread].state is .Waits { .. } { m.threads[thread].state = .Ready }
+            }
+            _ => {}
+        }
+    }
+    is_any
+}
+
+fn Machine.fail_cancelled(mut m: Machine, at: u64) { let e = m.exception("asyncio.CancelledError", ""); m.heap[at].extra = e; m.heap[at].n = FAILED }
+
+/// Has the thread wait, and run the same instruction again afterwards.
+fn Machine.wait_for(mut m: Machine, on: Value) -> Turn fails { Trouble } {
+    m.frame.pc -= 1
+    m.begin(on)
+    m.threads[m.current].state = .Waits(on)
+    m.next_thread()?
+}
+
+/// Goes to a thread that can go on. If all of them sleep, the time passes until the first one wakes up.
+fn Machine.next_thread(mut m: Machine) -> Turn fails { Trouble } {
+    let n = m.threads.len()
+    loop {
+        for i in 1..=n {
+            let at = (m.current + i) % n
+            m.spend(1)?
+            let can = match m.threads[at].state { .Ready => true, .Waits { on } => m.is_done(on), _ => false }
+            if can { m.switch_to(at); m.interrupted()?; return .GoesOn }
+        }
+        if !m.waiting_calls.is_empty() { return .Asks }
+        let .Some(wakes) = m.next_wake()? else { fail .Stopped { why: "RuntimeError: the program waits for something that never happens" } }
+        m.slept = std.num.max(m.slept, wakes)
+    }
+}
+
+/// Raises what somebody else wants to be raised in this thread.
+fn Machine.interrupted(mut m: Machine) fails { Trouble } {
+    if m.threads[m.current].interrupt is .Some(e) { m.threads[m.current].interrupt = .None; fail .Raised(e) }
+}
+
+fn Machine.next_wake(mut m: Machine) -> Option<i64> fails { Trouble } {
+    let seen: Vec<u64> = []
+    for t in m.threads { if t.state is .Waits { on } { mark(mut m.heap, on, mut seen) } }
+    let first: Option<i64> = .None
+    let i: u64 = 0
+    while i < seen.len() {
+        let at = seen[i]
+        i += 1
+        if !(m.heap[at].kind is .Gather | .Task) { continue }
+        if m.heap[at].kind is .Task && m.heap[at].items[0] is .Whole { .. } && m.heap[at].n > m.slept { first = .Some(std.num.min(first ?? std.i64.MAX, m.heap[at].n)) }
+        for k in 0..m.heap[at].items.len() { let of = m.heap[at].items[k]; mark(mut m.heap, of, mut seen) }
+        let of = m.heap[at].extra
+        mark(mut m.heap, of, mut seen)
+    }
+    for at in seen { m.heap[at].is_marked = false }
+    m.spend(seen.len())?
+    first
+}
+
+// ---- The answers of tools
+
+/// Whether there may be calls whose answers nobody has got yet.
+fn Machine.has_loose(m: Machine) -> bool { !m.unseen.is_empty() || m.unseen_coroutines > 0 }
+
+/// Puts the answers that came in the place of their calls, wherever those are. A program without `await`
+/// has made all of them in the statement where it is now, so that fails if one of them did.
+fn Machine.receive(mut m: Machine) fails { Trouble } {
+    m.has_answers = false
+    m.spend(m.heap.len() / 2)?
+    if !m.is_async {
+        let failure: Option<Value> = .None
+        for at in m.unseen { if m.heap[at].n == FAILED { if failure is .None { failure = .Some(m.heap[at].extra) }; m.heap[at].n = DONE } }
+        if failure is .Some(_) { m.held_back = failure }
+    }
+    for i in 0..m.stack.len() { let v = m.answer_of(m.stack[i]); m.stack[i] = v }
+    for i in 0..m.globals.len() { let v = m.answer_of(m.globals[i]); m.globals[i] = v }
+    for t in 0..m.threads.len() {
+        for i in 0..m.threads[t].stack.len() { let v = m.answer_of(m.threads[t].stack[i]); m.threads[t].stack[i] = v }
+        if m.threads[t].state is .Waits { on } { let v = m.answer_of(on); m.threads[t].state = .Waits(v) }
+    }
+    for at in 0..m.heap.len() {
+        for i in 0..m.heap[at].items.len() { let v = m.answer_of(m.heap[at].items[i]); m.heap[at].items[i] = v }
+        let v = m.answer_of(m.heap[at].extra)
+        m.heap[at].extra = v
+    }
+    m.result = m.answer_of(m.result)
+    if m.delivered is .Some(d) { m.delivered = .Some(match d { .Item { v } => .Item(m.answer_of(v)), .End { v } => .End(m.answer_of(v)) }) }
+    m.unseen.retain({ at => m.heap[at].n != DONE })
+}
+
+fn Machine.answer_of(m: Machine, v: Value) -> Value { if v is .Ref(at) && m.heap[at].kind is .ToolCall && m.heap[at].n == DONE { m.heap[at].extra } else { v } }
+
+/// A call or a coroutine that is somewhere inside of `v` and whose result is missing there.
+fn Machine.loose_in(mut m: Machine, v: Value) -> Option<Value> fails { Trouble } {
+    let seen: Vec<u64> = []
+    mark(mut m.heap, v, mut seen)
+    let i: u64 = 0
+    let steps: u64 = 0
+    let found: Option<Value> = .None
+    while i < seen.len() && found is .None {
+        let at = seen[i]
+        i += 1
+        match m.heap[at].kind {
+            .ToolCall | .Coroutine => found = .Some(.Ref(at))
+            .List | .Tuple | .Dict | .Values | .Items | .Iterator | .Enumerate | .Zip | .Exception => {
+                steps += m.heap[at].items.len()
+                for k in 0..m.heap[at].items.len() { let of = m.heap[at].items[k]; mark(mut m.heap, of, mut seen) }
+                let of = m.heap[at].extra
+                mark(mut m.heap, of, mut seen)
+            }
+            _ => {}
+        }
+    }
+    for at in seen { m.heap[at].is_marked = false }
+    m.spend(seen.len() + steps / 4)?
+    found
+}
+
+/// What a statement ends with. A program without `await` gets the answers of all calls that it made in it.
+fn Machine.settle(mut m: Machine) -> Turn fails { Trouble } {
+    if !m.is_async { return m.settle_all()? }
+    // Otherwise a call that is only assigned may be meant for later.
+    if !(m.codes[m.frame.code].ops[m.frame.pc] is .Pop | .Result) { return .IsReady }
+    let v = m.top()
+    if !m.waits(v) { return .IsReady }
+    if !m.is_done(v) { return m.wait_for(v)? }
+    let got = m.outcome(v)?
+    let n = m.stack.len()
+    m.stack[n - 1] = got
+    .IsReady
+}
+
+/// Waits for the calls that nobody has waited for, so that they fail where they were made.
+fn Machine.settle_all(mut m: Machine) -> Turn fails { Trouble } {
+    if m.unseen.is_empty() { return .IsReady }
+    if !m.is_async { return m.wait_for(.Ref(m.unseen[0]))? }
+    let own = m.unseen.filter({ at => is_identical(m.heap[at].items[1], .Whole(m.current.to_i64())) })
+    for at in own { if m.heap[at].n < DONE { return m.wait_for(.Ref(at))? } }
+    for at in own { let _ = m.outcome(.Ref(at))? }
+    .IsReady
+}
+
+// ---- Getting operands ready
+
+/// Which values on the stack an instruction looks at: every `step`th from `from` on, and from `deep` on also
+/// what is inside of them. Generators from `lists` on have to be lists.
+@derive(Copy)
+struct Operands { from: u64, to: u64, deep: u64 = std.u64.MAX, lists: u64 = std.u64.MAX, step: u64 = 1 }
+
+fn Machine.operands(mut m: Machine, op: Op) -> Option<Operands> fails { Trouble } {
+    let n = m.stack.len()
+    .Some(match op {
+        .Unary { .. } | .Attribute { .. } | .Iterate | .JumpIf { .. } | .JumpUnless { .. } | .KeepIf { .. } | .KeepUnless { .. } | .Enter => Operands { from: n - 1, to: n }
+        .Unpack { .. } | .UnpackAround { .. } => Operands { from: n - 1, to: n, lists: n - 1 }
+        .AddAll { kind } => Operands { from: n - 1, to: n, deep: if kind is .Set { n - 1 } else { std.u64.MAX }, lists: n - 1 }
+        .Compare { op: how } if how is .Is | .IsNot => Operands { from: n - 2, to: n }
+        .Binary { .. } | .Compare { .. } => Operands { from: n - 2, to: n, deep: n - 2 }
+        .Index | .SetIndex | .DropIndex => Operands { from: n - 2, to: n, deep: n - 1 }
+        .Slice => Operands { from: n - 3, to: n }
+        .Show { has_format, .. } => if has_format { Operands { from: n - 2, to: n, deep: n - 2 } } else { Operands { from: n - 1, to: n, deep: n - 1 } }
+        .Result => Operands { from: n - 1, to: n, deep: n - 1 }
+        .Add { kind, .. } if kind is .Dict => Operands { from: n - 2, to: n - 1, deep: n - 2 }
+        .Add { kind, .. } if kind is .Set => Operands { from: n - 1, to: n, deep: n - 1 }
+        .Group { kind, n: count } if kind is .Set => Operands { from: n - count, to: n, deep: n - count }
+        .Group { kind, n: count } if kind is .Dict => Operands { from: n - count * 2, to: n, deep: n - count * 2, step: 2 }
+        .Call { n: count, .. } => return m.native_operands(m.stack[n - count - 1], n - count, n)
+        .CallSpread => { let count = (whole_of(m.stack[n - 2]) ?? 0).to_u64(); return m.native_operands(m.stack[n - count - 3], n - count - 2, n - 2) }
+        .Method { name, n: count, .. } => {
+            let on = m.stack[n - count - 1]
+            if on is .Module { .. } { let f = m.attribute(on, m.names[name].clone())?; return m.native_operands(f, n - count, n) }
+            // With `await`, what is only put somewhere may be meant for later. Without, nothing may be put there if the call fails.
+            if m.is_async && m.kind(on) is .List && has_word(PUTTING, m.names[name]) { return .Some(Operands { from: n - count - 1, to: n - count, lists: if m.names[name] == "extend" { n - count } else { std.u64.MAX } }) }
+            Operands { from: n - count - 1, to: n, deep: n - count - 1, lists: n - count }
+        }
+        _ => return .None
+    })
+}
+
+/// Whether a function of Python's own waits for its arguments itself, or can use a generator as it is.
+@derive(Copy)
+enum Trait { Plain, Waits, TakesGenerators }
+
+fn trait_of(name: str) -> Trait { if name.starts_with("asyncio.") || name == "_begin" { .Waits } else if has_word(TAKES_GENERATORS, name) { .TakesGenerators } else { .Plain } }
+
+const PUTTING: str = " append appendleft insert extend "
+
+fn Machine.native_operands(m: Machine, f: Value, from: u64, to: u64) -> Option<Operands> {
+    let .Native { i } = f else { return .None }
+    if i >= NATIVES.len() { return .Some(Operands { from, to, deep: from }) }
+    if m.traits[i] is .Waits { return .None }
+    .Some(Operands { from, to, deep: from, lists: if m.traits[i] is .TakesGenerators { std.u64.MAX } else { from } })
+}
+
+/// Waits for what an instruction needs, and makes lists of generators where one is needed. If that takes
+/// something else to run first, the instruction comes again later.
+fn Machine.prepare(mut m: Machine, op: Op) -> Turn fails { Trouble } {
+    if op is .Settle { return m.settle()? }
+    if op is .SettleAll { return m.settle_all()? }
+    let .Some(needs) = m.operands(op)? else { return .IsReady }
+    let i = needs.from
+    while i < needs.to {
+        let v = m.stack[i]
+        if m.waits(v) { if m.is_done(v) { m.stack[i] = m.outcome(v)? } else { return m.wait_for(v)? } }
+        while i >= needs.deep && m.has_loose() {
+            let .Some(on) = m.loose_in(m.stack[i])? else { break }
+            if !m.is_done(on) { return m.wait_for(on)? }
+            let got = m.outcome(on)?
+            m.exchange(on, got)?
+        }
+        if m.kind(m.stack[i]) is .Generator {
+            let generator = m.stack[i]
+            if op is .Compare { op: how } && (how is .In | .NotIn) && i + 1 == needs.to { return m.filled_by("_sought", [generator, m.stack[i - 1]], i)? }
+            if i >= needs.lists { return m.filled_by("_list_of", [generator], i)? }
+        }
+        i += needs.step
+    }
+    .IsReady
+}
+
+/// Runs a function of ours first, whose result takes the place of an operand.
+fn Machine.filled_by(mut m: Machine, name: str, move args: Vec<Value>, slot: u64) -> Turn fails { Trouble } {
+    let .Some(f) = m.ours.get_cloned(name) else { return .IsReady }
+    m.frame.pc -= 1
+    m.enter(m.at(f), args, .Fill(slot))?
+    .GoesOn
+}
+
+/// Puts what came of a coroutine that nobody awaited in its place, wherever that is.
+fn Machine.exchange(mut m: Machine, old: Value, new: Value) fails { Trouble } {
+    m.spend(m.heap.len() / 2)?
+    for at in 0..m.heap.len() { for i in 0..m.heap[at].items.len() { if is_identical(m.heap[at].items[i], old) { m.heap[at].items[i] = new } } }
+}
+
+fn Machine.call_asyncio(mut m: Machine, name: str, move args: Vec<Value>, move kw: Vec<Named>) -> Value fails { Trouble } {
+    m.is_lazy = true
+    match name {
+        "asyncio.gather" => { let g = m.fitted("gather", [], kw, "return_exceptions", 0)?; let made = m.new_gather(args, m.truth(g[0]))?; m.begin(made); made }
+        "asyncio.create_task" | "asyncio.ensure_future" | "asyncio.shield" => { let g = m.fitted(last_part(name), args, kw, "coro name context", 1)?; let made = m.new_task("", g[0], .None)?; m.begin(made); made }
+        "asyncio.wait_for" => { let g = m.fitted("wait_for", args, kw, "fut timeout", 1)?; m.new_task("wait_for", g[0], if g[1] is .Unbound | .Nothing { .None } else { .Some(microseconds(m.real_arg(g[1])?)) })? }
+        "asyncio.sleep" => { let g = m.fitted("sleep", args, kw, "delay result", 1)?; m.new_task("sleep", if g[1] is .Unbound { .Nothing } else { g[1] }, .Some(microseconds(m.real_arg(g[0])?)))? }
+        "asyncio.iscoroutine" => { let g = m.fitted("iscoroutine", args, kw, "obj", 1)?; .Truth(m.waits(g[0])) }
+        "contextlib.suppress" => { let kinds = m.tuple(args); m.add(Object { kind: .Manager, text: "suppress", items: [kinds] }) }
+        "contextlib.nullcontext" => { let g = m.fitted("nullcontext", args, kw, "enter_result", 0)?; m.add(Object { kind: .Manager, text: "nullcontext", items: [if g[0] is .Unbound { .Nothing } else { g[0] }] }) }
+        _ => m.add(Object { kind: .Manager, text: last_part(name) })
+    }
+}
+
+fn microseconds(seconds: f64) -> i64 { if seconds > 0.0 { std.num.min(seconds * 1000000.0, 1.0e15).to_i64() } else { 0 } }
+
+/// The methods of tasks, coroutines and calls.
+fn Machine.task_method(mut m: Machine, on: Value, name: str, move args: Vec<Value>) fails { Trouble } {
+    let v: Value = match name {
+        "result" => { if !m.is_done(on) { return m.call_ours("_awaited", [on])? }; m.outcome(on)? }
+        "exception" => { if !m.is_done(on) { return m.call_ours("_failure", [on])? }; let got = try m.outcome(on); match got { .Err(.Raised { e }) => e, .Err(.Wrong { kind, why }) => m.exception(kind, why), _ => .Nothing } }
+        "done" => .Truth(m.is_done(on))
+        "cancel" => .Truth(m.cancel(on))
+        "cancelled" => { if !m.is_done(on) { return m.stack.push(.Truth(false)) }; let got = try m.outcome(on); .Truth(match got { .Err(.Raised { e }) => m.type_name(e) == "CancelledError", .Err(.Wrong { kind, .. }) => kind == "asyncio.CancelledError", _ => false }) }
+        _ => fail wrong("AttributeError", "$name isn't supported here. Await the task instead")
+    }
+    m.stack.push(v)
+}

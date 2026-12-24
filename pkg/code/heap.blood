@@ -1,0 +1,353 @@
+namespace agent.code
+
+/// What a program calculates with. Anything that isn't a number or alike is an object on the heap.
+@derive(Copy)
+enum Value { Unbound, Nothing, Truth { is_true: bool }, Whole { n: i64 }, Real { x: f64 }, Native { i: u64 }, Module { i: u64 }, Ref { at: u64 } }
+
+@derive(Copy, Eq, Show)
+enum Kind {
+    Free, Text, List, Tuple, Dict, Set, FrozenSet, Range, Slice, Function, Method, Cell, Iterator, Enumerate, Zip, Generator, Coroutine, ToolCall, Gather, Task
+    Exception, Keys, Values, Items, Date, TimeOfDay, DateTime, TimeDelta, TimeZone, Decimal, Pattern, Match, Manager
+}
+
+/// Something on the heap. What the fields hold depends on the kind:
+///
+/// - Text: `n` is how many characters `text` has. The last that was looked for is the `first`, at the byte `used`.
+/// - Dict: `items` are keys and values in turns, `n` is how many keys there are, `table` finds them.
+///   `text` is empty, `Counter` or `defaultdict`, and `extra` makes the values that are missing.
+///   `used` is how many places of `table` aren't empty, and `first` where the first key is that wasn't removed.
+/// - Set: the same with keys only.
+/// - Range and Slice: `items` are the three numbers.
+/// - Function: `n` is its code, `items` are the cells it was brought and then its defaults.
+/// - Method: `extra` is what it belongs to, and `text` its name.
+/// - Iterator: `extra` is what it goes through, and `n` how far it got. `items[0]` is a dict's size.
+/// - Enumerate and Zip: `items` are the iterators below, `n` the next number, and `extra` how many of these
+///   are inside of each other.
+/// - Generator and Coroutine: `n` is one of the four below. `items[0]` is its thread, and `extra` its result.
+/// - ToolCall: `n` is one of the four below, `text` the tool, `extra` the result. `items` are its number
+///   and the thread that made it.
+/// - Gather and Task: see `waiting.blood`.
+/// - Exception: `text` is its type, `items` its arguments, `extra` what caused it.
+/// - Keys, Values and Items: `extra` is the dict.
+/// - Decimal: see [[Machine.new_decimal]].
+/// - Date: `n` are days. DateTime: microseconds, with the offset from UTC in seconds in `extra`.
+struct Object { kind: Kind, is_marked: bool = false, is_seen: bool = false, used: u32 = 0, first: u32 = 0, n: i64 = 0, text: str = "", items: Vec<Value> = [], extra: Value = .Nothing, table: Vec<u32> = [] }
+
+const NEW: i64 = 0
+const RUNNING: i64 = 1
+const DONE: i64 = 2
+const FAILED: i64 = 3
+
+/// How a program fails, or why it can't go on.
+enum Trouble {
+    Raised { e: Value }
+    /// An exception that isn't on the heap yet.
+    Wrong { kind: str, why: str }
+    /// The program can't catch this.
+    Stopped { why: str }
+}
+
+fn wrong(kind: str, why: str) -> Trouble { .Wrong { kind: kind.clone(), why: why.clone() } }
+
+const OBJECT_BYTES: u64 = 128
+const VALUE_BYTES: u64 = 16
+
+fn Object.bytes(o: Object) -> u64 { OBJECT_BYTES + o.text.len() + o.items.cap() * VALUE_BYTES + o.table.cap() * 4 }
+
+fn Machine.add(mut m: Machine, move o: Object) -> Value {
+    m.bytes += o.bytes()
+    let at = m.free.pop() ?? std.u64.MAX
+    if at == std.u64.MAX { m.heap.push(o); return .Ref(m.heap.len() - 1) }
+    m.heap[at] = o
+    .Ref(at)
+}
+
+/// Makes sure that this many bytes can be had, before something large is made.
+fn Machine.room(mut m: Machine, bytes: u64) fails { Trouble } {
+    if bytes > m.limits.bytes || m.bytes.saturating_add(bytes) > m.limits.bytes * 2 { fail out_of_memory() }
+    m.spend(bytes / 64)?
+}
+
+/// Counts work that one instruction does besides being one, and stops the program if it was too much.
+fn Machine.spend(mut m: Machine, steps: u64) fails { Trouble } {
+    m.steps = m.steps.saturating_add(steps)
+    if m.steps > m.limits.steps { fail out_of_time() }
+}
+
+/// Counts that something got larger that is on the heap already.
+fn Machine.grew(mut m: Machine, values: u64) fails { Trouble } {
+    m.bytes += values * VALUE_BYTES
+    if m.bytes > m.limits.bytes * 2 { fail out_of_memory() }
+}
+
+/// What time it is for the program. It only passes when the program sleeps.
+fn Machine.time(m: Machine) -> i64 fails { Trouble } {
+    let .Some(now) = m.now else { fail wrong("RuntimeError", "there is no clock here. If a tool tells the time, call that") }
+    now.saturating_add(m.slept)
+}
+
+fn out_of_memory() -> Trouble { .Stopped { why: "MemoryError: the program used too much memory" } }
+fn out_of_time() -> Trouble { .Stopped { why: "TimeoutError: the program ran for too long" } }
+
+fn Machine.text(mut m: Machine, move s: str) -> Value {
+    let n = std.text.char_count(s).to_i64()
+    m.add(Object { kind: .Text, n, text: s })
+}
+
+fn Machine.list(mut m: Machine, move items: Vec<Value>) -> Value { m.add(Object { kind: .List, items }) }
+fn Machine.tuple(mut m: Machine, move items: Vec<Value>) -> Value { m.add(Object { kind: .Tuple, items }) }
+
+fn Machine.kind(m: Machine, v: Value) -> Kind { if v is .Ref(at) { m.heap[at].kind } else { .Free } }
+fn Machine.is_text(m: Machine, v: Value) -> bool { m.kind(v) is .Text }
+
+/// The text of a text object. Only for values that are known to be one.
+fn Machine.chars(m: Machine, v: Value) -> view str { if v is .Ref(at) { m.heap[at].text } else { "" } }
+fn Machine.at(_m: Machine, v: Value) -> u64 { if v is .Ref(at) { at } else { 0 } }
+
+/// Frees what nothing refers to any more. This may only run between two instructions, since values that
+/// are only in a local variable of ours would be lost.
+fn Machine.sweep(mut m: Machine) fails { Trouble } {
+    let open: Vec<u64> = []
+    for v in m.stack { mark(mut m.heap, v, mut open) }
+    for v in m.literals { mark(mut m.heap, v, mut open) }
+    for v in m.globals { mark(mut m.heap, v, mut open) }
+    for v in m.ours.values_view() { mark(mut m.heap, v, mut open) }
+    for at in m.unseen { mark(mut m.heap, .Ref(at), mut open) }
+    for at in m.waiting_calls { mark(mut m.heap, .Ref(at), mut open) }
+    mark(mut m.heap, m.result, mut open)
+    if m.delivered is .Some(d) { mark(mut m.heap, d.value(), mut open) }
+    if m.held_back is .Some(e) { mark(mut m.heap, e, mut open) }
+    for t in m.threads {
+        if t.interrupt is .Some(e) { mark(mut m.heap, e, mut open) }
+        if t.state is .Idle | .Over { continue }
+        for v in t.stack { mark(mut m.heap, v, mut open) }
+        if t.state is .Waits { on } { mark(mut m.heap, on, mut open) }
+        if t.object != std.u64.MAX { mark(mut m.heap, .Ref(t.object), mut open) }
+    }
+    let walked: u64 = 0
+    while !open.is_empty() {
+        let at = open.pop() ?? 0
+        walked += m.heap[at].items.len()
+        for i in 0..m.heap[at].items.len() { let v = m.heap[at].items[i]; mark(mut m.heap, v, mut open) }
+        let extra = m.heap[at].extra
+        mark(mut m.heap, extra, mut open)
+        if (m.heap[at].kind is .Generator | .Coroutine) && m.heap[at].n < DONE {
+            let thread = m.thread_of(at)
+            if m.threads[thread].state is .Idle { for v in m.threads[thread].stack { mark(mut m.heap, v, mut open) } }
+        }
+    }
+    let bytes = m.kept
+    for at in 0..m.heap.len() {
+        if m.heap[at].is_marked { m.heap[at].is_marked = false; bytes += m.heap[at].bytes(); continue }
+        if m.heap[at].kind is .Free { continue }
+        if m.heap[at].kind is .Coroutine && !m.heap[at].is_seen { m.unseen_coroutines -= 1 }
+        if (m.heap[at].kind is .Generator | .Coroutine) && m.heap[at].n < DONE { let thread = m.thread_of(at); m.threads[thread] = Thread { state: .Over }; m.spare.push(thread) }
+        m.heap[at] = Object { kind: .Free }
+        m.free.push(at)
+    }
+    m.bytes = bytes
+    m.spend((m.heap.len() + walked) / 8)?
+    if bytes > m.limits.bytes { fail out_of_memory() }
+    m.next_sweep = std.num.min(m.limits.bytes, std.num.max(bytes * 2, SMALLEST_SWEEP))
+}
+
+const SMALLEST_SWEEP: u64 = 8000000
+
+fn mark(mut heap: Vec<Object>, v: Value, mut open: Vec<u64>) {
+    if v is .Ref(at) && !heap[at].is_marked { heap[at].is_marked = true; open.push(at) }
+}
+
+// ---- Dicts and sets
+
+fn Kind.is_set(k: Kind) -> bool { k is .Set | .FrozenSet }
+
+/// How many places of `items` go with one key.
+fn Object.width(o: Object) -> u64 { if o.kind is .Dict { 2 } else { 1 } }
+
+const EMPTY_PLACE: u32 = 0
+const DEEPEST_VALUE: u64 = 100
+
+fn too_deep() -> Trouble { wrong("RecursionError", "maximum recursion depth exceeded") }
+
+@overflow(wrap)
+fn mixed(h: u64) -> u64 {
+    let x = (h ^ (h >> 32)) * 0x9E3779B97F4A7C15
+    x ^ (x >> 29)
+}
+
+@overflow(wrap)
+fn hash_text(s: str) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()) * 0x100000001B3 }
+    mixed(h)
+}
+
+fn hash_real(x: f64) -> u64 {
+    if x == x.trunc() && x.abs() < 9.0e18 { return mixed(x.to_i64().cast_unsigned()) }
+    mixed(x.to_bits())
+}
+
+fn Machine.hash(mut m: Machine, v: Value, depth: u64) -> u64 fails { Trouble } {
+    if depth > DEEPEST_VALUE { fail too_deep() }
+    let .Ref(at) = v else { return hash_plain(v) }
+    match m.heap[at].kind {
+        .Text => { m.spend(m.heap[at].text.len() / 16)?; hash_text(m.heap[at].text) }
+        .Tuple => {
+            let h: u64 = 0x7E57
+            for i in 0..m.heap[at].items.len() { m.spend(1)?; let item = m.heap[at].items[i]; h = mixed(h ^ m.hash(item, depth + 1)?) }
+            h
+        }
+        .FrozenSet => {
+            let h: u64 = 0x5E7
+            for i in 0..m.heap[at].items.len() { m.spend(1)?; let item = m.heap[at].items[i]; if !(item is .Unbound) { h ^= m.hash(item, depth + 1)? } }
+            h
+        }
+        .Date | .TimeOfDay | .DateTime | .TimeDelta => mixed(m.heap[at].n.cast_unsigned() ^ 0xDA7E)
+        .Decimal => {
+            let d = m.decimal_at(at)
+            if d.is_integer() && (try d.to_i64_trunc()) is .Ok(n) { mixed(n.cast_unsigned()) } else { hash_real(d.to_f64()) }
+        }
+        .List | .Dict | .Set | .Slice | .Keys | .Values | .Items => fail wrong("TypeError", "unhashable type: '${m.type_name(v)}'")
+        _ => hash_plain(v)
+    }
+}
+
+/// The hash of what isn't compared by what is in it.
+@overflow(wrap)
+fn hash_plain(v: Value) -> u64 {
+    match v {
+        .Unbound | .Nothing => 0x51ED27
+        .Truth { is_true } => mixed(if is_true { 1 } else { 0 })
+        .Whole { n } => mixed(n.cast_unsigned())
+        .Real { x } => hash_real(x)
+        .Native { i } => mixed(i + 0xA11CE)
+        .Module { i } => mixed(i + 0xB0B)
+        .Ref { at } => mixed(at + 0x0B1EC7)
+    }
+}
+
+/// Where in the items of a dict or set a key is.
+fn Machine.find(mut m: Machine, at: u64, key: Value) -> Option<u64> fails { Trouble } {
+    m.spend(1)?
+    let h = m.hash(key, 0)?
+    let size = m.heap[at].table.len()
+    if size == 0 { return .None }
+    let place = h & (size - 1)
+    loop {
+        let entry = m.heap[at].table[place]
+        if entry == EMPTY_PLACE { return .None }
+        let i = entry.to_u64() - 1
+        // The place may have been given back.
+        if i < m.heap[at].items.len() {
+            let other = m.heap[at].items[i]
+            if m.is_same_key(other, key)? { return .Some(i) }
+        }
+        m.spend(1)?
+        place = (place + 1) & (size - 1)
+    }
+}
+
+fn Machine.is_same_key(mut m: Machine, a: Value, b: Value) -> bool fails { Trouble } {
+    if a is .Whole { n: x } && b is .Whole { n: y } { return x == y }
+    if a is .Unbound { return false }
+    if a is .Ref { at: x } && b is .Ref { at: y } {
+        if x == y { return true }
+        if m.heap[x].kind is .Text && m.heap[y].kind is .Text { return m.same_text(x, y)? }
+    }
+    m.equal_inside(a, b, 0)?
+}
+
+fn Machine.same_text(mut m: Machine, x: u64, y: u64) -> bool fails { Trouble } {
+    if m.heap[x].text.len() != m.heap[y].text.len() { return false }
+    m.spend(m.heap[x].text.len() / 32)?
+    m.heap[x].text == m.heap[y].text
+}
+
+/// Makes the table new, without what was removed, for at least one more key.
+fn Machine.rebuild(mut m: Machine, at: u64) fails { Trouble } {
+    let width = m.heap[at].width()
+    let items: Vec<Value> = Vec.with_capacity(m.heap[at].n.to_u64() * width + width)
+    let i = m.heap[at].first.to_u64() * width
+    while i < m.heap[at].items.len() {
+        if !(m.heap[at].items[i] is .Unbound) { for k in 0..width { items.push(m.heap[at].items[i + k]) } }
+        i += width
+    }
+    let size: u64 = 8
+    while size < (items.len() / width + 1) * 2 { size *= 2 }
+    let table: Vec<u32> = Vec.filled(size, EMPTY_PLACE)
+    let j: u64 = 0
+    while j < items.len() {
+        let place = m.hash(items[j], 0)? & (size - 1)
+        while table[place] != EMPTY_PLACE { place = (place + 1) & (size - 1) }
+        table[place] = (j + 1).to_u32()
+        j += width
+    }
+    m.spend(items.len())?
+    m.bytes += table.len() * 4 + items.len() * VALUE_BYTES
+    m.heap[at].used = (items.len() / width).to_u32()
+    m.heap[at].first = 0
+    m.heap[at].items = items
+    m.heap[at].table = table
+}
+
+/// Puts a key into a dict or set, with its value if it's a dict.
+fn Machine.put(mut m: Machine, at: u64, key: Value, value: Value) fails { Trouble } {
+    if m.find(at, key)? is .Some(i) { if m.heap[at].kind is .Dict { m.heap[at].items[i + 1] = value }; return }
+    let width = m.heap[at].width()
+    if (m.heap[at].used.to_u64() + 1) * 3 > m.heap[at].table.len() * 2 { m.rebuild(at)? }
+    let size = m.heap[at].table.len()
+    let place = m.hash(key, 0)? & (size - 1)
+    while m.heap[at].table[place] != EMPTY_PLACE { place = (place + 1) & (size - 1) }
+    m.heap[at].table[place] = (m.heap[at].items.len() + 1).to_u32()
+    m.heap[at].items.push(key)
+    if width == 2 { m.heap[at].items.push(value) }
+    m.heap[at].n += 1
+    m.heap[at].used += 1
+    m.grew(width)?
+}
+
+/// Takes a key out. Its place stays in the table, so that others are still found.
+fn Machine.take(mut m: Machine, at: u64, key: Value) -> Option<Value> fails { Trouble } {
+    let .Some(i) = m.find(at, key)? else { return .None }
+    let value = if m.heap[at].kind is .Dict { m.heap[at].items[i + 1] } else { key }
+    m.remove_at(at, i)
+    .Some(value)
+}
+
+/// Takes out what is at `i`. What was removed at either end is given back, so that taking everything out
+/// one by one doesn't have to pass it each time.
+fn Machine.remove_at(mut m: Machine, at: u64, i: u64) {
+    let width = m.heap[at].width()
+    for k in 0..width { m.heap[at].items[i + k] = .Unbound }
+    m.heap[at].n -= 1
+    if m.heap[at].n == 0 { return m.empty(at) }
+    let len = m.heap[at].items.len()
+    while m.heap[at].items[len - width] is .Unbound { len -= width }
+    m.heap[at].items.truncate(len)
+    let first = m.heap[at].first.to_u64()
+    while m.heap[at].items[first * width] is .Unbound { first += 1 }
+    m.heap[at].first = first.to_u32()
+}
+
+fn Machine.empty(mut m: Machine, at: u64) {
+    m.heap[at].items.clear()
+    m.heap[at].table.clear()
+    m.heap[at].n = 0
+    m.heap[at].used = 0
+    m.heap[at].first = 0
+}
+
+fn Machine.value_of(mut m: Machine, at: u64, key: Value) -> Option<Value> fails { Trouble } {
+    if m.find(at, key)? is .Some(i) { .Some(m.heap[at].items[i + 1]) } else { .None }
+}
+
+fn Machine.new_dict(mut m: Machine) -> Value { m.add(Object { kind: .Dict }) }
+
+/// The keys of a dict or set, or the items of a list or tuple.
+fn Machine.keys_at(m: Machine, at: u64) -> Vec<Value> {
+    let keys: Vec<Value> = Vec.with_capacity(m.heap[at].items.len() / m.heap[at].width())
+    let width = m.heap[at].width()
+    let i = m.heap[at].first.to_u64() * width
+    while i < m.heap[at].items.len() { if !(m.heap[at].items[i] is .Unbound) { keys.push(m.heap[at].items[i]) }; i += width }
+    keys
+}
