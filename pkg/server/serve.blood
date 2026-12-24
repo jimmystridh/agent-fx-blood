@@ -136,9 +136,12 @@ fn prepare() needs { sql.Db, Log, std.sys.Clock } fails { Misconfigured } {
 pub fn serve(move config: Config) needs { Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     match config.database {
         .File { path } => {
-            try {
-                provide { sql.sqlite.Open(path, readers: FILE_READERS) } { serve_with(config.port, config.limits)? }
-            } catch { Misconfigured { why } => fail Misconfigured { why }, e => fail Misconfigured { why: "the file $path can't be used as a database: $e" } }
+            for attempt in 1..=STARTUP_ATTEMPTS {
+                if serve_from_file(path, config.port, config.limits)? { return }
+                Log.write(LogEntry { severity: .Warning, message: "another program is using the file $path (attempt $attempt)" })
+                std.sys.Clock.sleep(std.time.millis(1000))
+            }
+            fail Misconfigured { why: "another program keeps using the file $path" }
         }
         .Postgres { config: database, connections } => {
             let pool_config = sql.pg.PoolConfig { pg: database, max_size: connections, acquire_timeout_ms: 10000, test_on_checkout: true }
@@ -150,6 +153,19 @@ pub fn serve(move config: Config) needs { Agents, Log, SignIn, Traces, agent.mod
 }
 
 const FILE_READERS: u64 = 4
+
+/// Serves until it's told to stop. Returns false if the file is taken, which it may be for a moment: by a
+/// backup, or by the server that this one replaces.
+fn serve_from_file(path: str, port: u16, limits: Limits) -> bool needs { Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+    try {
+        provide { sql.sqlite.Open(path, readers: FILE_READERS) } { serve_with(port, limits)? }
+        true
+    } catch {
+        Misconfigured { why } => fail Misconfigured { why }
+        sql.Error.Busy => false
+        e => fail Misconfigured { why: "the file $path can't be used as a database: $e" }
+    }
+}
 
 fn serve_with(port: u16, limits: Limits) needs { sql.Db, Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     let program = std.sys.Process.self_path() catch { _ => fail Misconfigured { why: "the program can't find itself" } }

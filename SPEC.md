@@ -552,7 +552,7 @@ There are also `said` (messages during a run), `decisions` (the user's answers),
 
 Facts and documents are kept until the user deletes them.
 
-**Without Postgres:** `DATABASE_FILE=agents.db` keeps everything in one SQLite file instead. All features work, and it passes the same tests, but only one server can use the file. Search in documents looks at words by their beginning, without Postgres's knowledge of Swedish and English. On Cloud Run the server refuses to start like this, since the file would be lost.
+**Without Postgres:** `DATABASE_FILE=agents.db` keeps everything in one SQLite file instead. All features work, and it passes the same tests, but only one server can use the file. If something else has it when the server starts, it tries again for half a minute. Search in documents looks at words by their beginning, without Postgres's knowledge of Swedish and English. On Cloud Run the server refuses to start like this, since the file would be lost.
 
 **Going back to a version from before M7:** it doesn't know the status `waiting`, so conversations that wait would stay locked. End those first, with `UPDATE runs SET status = 'cancelled' WHERE status = 'waiting'`.
 
@@ -724,7 +724,7 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 
 | Claim | Result |
 |---|---|
-| All suites | 236 unit tests, and 84 server, 36 page, 22 MCP, 21 protocol, 18 Telegram, 16 provider, 10 Foundry, 9 Claude Code and 8 trace tests pass on macOS arm64. The server and protocol tests also pass with the conversations in one file. CI runs them on Linux x86-64. The type check is clean. Lint only has advice, such as about failures that are ignored on purpose. |
+| All suites | 236 unit tests, and 87 server, 36 page, 22 MCP, 21 protocol, 18 Telegram, 16 provider, 10 Foundry, 9 Claude Code and 8 trace tests pass on macOS arm64. The server and protocol tests also pass with the conversations in one file. CI runs them on Linux x86-64. The type check is clean. Lint only has advice, such as about failures that are ignored on purpose. |
 | Hostile and very large requests on Linux, in 1 GiB | All refused or answered, and the server never stopped. Memory peaked at 543 MB, with eight answers about 9 MB of files each at once. |
 | Two versions on one database | Conversations move between them both ways, and the old one's runs go on in the new one. From M7 on, one that waits for approval can't go back (section 5.8). |
 | The model APIs | Gemini and Claude on Google Cloud with real models. OpenAI, Claude's own API, Azure, Foundry, Bedrock and Mistral only against stand-ins, which check each request with the providers' published types, or Amazon's own signing code. |

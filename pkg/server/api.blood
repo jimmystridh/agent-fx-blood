@@ -345,7 +345,13 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
             for c in conversations(caller.id)? { listed.push(Conversation { id: c.id.clone(), title: title_of(body_as<agent.Message>(c.question)?), updated_ms: c.updated_ms, waiting: c.waiting }) }
             .Reply(http.Response.json(200, Conversations { sessions: listed }))
         }
-        FORGET => if delete_session(id, caller.id)? { .Reply(http.Response.status(204)) } else { problem(404, "no_session", "There is no such conversation.") }
+        FORGET => {
+            let active = active_run(id)?
+            if !delete_session(id, caller.id)? { return problem(404, "no_session", "There is no such conversation.") }
+            // Nothing else would tell those who listen to a run that hasn't begun.
+            if active is .Some(run) { Hub.gone(run) }
+            .Reply(http.Response.status(204))
+        }
         PAST_RUNS => {
             if !session_exists(id, caller.id)? { return problem(404, "no_session", "There is no such conversation.") }
             let runs = runs_of(id, query_param(req, "before") ?? "")?
@@ -400,8 +406,9 @@ fn answer(meta: http.RequestMeta, req: http.Request, caller: Caller, jobs: std.s
                 .Misfit { why } => return problem(422, "unfit_answer", why)
                 .Taken => {}
             }
+            let status = status_of(id, caller.id)? ?? ""
             let _ = jobs.try_send(id.clone())
-            .Reply(http.Response.json(200, RunStatus { status: status_of(id, caller.id)? ?? "" }))
+            .Reply(http.Response.json(200, RunStatus { status }))
         }
         SUGGESTIONS => {
             if status_of(id, caller.id)?.is_none() { return problem(404, "no_run", "There is no such run.") }

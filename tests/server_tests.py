@@ -8,7 +8,7 @@ as those from a browser and IAP, and both programs are stopped at the same time,
 Needs PGHOST, PGPORT, PGUSER and PGPASSWORD for a Postgres it may create databases in. With
 STORAGE=file, the servers keep everything in files instead, and only the sqlite3 program is needed.
 """
-import base64, concurrent.futures, http.client, json, os, pathlib, signal, socket, subprocess, sys, tempfile, threading, time, uuid
+import base64, concurrent.futures, http.client, json, os, pathlib, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, uuid
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import mock_model
 
@@ -367,10 +367,16 @@ def conversations_are_listed_and_deleted(s, database):
         assert s.call("DELETE", f"/v1/sessions/{first}")[0] == 404 and s.call("GET", f"/v1/sessions/{first}/runs")[0] == 404
         assert ann.call("DELETE", f"/v1/sessions/{first}")[0] == 204 and ann.call("GET", f"/v1/sessions/{first}")[0] == 404
         assert [l["id"] for l in ann.call("GET", "/v1/sessions")[1]["sessions"]] == [second]
-        run, stream = ann.start(second, 'tools [["hang", {}]]'); until(lambda: ann.workers())
         assert ann.call("DELETE", f"/v1/sessions/{second}")[0] == 204
-        until(lambda: not ann.workers(), 8)
     finally: ann.kill()
+
+def the_worker_of_a_deleted_conversation_is_stopped(database):
+    s = Server(database).ready()
+    try:
+        session = s.session(); s.start(session, 'tools [["hang", {}]]'); until(lambda: s.workers())
+        assert s.call("DELETE", f"/v1/sessions/{session}")[0] == 204
+        until(lambda: not s.workers(), 8)
+    finally: s.kill()
 
 def a_tool_that_prints_fails_the_run(s):
     assert "unexpected" in outcome(s.ask('tools [["babble", {}]]'))["error"]
@@ -576,6 +582,14 @@ def sign_in_cannot_be_switched_off_on_cloud_run(database):
         s = Server(database, **settings)
         try: assert s.process.wait(10) == 1 and complaint in s.output()
         finally: s.kill()
+
+def a_server_waits_for_a_file_that_is_taken(database):
+    path = FOLDER / f"taken-{database}.db"; other = sqlite3.connect(path, isolation_level=None); other.execute("BEGIN EXCLUSIVE")
+    s = Server(database, DATABASE_FILE=path)
+    try:
+        time.sleep(7); assert s.process.poll() is None and "another program is using the file" in s.output(), s.output()
+        other.execute("COMMIT"); s.ready(); assert outcome(s.ask("say hi"))["status"] == "completed"
+    finally: other.close(); s.kill()
 
 def requests_without_a_token_are_refused(database):
     s = Server(database, DEV_USER=None, IAP_AUDIENCE="/projects/1/locations/x/services/y", IAP_KEYS_URL="http://127.0.0.1:1/keys").ready()
@@ -961,6 +975,14 @@ def a_program_hears_that_its_conversation_was_deleted(s, database):
     asked = time.monotonic(); said = reply.read().decode()
     assert "The conversation was deleted." in said and time.monotonic() - asked < 3, said[-300:]
 
+def a_program_hears_that_its_queued_conversation_was_deleted(database):
+    s = Server(database, ACTIVE_RUNS=1).ready()
+    try:
+        busy, stream = s.start(s.session(), "say " + "w " * 400); next(e for e in stream if e["type"] == "text.delta")
+        a_program_hears_that_its_conversation_was_deleted(s, database)
+        assert s.call("DELETE", f"/v1/runs/{busy}")[0] == 202
+    finally: s.kill()
+
 def words_during_a_run_are_answered_in_it(s):
     session = s.session()
     run, stream = s.start(session, "say " + "w " * 30)
@@ -1119,9 +1141,9 @@ SHARED = [an_agent_asks_and_waits_for_an_answer, a_workflow_has_a_form_filled_in
           a_running_answer_is_only_told_once, a_worker_waits_until_its_tool_call_is_saved, conversations_are_listed_and_deleted, a_tool_that_prints_fails_the_run, model_errors_reach_the_user, a_run_can_be_cancelled, one_run_at_a_time, bad_requests_are_refused,
           unusual_text_survives, closed_browsers_are_forgotten, many_runs_at_once, a_failed_run_does_not_break_the_conversation, others_cannot_see_it]
 OWN = [an_answer_that_waits_holds_nothing_and_outlives_its_server, an_approval_can_be_given_to_another_server, a_killed_server_keeps_what_was_approved,
-       documents_are_found_by_what_they_mean, another_server_can_show_a_run, heavy_runs_take_turns, starting_leaves_the_tables_alone, a_killed_server_loses_nothing, a_lost_database_connection_does_not_stop_a_run, viewers_of_a_deleted_conversation_are_let_go, a_deployment_in_mid_answer_loses_nothing, a_short_answer_finishes_during_shutdown, a_run_that_takes_too_long_is_stopped, a_killed_workflow_repeats_nothing_that_finished,
+       documents_are_found_by_what_they_mean, another_server_can_show_a_run, heavy_runs_take_turns, starting_leaves_the_tables_alone, a_killed_server_loses_nothing, a_lost_database_connection_does_not_stop_a_run, viewers_of_a_deleted_conversation_are_let_go, the_worker_of_a_deleted_conversation_is_stopped, a_program_hears_that_its_queued_conversation_was_deleted, a_deployment_in_mid_answer_loses_nothing, a_short_answer_finishes_during_shutdown, a_run_that_takes_too_long_is_stopped, a_killed_workflow_repeats_nothing_that_finished,
        a_tool_that_takes_too_long_is_reported_to_the_model, old_conversations_are_deleted,
-       runs_wait_for_a_free_place, sign_in_cannot_be_switched_off_on_cloud_run, requests_without_a_token_are_refused, iap_tokens_are_checked]
+       runs_wait_for_a_free_place, a_server_waits_for_a_file_that_is_taken, sign_in_cannot_be_switched_off_on_cloud_run, requests_without_a_token_are_refused, iap_tokens_are_checked]
 
 NEEDS_POSTGRES = [a_lost_database_connection_does_not_stop_a_run, starting_leaves_the_tables_alone]
 
