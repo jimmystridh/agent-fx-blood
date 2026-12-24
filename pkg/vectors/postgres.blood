@@ -1,0 +1,162 @@
+namespace agent.vectors
+
+/// Keeps the records in Postgres, without any extension. A search compares one bit for each number first,
+/// and the numbers themselves only for the nearest records.
+pub layer Vectors.InPostgres(config: pg.Config): Vectors needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let is_set_up: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
+
+    fn put(collection: str, records: Vec<Record>) fails { VectorError } {
+        let problem: Option<VectorError> = try {
+            provide { sql.pg.OpenWithRoots(pool_for(config), tls.TrustStore.new()) } {
+                set_up(is_set_up)?
+                sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+                    // Two that begin a collection at the same time have to agree on the length.
+                    let _ = sql.scalar<i64>("SELECT count(*) FROM (SELECT pg_advisory_xact_lock(hashtextextended(?, 7))) locked", [sql.text(collection)])?
+                    let checked = try check(records, known_length(collection)?)
+                    if checked is .Err(e) { return .Some(e.clone()) }
+                    for r in records {
+                        let _ = sql.exec(
+                            "INSERT INTO vector_records(collection, id, body, fields, words, vector, bits) VALUES(?, ?, ?, ?::text::jsonb, array_to_tsvector(ARRAY(SELECT json_array_elements_text(?::text::json))), ?::bytea, ?::text::varbit) ON CONFLICT (collection, id) DO UPDATE SET body = excluded.body, fields = excluded.fields, words = excluded.words, vector = excluded.vector, bits = excluded.bits",
+                            [sql.text(collection), sql.text(r.id), sql.text(r.text), sql.text(r.fields), sql.text(std.json.encode(words_in(r.text))), packed(r.vector), if r.vector.is_empty() { sql.null() } else { sql.text(bits_of(r.vector)) }],
+                        )?
+                    }
+                    .None
+                } })?
+            }
+        } catch { e => fail not_kept(e) }
+        if problem is .Some(e) { fail e }
+    }
+    fn get(collection: str, ids: Vec<str>) -> Vec<Record> fails { VectorError } {
+        try {
+            provide { sql.pg.OpenWithRoots(pool_for(config), tls.TrustStore.new()) } {
+                set_up(is_set_up)?
+                those(records_of(sql.query_as<Row>("$SELECT_RECORDS AND id = ANY(ARRAY(SELECT json_array_elements_text(?::text::json)))", [sql.text(collection), sql.text(std.json.encode(ids))])?), ids)
+            }
+        } catch { e => fail not_kept(e) }
+    }
+    fn list(collection: str, filter: Option<Filter>, order: Vec<Order>, top: u64, skip: u64) -> Vec<Record> fails { VectorError } {
+        let asked = Asked { sql: "$SELECT_RECORDS", values: [sql.text(collection)] }
+        asked.where_fits(filter)
+        asked.sql.push(" ORDER BY ")
+        for o in order {
+            let way = if o.descending { "DESC" } else { "ASC" }
+            asked.sql.push("CASE jsonb_typeof(fields->(?::text)) WHEN 'number' THEN 0 WHEN 'string' THEN 1 ELSE 2 END, CASE WHEN jsonb_typeof(fields->(?::text)) = 'number' THEN (fields->>(?::text))::numeric END $way, CASE WHEN jsonb_typeof(fields->(?::text)) = 'string' THEN fields->>(?::text) END COLLATE \"C\" $way, ")
+            for _ in 0..5 { asked.values.push(sql.text(o.field)) }
+        }
+        asked.sql.push("id LIMIT ? OFFSET ?")
+        asked.values.push(sql.int(at_most(top)))
+        asked.values.push(sql.int(at_most(skip)))
+        try { provide { sql.pg.OpenWithRoots(pool_for(config), tls.TrustStore.new()) } { set_up(is_set_up)?; records_of(sql.query_as<Row>(asked.sql, asked.values.view_of())?) } } catch { e => fail not_kept(e) }
+    }
+    fn remove(collection: str, ids: Vec<str>) -> u64 fails { VectorError } {
+        try { provide { sql.pg.OpenWithRoots(pool_for(config), tls.TrustStore.new()) } { set_up(is_set_up)?; delete(collection, ids)? } } catch { e => fail not_kept(e) }
+    }
+    fn search(collection: str, query: Query) -> Vec<Found> fails { VectorError } {
+        let words = words_in(query.words)
+        let wanted = at_most(std.num.max((query.top + query.skip) * 10, 200))
+        let near: Vec<Record> = []
+        try {
+            provide { sql.pg.OpenWithRoots(pool_for(config), tls.TrustStore.new()) } {
+                set_up(is_set_up)?
+                if !query.vector.is_empty() {
+                    let asked = Asked { sql: "$SELECT_RECORDS AND bit_length(bits) = ?::bigint", values: [sql.text(collection), sql.int(query.vector.len().to_i64())] }
+                    asked.where_fits(query.filter)
+                    asked.sql.push(" ORDER BY bit_count(bits # ?::text::varbit), id LIMIT ?")
+                    asked.values.push(sql.text(bits_of(query.vector)))
+                    asked.values.push(sql.int(wanted))
+                    near = records_of(sql.query_as<Row>(asked.sql, asked.values.view_of())?)
+                }
+                if !words.is_empty() {
+                    let any: Vec<str> = []
+                    for w in words { any.push("'$w'") }
+                    let asked = Asked { sql: "$SELECT_RECORDS AND words @@ ?::text::tsquery", values: [sql.text(collection), sql.text(std.text.join(any, " | "))] }
+                    asked.where_fits(query.filter)
+                    asked.sql.push(" ORDER BY (SELECT count(*) FROM json_array_elements_text(?::text::json) AS w WHERE words @@ ('''' || w || '''')::tsquery) DESC, id LIMIT ?")
+                    asked.values.push(sql.text(std.json.encode(words)))
+                    asked.values.push(sql.int(wanted))
+                    for r in records_of(sql.query_as<Row>(asked.sql, asked.values.view_of())?) { if !near.any({ n => n.id == r.id }) { near.push(r.clone()) } }
+                }
+            }
+        } catch { e => fail not_kept(e) }
+        ranked(near, query)
+    }
+    fn collections() -> Vec<str> fails { VectorError } { try { provide { sql.pg.OpenWithRoots(pool_for(config), tls.TrustStore.new()) } { set_up(is_set_up)?; names()? } } catch { e => fail not_kept(e) } }
+    fn drop(collection: str) fails { VectorError } {
+        let _ = try { provide { sql.pg.OpenWithRoots(pool_for(config), tls.TrustStore.new()) } { set_up(is_set_up)?; sql.exec("DELETE FROM vector_records WHERE collection = ?", [sql.text(collection)])? } } catch { e => fail not_kept(e) }
+    }
+}
+
+const SELECT_RECORDS: str = "SELECT id, body, fields::text AS fields, vector FROM vector_records WHERE collection = ?"
+
+fn pool_for(config: pg.Config) -> sql.pg.PoolConfig { sql.pg.PoolConfig { pg: config.clone(), max_size: 1, acquire_timeout_ms: 10000 } }
+
+fn at_most(n: u64) -> i64 { std.num.min(n, 1000000).to_i64() }
+
+fn set_up(done: std.sync.Shared<std.sync.Mutex<bool>>) needs { sql.Db } fails { sql.Error } {
+    if std.sync.Shared.with_mutex(done, { d => d == true }) { return }
+    sql.exec_script(POSTGRES_TABLES)?
+    std.sync.Shared.with_mutex(done, { mut d => d = true })
+}
+
+fn bits_of(vector: Vec<f64>) -> str {
+    let bits = std.text.with_capacity(vector.len())
+    for x in vector { bits.push(if x > 0.0 { "1" } else { "0" }) }
+    bits
+}
+
+struct Asked { sql: str, values: Vec<sql.Val> }
+
+fn Asked.where_fits(mut a: Asked, filter: Option<Filter>) { if filter is .Some(f) { a.sql.push(" AND "); a.condition(f) } }
+
+fn Asked.of_field(mut a: Asked, kind: str, field: str, condition: str) {
+    // Without CASE, Postgres may try to read a text as a number before it looks at the kind.
+    a.sql.push("CASE WHEN jsonb_typeof(fields->(?::text)) = '$kind' THEN $condition ELSE false END")
+    a.values.push(sql.text(field))
+    a.values.push(sql.text(field))
+}
+
+fn Asked.compares(mut a: Asked, field: str, how: str, value: std.json.Value) {
+    if value.is_number() {
+        a.of_field("number", field, "(fields->>(?::text))::numeric $how ?::text::numeric")
+        a.values.push(sql.text(value.encode()))
+    } else if value is .Str { value: text } {
+        a.of_field("string", field, "(fields->>(?::text)) COLLATE \"C\" $how ?::text")
+        a.values.push(sql.text(text))
+    } else { a.sql.push("false") }
+}
+
+/// The same as [[Filter.fits]], for Postgres.
+fn Asked.condition(mut a: Asked, f: Filter) {
+    match f {
+        .Is { field, value } => {
+            a.sql.push("coalesce(fields->(?::text) = ?::text::jsonb AND ?::text <> 'null', false)")
+            for v in [field.clone(), value.encode(), value.encode()] { a.values.push(sql.text(v)) }
+        }
+        .OneOf { field, values } => {
+            let all: Vec<str> = []
+            for v in values { if !v.is_null() { all.push(v.encode()) } }
+            a.sql.push("coalesce(fields->(?::text) = ANY(ARRAY(SELECT jsonb_array_elements(?::text::jsonb))), false)")
+            a.values.push(sql.text(field))
+            a.values.push(sql.text("[${std.text.join(all, ",")}]"))
+        }
+        .Above { field, value } => a.compares(field, ">", value)
+        .AtLeast { field, value } => a.compares(field, ">=", value)
+        .Below { field, value } => a.compares(field, "<", value)
+        .AtMost { field, value } => a.compares(field, "<=", value)
+        .Contains { field, text } => {
+            a.sql.push("CASE jsonb_typeof(fields->(?::text)) WHEN 'string' THEN strpos(fields->>(?::text), ?::text) > 0 WHEN 'array' THEN fields->(?::text) @> jsonb_build_array(?::text) ELSE false END")
+            for v in [field.clone(), field.clone(), text.clone(), field.clone(), text.clone()] { a.values.push(sql.text(v)) }
+        }
+        .StartsWith { field, text } => { a.of_field("string", field, "starts_with(fields->>(?::text), ?::text)"); a.values.push(sql.text(text)) }
+        .Missing { field } => { a.sql.push("coalesce(jsonb_typeof(fields->(?::text)), 'null') = 'null'"); a.values.push(sql.text(field)) }
+        .All { of } => a.several(of, " AND ", "true")
+        .Any { of } => a.several(of, " OR ", "false")
+        .None { of } => { a.sql.push("NOT "); a.several(of, " OR ", "false") }
+    }
+}
+
+fn Asked.several(mut a: Asked, all: Vec<Filter>, between: str, otherwise: str) {
+    a.sql.push("(")
+    for i in 0..all.len() { if i > 0 { a.sql.push(between) }; a.condition(all[i]) }
+    a.sql.push(if all.is_empty() { "$otherwise)" } else { ")" })
+}

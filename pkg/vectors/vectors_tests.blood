@@ -1,0 +1,172 @@
+namespace agent.vectors.tests
+
+fn value(json: str) -> std.json.Value { std.json.Value.parse(json) ?? .Null }
+
+/// Records with all kinds of fields, some of them missing or of another kind.
+fn some_records() -> Vec<agent.vectors.Record> {
+    let all: Vec<agent.vectors.Record> = []
+    let cities: Vec<str> = ["\"Oslo\"", "\"Åre\"", "\"Örebro\"", "null", "7", "\"oslo\"", "true"]
+    let texts: Vec<str> = ["A red house by the sea", "Ett rött hus vid havet", "The blue boat, and the sea", "Nothing “at” all…"]
+    for i in 0..56 {
+        let fields = "{\"city\":${cities[i % 7]},\"size\":${if i % 5 == 0 { "\"big\"" } else { "${i % 9}.5" }}${if i % 3 == 0 { ",\"tags\":[\"a\",\"b${i % 4}\"]" } else { "" }}}"
+        let vector: Vec<f64> = []
+        for k in 0..16 { vector.push(std.f64.sin((i * 7 + k * k).to_f64())) }
+        all.push(agent.vectors.Record { id: "r${i + 100}", text: texts[i % 4].clone(), fields, vector: if i % 11 == 10 { [] } else { vector } })
+    }
+    all
+}
+
+fn filters() -> Vec<agent.vectors.Filter> {
+    let city = "city"
+    let size = "size"
+    let all: Vec<agent.vectors.Filter> = [
+        .Is { field: city.clone(), value: value("\"Oslo\"") }
+        .Is { field: city.clone(), value: value("null") }
+        .Is { field: city.clone(), value: value("7.0") }
+        .Is { field: "tags", value: value("[\"a\", \"b0\"]") }
+        .OneOf { field: city.clone(), values: [value("\"Åre\""), value("true"), value("null")] }
+        .OneOf { field: city.clone(), values: [] }
+        .Above { field: size.clone(), value: value("4.5") }
+        .AtLeast { field: size.clone(), value: value("4.5") }
+        .Below { field: size.clone(), value: value("4.5") }
+        .AtMost { field: size.clone(), value: value("4.5") }
+        .Above { field: city.clone(), value: value("\"Oslo\"") }
+        .Below { field: city.clone(), value: value("\"p\"") }
+        .Above { field: city.clone(), value: value("true") }
+        .Contains { field: city.clone(), text: "re" }
+        .Contains { field: "tags", text: "b0" }
+        .Contains { field: "tags", text: "b" }
+        .StartsWith { field: city.clone(), text: "Ö" }
+        .Missing { field: city.clone() }
+        .Missing { field: "tags" }
+        .Missing { field: "it's \"odd\" % ?" }
+        .All { of: [] }
+        .Any { of: [] }
+        .None { of: [.Is { field: city.clone(), value: value("\"Oslo\"") }, .Below { field: size.clone(), value: value("3") }] }
+        .All { of: [.AtLeast { field: size.clone(), value: value("2") }, .Any { of: [.Missing { field: city.clone() }, .Contains { field: "tags", text: "a" }] }] }
+    ]
+    all
+}
+
+fn ids_of(records: Vec<agent.vectors.Record>) -> Vec<str> { let all: Vec<str> = []; for r in records { all.push(r.id.clone()) }; all }
+fn found_ids(found: Vec<agent.vectors.Found>) -> Vec<str> { let all: Vec<str> = []; for f in found { all.push(f.record.id.clone()) }; all }
+
+/// Everything that a store should do, as text, so that stores can be compared.
+fn tried() -> Vec<str> needs { agent.vectors.Vectors } fails { agent.vectors.VectorError } {
+    let out: Vec<str> = []
+    let records = some_records()
+    agent.vectors.Vectors.put("houses", records)?
+    agent.vectors.Vectors.put("others", [agent.vectors.Record { id: "r100", text: "elsewhere ${std.text.repeat("å", 3000)}" }])?
+    for f in filters() { out.push("${ids_of(agent.vectors.Vectors.list("houses", .Some(f.clone()), [], 100, 0)?)}") }
+    out.push("${ids_of(agent.vectors.Vectors.list("houses", .None, [agent.vectors.Order { field: "size", descending: true }, agent.vectors.Order { field: "city" }], 60, 0)?)}")
+    out.push("${ids_of(agent.vectors.Vectors.list("houses", .None, [agent.vectors.Order { field: "city", descending: true }], 10, 25)?)}")
+    let vector = records[3].vector.clone()
+    for q in [
+        agent.vectors.Query { vector: vector.clone(), top: 60 }
+        agent.vectors.Query { vector: vector.clone(), top: 5, skip: 3, least_score: 0.2 }
+        agent.vectors.Query { words: "SEA rött", top: 60 }
+        agent.vectors.Query { words: "it's | & ! :* boat", top: 60 }
+        agent.vectors.Query { words: "“AT” all…", top: 60 }
+        agent.vectors.Query { words: std.text.repeat("å", 3000), top: 60 }
+        agent.vectors.Query { words: "sea", vector: vector.clone(), top: 7, filter: .Some(.Is { field: "city", value: value("\"Oslo\"") }) }
+        agent.vectors.Query { top: 5 }
+    ] { out.push("${found_ids(agent.vectors.Vectors.search("houses", q)?)}") }
+    let first = agent.vectors.Vectors.search("houses", agent.vectors.Query { vector: vector.clone(), top: 1 })?[0].clone()
+    assert first.record.id == "r103" && first.score > 0.999999
+    assert agent.vectors.Vectors.search("others", agent.vectors.Query { vector: vector.clone() })? == []
+    let two = agent.vectors.Vectors.get("houses", ["r104", "none", "r101", "r110"])?
+    out.push("${ids_of(two)}")
+    assert two[2].vector.is_empty() && two[0].text == records[4].text && value(two[0].fields).encode() == value(records[4].fields).encode()
+    assert agent.vectors.closeness(two[0].vector.view_of(), records[4].vector.view_of()) > 0.999999
+    agent.vectors.Vectors.put("houses", [agent.vectors.Record { id: "r101", text: "changed" }])?
+    assert agent.vectors.Vectors.get("houses", ["r101"])? == [agent.vectors.Record { id: "r101", text: "changed" }]
+    assert (try agent.vectors.Vectors.put("houses", [agent.vectors.Record { id: "x", text: "", vector: [1.0, 2.0] }])) is .Err(.WrongLength { expected: 16, got: 2 })
+    assert (try agent.vectors.Vectors.put("houses", [agent.vectors.Record { id: "y", text: "" }, agent.vectors.Record { id: "", text: "" }])) is .Err(.Invalid { .. })
+    assert (try agent.vectors.Vectors.put("houses", [agent.vectors.Record { id: "z", text: "", fields: "[1]" }])) is .Err(.Invalid { .. })
+    assert agent.vectors.Vectors.get("houses", ["x", "y", "z"])? == []
+    assert agent.vectors.Vectors.remove("houses", ["r101", "none", "r102"])? == 2
+    out.push("${agent.vectors.Vectors.list("houses", .None, [], 100, 0)?.len()} ${agent.vectors.Vectors.collections()?}")
+    agent.vectors.Vectors.drop("houses")?
+    out.push("${agent.vectors.Vectors.collections()?} ${agent.vectors.Vectors.list("houses", .None, [], 5, 0)?.len()}")
+    agent.vectors.Vectors.drop("others")?
+    out
+}
+
+test "records are found by their fields, their meaning and their words" {
+    provide { agent.vectors.Vectors.InMemory } {
+        let out = tried()?
+        assert out[0] == "[r100, r107, r114, r121, r128, r135, r142, r149]"
+        assert out[1] == "[]" && out[2] == "[r104, r111, r118, r125, r132, r139, r146, r153]"
+        assert out[5] == "[]" && out[12] == "[]" && out[15] == "[]" && out[21] == "[]"
+        assert out[out.len() - 1] == "[others] 0"
+    }
+}
+
+test "a file finds the same as memory does" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("vectors")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let expected = provide { agent.vectors.Vectors.InMemory } { tried()? }
+        provide { agent.vectors.Vectors.InFile(std.path.join(home.path(), "records.db")) } {
+            for _ in 0..2 {
+                let got = tried()?
+                for i in 0..expected.len() { assert "$i ${got[i]}" == "$i ${expected[i]}" }
+            }
+        }
+    }
+}
+
+/// Needs a Postgres, which PGHOST and the like name. `NO_POSTGRES=1` leaves it out.
+test "Postgres finds the same as memory does" {
+    provide { std.sys.Host } {
+        let .Some(host) = std.sys.Env.var("PGHOST") else {
+            assert std.sys.Env.var("NO_POSTGRES") is .Some(_)
+            return
+        }
+        let config = pg.Config { host, port: (std.num.parse_u64(std.sys.Env.var("PGPORT") ?? "5432") ?? 5432).to_u16(), user: std.sys.Env.var("PGUSER") ?? "", password: std.sys.Env.var("PGPASSWORD") ?? "", database: "postgres", sslmode: .Disable }
+        let expected = provide { agent.vectors.Vectors.InMemory } { tried()? }
+        provide { agent.vectors.Vectors.InPostgres(config) } {
+            let got = tried()?
+            for i in 0..expected.len() { assert "$i ${got[i]}" == "$i ${expected[i]}" }
+        }
+    }
+}
+
+/// Texts mean the same if they are about the same animal.
+layer agent.models.Embeddings.OfAnimals: agent.models.Embeddings {
+    fn embed(texts: Vec<str>, purpose: agent.models.TextUse, dimensions: u64) -> Vec<Vec<f64>> fails { agent.ModelError } {
+        let all: Vec<Vec<f64>> = []
+        for t in texts {
+            let v: Vec<f64> = []
+            for i in 0..dimensions { v.push(if (i == 0 && (t.contains("dog") || t.contains("puppy"))) || (i == 1 && (t.contains("cat") || t.contains("kitten"))) { 1.0 } else { 0.01 }) }
+            all.push(v)
+        }
+        all
+    }
+}
+
+test "an agent searches, reads and changes records with tools" {
+    provide { agent.vectors.Vectors.InMemory, agent.models.Embeddings.OfAnimals, agent.Toolbox.Empty } {
+        let shelf = agent.vectors.Shelf { collection: "pets", name: "pets", about: "They live here.", fields: ["home"], can_change: true, top: 1, dimensions: 4 }
+        agent.vectors.keep(shelf, [agent.vectors.Record { id: "1", text: "A dog called Rex", fields: "{\"home\":\"Oslo\"}" }, agent.vectors.Record { id: "2", text: "A cat called Mia", fields: "{\"home\":\"Bergen\"}" }])?
+        provide { agent.Toolbox.Records(shelf) } {
+            let specs = agent.Toolbox.specs()
+            assert specs.len() == 4 && specs[0].name == "search_pets" && specs[0].schema.contains("\"home\"") && !specs[0].needs_approval && specs[2].needs_approval && specs[3].needs_approval
+            for s in specs { assert value(s.schema).is_object() }
+            assert agent.Toolbox.call("search_pets", "{\"question\":\"Is there a puppy?\"}")? == "[1] {\"home\":\"Oslo\"}\nA dog called Rex"
+            assert agent.Toolbox.call("search_pets", "{\"question\":\"Is there a puppy?\",\"words\":null,\"home\":\"Bergen\"}")?.contains("Mia")
+            assert agent.Toolbox.call("search_pets", "{\"question\":\"x\",\"home\":\"Rome\"}")?.starts_with("Nothing fits")
+            assert agent.Toolbox.call("put_pets", "{\"id\":\"3\",\"text\":\"A kitten called Bo\"}")? == "Kept."
+            assert agent.Toolbox.call("get_pets", "{\"ids\":[\"3\",\"9\"]}")? == "[3]\nA kitten called Bo"
+            assert agent.Toolbox.call("delete_pets", "{\"ids\":[\"2\",\"3\"]}")? == "Deleted 2."
+            assert (try agent.Toolbox.call("get_pets", "{}")) is .Err(_)
+            assert (try agent.Toolbox.call("get_plants", "{\"ids\":[]}")) is .Err(_)
+        }
+        let quiet = agent.vectors.Shelf { collection: "pets", name: "pets" }
+        provide { agent.Toolbox.Records(quiet) } {
+            assert agent.Toolbox.specs().len() == 2
+            assert (try agent.Toolbox.call("delete_pets", "{\"ids\":[\"1\"]}")) is .Err(_)
+        }
+        assert shelf.context("a dog?")?.contains("Rex") && agent.vectors.Shelf { collection: "none", dimensions: 4 }.context("a dog?")? == ""
+    }
+}

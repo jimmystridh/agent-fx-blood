@@ -1,0 +1,178 @@
+namespace agent.vectors
+
+struct Shelved { collection: str, records: Vec<Record> }
+
+/// Keeps the records in this process, so they are gone when it ends.
+pub layer Vectors.InMemory: Vectors {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<Shelved>>> = std.sync.Shared.new_mutex([])
+
+    fn put(collection: str, records: Vec<Record>) fails { VectorError } {
+        let problem: Option<VectorError> = std.sync.Shared.with_mutex(kept, { mut all =>
+            let at = all.find_index({ s => s.collection == collection }) ?? all.len()
+            let known: u64 = 0
+            if at < all.len() { for r in all[at].records { if !r.vector.is_empty() { known = r.vector.len(); break } } }
+            let checked = try check(records, known)
+            if checked is .Err(e) { return .Some(e.clone()) }
+            if at == all.len() && !records.is_empty() { all.push(Shelved { collection: collection.clone(), records: [] }) }
+            for r in records {
+                match all[at].records.find_index({ o => o.id == r.id }) { .Some(i) => all[at].records[i] = r.clone(), .None => all[at].records.push(r.clone()) }
+            }
+            .None
+        })
+        if problem is .Some(e) { fail e }
+    }
+    fn get(collection: str, ids: Vec<str>) -> Vec<Record> fails { VectorError } { those(std.sync.Shared.with_mutex(kept, { all => records_in(all, collection, .None) }), ids) }
+    fn list(collection: str, filter: Option<Filter>, order: Vec<Order>, top: u64, skip: u64) -> Vec<Record> fails { VectorError } { page(std.sync.Shared.with_mutex(kept, { all => records_in(all, collection, filter) }), order, top, skip) }
+    fn remove(collection: str, ids: Vec<str>) -> u64 fails { VectorError } {
+        std.sync.Shared.with_mutex(kept, { mut all =>
+            let .Some(at) = all.find_index({ s => s.collection == collection }) else { return 0 }
+            let before = all[at].records.len()
+            let left = all[at].records.filter({ r => !ids.contains(r.id) })
+            let gone = before - left.len()
+            all[at].records = left
+            if all[at].records.is_empty() { all.retain({ s => s.collection != collection }) }
+            gone
+        })
+    }
+    fn search(collection: str, query: Query) -> Vec<Found> fails { VectorError } { ranked(std.sync.Shared.with_mutex(kept, { all => records_in(all, collection, query.filter) }), query) }
+    fn collections() -> Vec<str> fails { VectorError } {
+        let names: Vec<str> = std.sync.Shared.with_mutex(kept, { all => { let found: Vec<str> = []; for s in all { found.push(s.collection.clone()) }; found } })
+        names.sort_by({ a, b => std.text.cmp(a, b) })
+        names
+    }
+    fn drop(collection: str) fails { VectorError } { std.sync.Shared.with_mutex(kept, { mut all => all.retain({ s => s.collection != collection }) }) }
+}
+
+fn records_in(all: Vec<Shelved>, collection: str, filter: Option<Filter>) -> Vec<Record> {
+    let .Some(at) = all.find_index({ s => s.collection == collection }) else { return [] }
+    fitting(all[at].records, filter)
+}
+
+fn fitting(records: Vec<Record>, filter: Option<Filter>) -> Vec<Record> {
+    let .Some(f) = filter else { return records.clone() }
+    let some: Vec<Record> = []
+    for r in records { if f.fits(fields_of(r)) { some.push(r.clone()) } }
+    some
+}
+
+fn those(records: Vec<Record>, ids: Vec<str>) -> Vec<Record> {
+    let some: Vec<Record> = []
+    for id in ids { if records.find_index({ r => r.id == id }) is .Some(at) { some.push(records[at].clone()) } }
+    some
+}
+
+fn page(records: Vec<Record>, order: Vec<Order>, top: u64, skip: u64) -> Vec<Record> {
+    let all = records.clone()
+    all.sort_by({ a, b => in_order(a, b, order) })
+    all.slice(std.num.min(skip, all.len()), std.num.min(skip + top, all.len()))
+}
+
+// ---- Databases
+
+const TABLES: str = """
+CREATE TABLE IF NOT EXISTS vector_records(collection TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, fields TEXT NOT NULL, vector BLOB, PRIMARY KEY (collection, id));
+"""
+
+/// The bits say for each number of the vector whether it's above zero, which finds the nearest vectors fast.
+const POSTGRES_TABLES: str = """
+CREATE TABLE IF NOT EXISTS vector_records(collection TEXT COLLATE "C" NOT NULL, id TEXT COLLATE "C" NOT NULL, body TEXT NOT NULL, fields JSONB NOT NULL, words TSVECTOR NOT NULL, vector BYTEA, bits VARBIT, PRIMARY KEY (collection, id));
+CREATE INDEX IF NOT EXISTS vector_records_words ON vector_records USING gin (words);
+CREATE INDEX IF NOT EXISTS vector_records_fields ON vector_records USING gin (fields jsonb_path_ops);
+"""
+
+@derive(sql.Row)
+struct Row { id: str, body: str, fields: str, vector: Option<Vec<u8>> }
+
+/// Four bytes for each number, which is as exact as embedding models are.
+fn packed(vector: Vec<f64>) -> sql.Val {
+    if vector.is_empty() { return sql.null() }
+    let bytes: Vec<u8> = Vec.with_capacity(vector.len() * 4)
+    for x in vector { bytes.push_u32_le(std.f32.to_bits(x.to_f32())) }
+    sql.bytes(bytes.view_of())
+}
+
+fn unpacked(bytes: Vec<u8>) -> Vec<f64> {
+    let vector: Vec<f64> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 { vector.push(std.f32.from_bits(std.bytes.load_u32_le(bytes.view_of(), i * 4)).to_f64()) }
+    vector
+}
+
+fn record_of(r: Row) -> Record { Record { id: r.id.clone(), text: r.body.clone(), fields: r.fields.clone(), vector: if r.vector is .Some(b) { unpacked(b) } else { [] } } }
+
+fn records_of(rows: Vec<Row>) -> Vec<Record> {
+    let all: Vec<Record> = []
+    for r in rows { all.push(record_of(r)) }
+    all
+}
+
+fn known_length(collection: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    let bytes = sql.scalar_opt<i64>("SELECT octet_length(vector) FROM vector_records WHERE collection = ? AND vector IS NOT NULL LIMIT 1", [sql.text(collection)])? ?? 0
+    bytes.to_u64() / 4
+}
+
+fn names() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let all: Vec<str> = []
+    for n in sql.query_as<Name>("SELECT DISTINCT collection AS name FROM vector_records ORDER BY name", [])? { all.push(n.name.clone()) }
+    all
+}
+@derive(sql.Row)
+struct Name { name: str }
+
+fn delete(collection: str, ids: Vec<str>) -> u64 needs { sql.Db } fails { sql.Error } {
+    let gone: i64 = 0
+    for id in ids { gone += sql.exec("DELETE FROM vector_records WHERE collection = ? AND id = ?", [sql.text(collection), sql.text(id)])? }
+    gone.to_u64()
+}
+
+fn not_kept(e: sql.Error) -> VectorError { .Store { why: "$e" } }
+
+/// Keeps the records in a SQLite file, which this process may share with others on the same machine. A search
+/// reads the whole collection, so it's for thousands of records and not for millions.
+pub layer Vectors.InFile(path: str): Vectors needs { std.sys.Fs } {
+    fn put(collection: str, records: Vec<Record>) fails { VectorError } {
+        let problem: Option<VectorError> = try {
+            provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+                sql.exec_script(TABLES)?
+                sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+                    let checked = try check(records, known_length(collection)?)
+                    if checked is .Err(e) { return .Some(e.clone()) }
+                    for r in records {
+                        let _ = sql.exec("DELETE FROM vector_records WHERE collection = ? AND id = ?", [sql.text(collection), sql.text(r.id)])?
+                        let _ = sql.exec("INSERT INTO vector_records(collection, id, body, fields, vector) VALUES(?, ?, ?, ?, ?)", [sql.text(collection), sql.text(r.id), sql.text(r.text), sql.text(r.fields), packed(r.vector)])?
+                    }
+                    .None
+                } })?
+            }
+        } catch { e => fail not_kept(e) }
+        if problem is .Some(e) { fail e }
+    }
+    fn get(collection: str, ids: Vec<str>) -> Vec<Record> fails { VectorError } {
+        try {
+            provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+                sql.exec_script(TABLES)?
+                let all: Vec<Record> = []
+                for id in ids { if sql.query_opt<Row>("SELECT id, body, fields, vector FROM vector_records WHERE collection = ? AND id = ?", [sql.text(collection), sql.text(id)])? is .Some(r) { all.push(record_of(r)) } }
+                all
+            }
+        } catch { e => fail not_kept(e) }
+    }
+    fn list(collection: str, filter: Option<Filter>, order: Vec<Order>, top: u64, skip: u64) -> Vec<Record> fails { VectorError } { page(all_in_file(path, collection, filter)?, order, top, skip) }
+    fn remove(collection: str, ids: Vec<str>) -> u64 fails { VectorError } {
+        try { provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } { sql.exec_script(TABLES)?; delete(collection, ids)? } } catch { e => fail not_kept(e) }
+    }
+    fn search(collection: str, query: Query) -> Vec<Found> fails { VectorError } { ranked(all_in_file(path, collection, query.filter)?, query) }
+    fn collections() -> Vec<str> fails { VectorError } { try { provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } { sql.exec_script(TABLES)?; names()? } } catch { e => fail not_kept(e) } }
+    fn drop(collection: str) fails { VectorError } {
+        let _ = try { provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } { sql.exec_script(TABLES)?; sql.exec("DELETE FROM vector_records WHERE collection = ?", [sql.text(collection)])? } } catch { e => fail not_kept(e) }
+    }
+}
+
+fn all_in_file(path: str, collection: str, filter: Option<Filter>) -> Vec<Record> needs { std.sys.Fs } fails { VectorError } {
+    let rows = try {
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+            sql.exec_script(TABLES)?
+            sql.query_as<Row>("SELECT id, body, fields, vector FROM vector_records WHERE collection = ?", [sql.text(collection)])?
+        }
+    } catch { e => fail not_kept(e) }
+    fitting(records_of(rows), filter)
+}

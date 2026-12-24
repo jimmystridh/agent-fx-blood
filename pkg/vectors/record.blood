@@ -1,0 +1,222 @@
+namespace agent.vectors
+
+/// Something to find again. `fields` is a JSON object with whatever else is known about it, and `vector` is
+/// what the text means, as numbers from an embedding model. See [[keep]].
+@derive(std.Json, std.Eq, std.Show)
+pub struct Record { id: str, text: str, fields: str = "{}", vector: Vec<f64> = [] }
+
+/// `score` is how close the record's meaning is to the question's, from -1 to 1, or without a vector how
+/// well its words fit. If both are asked for, it only says which record comes first.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Found { record: Record, score: f64 }
+
+/// Which records to look at, by their fields. Values are JSON. A field of another kind than the value never
+/// fits, and neither does one that is missing.
+@derive(std.Json, std.Eq)
+pub enum Filter {
+    Is { field: str, value: std.json.Value }
+    OneOf { field: str, values: Vec<std.json.Value> }
+    Above { field: str, value: std.json.Value }
+    AtLeast { field: str, value: std.json.Value }
+    Below { field: str, value: std.json.Value }
+    AtMost { field: str, value: std.json.Value }
+    /// A text with this in it, or a list with it as an item.
+    Contains { field: str, text: str }
+    StartsWith { field: str, text: str }
+    /// Not there, or null.
+    Missing { field: str }
+    All { of: Vec<Filter> }
+    Any { of: Vec<Filter> }
+    None { of: Vec<Filter> }
+}
+
+/// Numbers come first, then texts, and last the records without the field.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Order { field: str, descending: bool = false }
+
+/// What to look for: records that mean the same as `vector`, records with the words in `words`, or both.
+@derive(std.Json, std.Eq)
+pub struct Query { vector: Vec<f64> = [], words: str = "", filter: Option<Filter> = .None, top: u64 = 8, skip: u64 = 0, least_score: f64 = -1.0 }
+
+@derive(std.Eq, std.Show)
+pub enum VectorError {
+    /// The vectors of a collection are all of the same length.
+    WrongLength { expected: u64, got: u64 }
+    Invalid { why: str }
+    Store { why: str }
+    /// The embedding model didn't answer.
+    Model { error: agent.ModelError }
+}
+
+/// Collections of records. A collection is there as soon as it has a record.
+pub shareable service Vectors {
+    /// Adds records, or replaces those with the same IDs.
+    fn put(collection: str, records: Vec<Record>) fails { VectorError }
+    /// The records with these IDs that are there, in the same order.
+    fn get(collection: str, ids: Vec<str>) -> Vec<Record> fails { VectorError }
+    fn list(collection: str, filter: Option<Filter>, order: Vec<Order>, top: u64, skip: u64) -> Vec<Record> fails { VectorError }
+    /// How many there were.
+    fn remove(collection: str, ids: Vec<str>) -> u64 fails { VectorError }
+    /// The best first.
+    fn search(collection: str, query: Query) -> Vec<Found> fails { VectorError }
+    fn collections() -> Vec<str> fails { VectorError }
+    fn drop(collection: str) fails { VectorError }
+}
+
+// ---- Fields
+
+fn fields_of(r: Record) -> std.json.Value { std.json.Value.parse(r.fields) ?? .Null }
+
+/// How two values compare, if they are of the same kind and that kind has an order.
+fn compared(a: std.json.Value, b: std.json.Value) -> Option<Ordering> {
+    if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) { return .Some(if x < y { .Less } else if x > y { .Greater } else { .Equal }) }
+    if a is .Str { value: x } && b is .Str { value: y } { return .Some(std.text.cmp(x, y)) }
+    .None
+}
+
+fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null()
+        .Bool { value } => b.as_bool() is .Some(other) && other == value
+        .Number { .. } | .Str { .. } => compared(a, b) is .Some(.Equal)
+        .List { items } => {
+            if !b.is_array() || b.len() != items.len() { return false }
+            for i in 0..items.len() { if !same(items[i], b.at(i) ?? .Null) { return false } }
+            true
+        }
+        .Object { keys, values } => {
+            if !b.is_object() || b.len() != keys.len() { return false }
+            for i in 0..keys.len() { if b.get_view(keys[i]) is .Some(other) { if !same(values[i], other.to_owned()) { return false } } else { return false } }
+            true
+        }
+    }
+}
+
+fn value_at(fields: std.json.Value, name: str) -> std.json.Value { if fields.get_view(name) is .Some(v) { v.to_owned() } else { .Null } }
+
+pub fn Filter.fits(f: Filter, fields: std.json.Value) -> bool {
+    match f {
+        .Is { field, value } => same(value_at(fields, field), value) && !value.is_null()
+        .OneOf { field, values } => values.any({ v => !v.is_null() && same(value_at(fields, field), v) })
+        .Above { field, value } => compared(value_at(fields, field), value) is .Some(.Greater)
+        .AtLeast { field, value } => compared(value_at(fields, field), value) is .Some(.Greater | .Equal)
+        .Below { field, value } => compared(value_at(fields, field), value) is .Some(.Less)
+        .AtMost { field, value } => compared(value_at(fields, field), value) is .Some(.Less | .Equal)
+        .Contains { field, text } => {
+            let v = value_at(fields, field)
+            if v is .List { items } { for i in 0..items.len() { if items[i].as_str() is .Some(s) && s == text { return true } }; return false }
+            v.as_str() is .Some(s) && s.contains(text)
+        }
+        .StartsWith { field, text } => value_at(fields, field).as_str() is .Some(s) && s.starts_with(text)
+        .Missing { field } => value_at(fields, field).is_null()
+        .All { of: all } => !all.any({ one => !one.fits(fields) })
+        .Any { of: all } => all.any({ one => one.fits(fields) })
+        .None { of: all } => !all.any({ one => one.fits(fields) })
+    }
+}
+
+/// Where a value comes in a list that is ordered by it: its kind, and then the value itself.
+fn kind_place(v: std.json.Value) -> u64 { if v.is_number() { 0 } else if v.is_str() { 1 } else { 2 } }
+
+fn in_order(a: Record, b: Record, order: Vec<Order>) -> Ordering {
+    let (one, other) = (fields_of(a), fields_of(b))
+    for o in order {
+        let x = one.get(o.field) ?? std.json.Value.Null
+        let y = other.get(o.field) ?? std.json.Value.Null
+        if kind_place(x) != kind_place(y) { return if kind_place(x) < kind_place(y) { .Less } else { .Greater } }
+        let c = compared(x, y) ?? Ordering.Equal
+        if !(c is .Equal) { return if o.descending { if c is .Less { .Greater } else { .Less } } else { c } }
+    }
+    std.text.cmp(a.id, b.id)
+}
+
+// ---- Scores
+
+/// The cosine of the angle between two vectors.
+pub fn closeness(a: [f64], b: [f64]) -> f64 {
+    if a.len != b.len { return -1.0 }
+    let both: f64 = 0.0
+    let one: f64 = 0.0
+    let other: f64 = 0.0
+    for i in 0..a.len { both += a[i] * b[i]; one += a[i] * a[i]; other += b[i] * b[i] }
+    if one == 0.0 || other == 0.0 { 0.0 } else { both / (std.f64.sqrt(one) * std.f64.sqrt(other)) }
+}
+
+/// Postgres takes words of at most 2 KB. The rest of a longer one doesn't count, in any store.
+const LONGEST_WORD: u64 = 500
+
+/// A text's words in lower case, each once.
+fn words_in(text: str) -> Vec<str> {
+    let all: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let word = ""
+    for c in "${std.text.lower(text)} ".chars() {
+        if c >= 128 || std.text.is_ascii_alnum(c.to_u8()) { std.text.push_scalar(mut word, c); continue }
+        if word.len() > LONGEST_WORD { word = "${word[0..word.floor_char_boundary(LONGEST_WORD)]}" }
+        if !word.is_empty() && seen.insert(word.clone()) { all.push(word.clone()) }
+        word = ""
+    }
+    all
+}
+
+/// How many of the words there are in the text. The same for every store.
+fn word_score(text: str, words: Vec<str>) -> f64 {
+    if words.is_empty() { return 0.0 }
+    let there = words_in(text)
+    let n: u64 = 0
+    for w in words { if there.contains(w) { n += 1 } }
+    n.to_f64() / words.len().to_f64()
+}
+
+fn best_first(mut all: Vec<Found>) { all.sort_by({ a, b => if a.score != b.score { if a.score > b.score { .Less } else { .Greater } } else { std.text.cmp(a.record.id, b.record.id) } }) }
+
+/// How far down both lists are looked through when they are joined.
+const PLACES: u64 = 60
+
+/// The best of `records`, all of which fit the query's filter.
+fn ranked(records: Vec<Record>, q: Query) -> Vec<Found> {
+    let words = words_in(q.words)
+    let close: Vec<Found> = []
+    let worded: Vec<Found> = []
+    for r in records {
+        if !q.vector.is_empty() && !r.vector.is_empty() {
+            let score = closeness(r.vector.view_of(), q.vector.view_of())
+            if score >= q.least_score { close.push(Found { record: r.clone(), score }) }
+        }
+        let score = word_score(r.text, words)
+        if score > 0.0 { worded.push(Found { record: r.clone(), score }) }
+    }
+    best_first(mut close)
+    best_first(mut worded)
+    let all = if words.is_empty() { close } else if q.vector.is_empty() { worded } else { joined(close, worded) }
+    all.slice(std.num.min(q.skip, all.len()), std.num.min(q.skip + q.top, all.len()))
+}
+
+/// A place in either list counts the same, since the two scores can't be compared.
+fn joined(close: Vec<Found>, worded: Vec<Found>) -> Vec<Found> {
+    let all: Vec<Found> = []
+    let at: Map<str, u64> = Map.new()
+    for list in [close.clone(), worded.clone()] {
+        for i in 0..list.len() {
+            let score = 1.0 / (PLACES + 1 + i).to_f64()
+            match at.lookup(list[i].record.id) {
+                .Some(k) => all[k].score += score
+                .None => { at.insert(list[i].record.id.clone(), all.len()); all.push(Found { record: list[i].record.clone(), score }) }
+            }
+        }
+    }
+    best_first(mut all)
+    all
+}
+
+fn check(records: Vec<Record>, known: u64) fails { VectorError } {
+    let expected = known
+    for r in records {
+        if r.id.is_empty() || r.id.contains("\0") || r.text.contains("\0") { fail .Invalid { why: "a record needs an ID, and no text can hold a zero character" } }
+        if fields_of(r).encode().contains("\\u0000") { fail .Invalid { why: "the fields of ${r.id} hold a zero character" } }
+        if !fields_of(r).is_object() { fail .Invalid { why: "the fields of ${r.id} aren't a JSON object" } }
+        if r.vector.is_empty() { continue }
+        if expected == 0 { expected = r.vector.len() }
+        if r.vector.len() != expected { fail .WrongLength { expected, got: r.vector.len() } }
+    }
+}
