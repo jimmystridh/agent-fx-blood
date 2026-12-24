@@ -1,0 +1,125 @@
+namespace agent.sandbox.sandbox_tests
+
+/// A folder to work in, next to a secret that nobody may see.
+struct Yard { work: str, skill: str, secret: str }
+
+fn yard(home: str) -> Yard needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(home)?
+    let y = Yard { work: std.path.join(root, "work"), skill: std.path.join(root, "sums"), secret: std.path.join(root, "secret.txt") }
+    std.sys.Fs.make_dir_all(y.work)?
+    std.sys.Fs.make_dir_all(std.path.join(y.skill, "scripts"))?
+    std.sys.write_text(y.secret, "hidden")?
+    y
+}
+
+/// The walls to try: containers of the image `SANDBOX_IMAGE`, or else those that this machine has.
+fn walls() -> Option<agent.sandbox.Walls> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SANDBOX_IMAGE") is .Some(image) { return .Some(.Container { image, user: std.sys.Env.var("SANDBOX_USER") ?? "65534:65534" }) }
+    agent.sandbox.Walls.here()
+}
+
+/// These tests need bubblewrap or a container on Linux. `NO_SANDBOX=1` leaves them out.
+fn is_left_out() -> bool needs { std.sys.Env } { std.sys.Env.var("NO_SANDBOX") is .Some(_) }
+
+test "a program can change its own folder and nothing else" {
+    provide { std.sys.Host } {
+        let .Some(walls) = walls() else {
+            assert is_left_out()
+            return
+        }
+        let home = std.r#test.TempDir.with_prefix("sandbox")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let y = yard(home.path())?
+        let cell = agent.sandbox.Cell { walls: walls.clone(), folder: y.work.clone() }
+        let ran = cell.run(["/bin/sh", "-c", "echo made > file.txt; cat file.txt; echo oops >&2; exit 3"])?
+        assert ran == agent.sandbox.Ran { exit: .Code { code: 3 }, output: "made\noops\n" }
+        assert std.sys.Fs.read_text(std.path.join(y.work, "file.txt"))? == "made\n"
+        for attempt in ["cat ${y.secret}", "ls ${y.skill}", "ln -s ${y.secret} link; cat link", "echo x > /usr/bin/new", "echo x > /new"] {
+            let out = cell.run(["/bin/sh", "-c", attempt.clone()])?
+            assert out.exit != .Code { code: 0 } && !out.output.contains("hidden")
+        }
+        // Some walls let it write into a copy of its own, which nobody else sees.
+        for attempt in ["echo x > ${y.secret}", "echo x > ${y.secret}.new"] { let _ = cell.run(["/bin/sh", "-c", attempt.clone()])? }
+        assert std.sys.Fs.read_text(y.secret)? == "hidden" && !std.sys.Fs.exists("${y.secret}.new")?
+        let env = cell.run(["/usr/bin/env"])?.output
+        assert !env.contains("USER=") && env.contains("HOME=${y.work}")
+    }
+}
+
+test "a program that hangs or won't stop writing is dealt with" {
+    provide { std.sys.Host } {
+        let .Some(walls) = walls() else {
+            assert is_left_out()
+            return
+        }
+        let home = std.r#test.TempDir.with_prefix("sandbox")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let y = yard(home.path())?
+        let cell = agent.sandbox.Cell { walls: walls.clone(), folder: y.work.clone(), limit_ms: if walls is .Container { .. } { 8000 } else { 1500 }, most_output: 100 }
+        let slow = cell.run(["/bin/sh", "-c", "echo begun; (sleep 60; echo late > late.txt) & sleep 60"])?
+        assert slow.timed_out && slow.output == "begun\n"
+        let left = cell.run(["/bin/sh", "-c", "sleep 60 & echo done"])?
+        assert left == agent.sandbox.Ran { exit: .Code { code: 0 }, output: "done\n" }
+        let long = cell.run(["/bin/sh", "-c", "i=0; while [ $$i -lt 500 ]; do echo line $$i; i=$$((i+1)); done"])?
+        assert long.output.starts_with("line 0\n") && long.output.ends_with("line 499\n") && long.output.contains("bytes left out]") && long.output.len() < 200
+        assert cell.run(["cat"], "Åsa")?.output == "Åsa"
+        assert cell.run(["/bin/sh", "-c", "exit 0"], std.text.repeat("x", 300000))?.exit == .Code { code: 0 }
+    }
+}
+
+test "the model gets a shell, code and the scripts of skills" {
+    provide { std.sys.Host } {
+        let .Some(walls) = walls() else {
+            assert is_left_out()
+            return
+        }
+        let home = std.r#test.TempDir.with_prefix("sandbox")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let y = yard(home.path())?
+        std.sys.write_text(std.path.join(y.skill, "scripts/add.sh"), "cat \"$$(dirname \"$$0\")/../base.txt\"; echo $$(($$1 + $$2)); touch \"$$0.new\" 2>/dev/null || echo kept")?
+        std.sys.write_text(std.path.join(y.skill, "base.txt"), "Sum: ")?
+        let cell = agent.sandbox.Cell { walls: walls.clone(), folder: y.work.clone() }
+        let skill = agent.files.Skill { name: "sums", about: "Adds", folder: y.skill.clone(), files: ["base.txt", "scripts/add.sh"] }
+        provide { agent.Toolbox.Empty, agent.Toolbox.Shell(cell, true), agent.Toolbox.RunCode(cell, "shell", ["/bin/sh"], false), agent.Toolbox.SkillScripts([skill], cell, true) } {
+            let specs = agent.Toolbox.specs()
+            assert specs.len() == 3 && specs[0].needs_approval && !specs[1].needs_approval && specs[2].description.ends_with("- sums: scripts/add.sh")
+            assert agent.Toolbox.call("run_shell", "{\"command\":\"echo hi > a; exit 2\"}")? == "(no output)\n[It ended with the exit code 2.]"
+            assert agent.Toolbox.call("execute_code", "{\"code\":\"cat a\"}")? == "hi\n"
+            assert agent.Toolbox.call("run_skill_script", "{\"skill\":\"sums\",\"script\":\"scripts/add.sh\",\"args\":[\"2\",\"3\"]}")? == "Sum: 5\nkept\n"
+            for script in ["base.txt", "../work/a", "scripts/../../secret.txt"] {
+                let bad = try agent.Toolbox.call("run_skill_script", "{\"skill\":\"sums\",\"script\":\"$script\"}")
+                assert bad.is_err()
+            }
+        }
+    }
+}
+
+test "a container gets the same limits" {
+    let cell = agent.sandbox.Cell { walls: .Container { image: "python:3-slim" }, folder: "/data/work", readable: ["/data/skill"] }
+    let start = cell.around(["python3", "-"], "box")
+    let line = "${start.program} ${std.text.join(start.args, " ")}"
+    for part in ["docker run --rm -i", "--name box", "--network none", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges", "--memory 512m", "--pids-limit 256", "--user 65534:65534", "-v /data/skill:/data/skill:ro", "-v /data/work:/data/work -w /data/work", "python:3-slim -c"] { assert line.contains(part) }
+    assert line.ends_with(" sh python3 -")
+}
+
+test "a program can't get more time by not reading, or by leaving its group" {
+    provide { std.sys.Host } {
+        let .Some(walls) = walls() else {
+            assert is_left_out()
+            return
+        }
+        let home = std.r#test.TempDir.with_prefix("sandbox")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let y = yard(home.path())?
+        let cell = agent.sandbox.Cell { walls: walls.clone(), folder: y.work.clone(), limit_ms: if walls is .Container { .. } { 8000 } else { 1500 } }
+        let begun = std.sys.Clock.now()
+        assert cell.run(["/bin/sh"], "sleep 30\n# ${std.text.repeat("x", 300000)}\n")?.timed_out
+        assert std.sys.Clock.now() - begun < 20000000000
+        let long = std.text.repeat("0123456789", 30000)
+        let ran = agent.sandbox.Cell { walls: walls.clone(), folder: y.work.clone(), most_output: 1000000 }.run(["cat"], long)?
+        assert ran.exit == .Code { code: 0 } && ran.output == long
+        let _ = cell.run(["/bin/sh", "-c", "set -m 2>/dev/null; (exec </dev/null >/dev/null 2>&1; sleep 3; echo late > late.txt) & exit 0"])?
+        std.sys.Clock.sleep(std.time.millis(4000))
+        assert !std.sys.Fs.exists(std.path.join(y.work, "late.txt"))?
+    }
+}

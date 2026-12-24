@@ -1,0 +1,88 @@
+namespace agent.sandbox
+
+const RUN_SHELL: str = "run_shell"
+const RUN_CODE: str = "execute_code"
+const RUN_SCRIPT: str = "run_skill_script"
+
+@derive(std.Json)
+struct ShellCall { command: str }
+@derive(std.Json)
+struct CodeCall { code: str }
+@derive(std.Json)
+struct ScriptCall { skill: str, script: str, args: Vec<str> = [] }
+
+/// Lets the model run shell commands in the cell. Walls or not, `needs_approval` is the safe choice where the
+/// folder holds something that matters.
+pub layer agent.Toolbox.Shell(cell: Cell, needs_approval: bool): agent.Toolbox needs { agent.Toolbox, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    fn specs() -> Vec<agent.ToolSpec> {
+        let all = agent.Toolbox.specs()
+        all.push(agent.ToolSpec {
+            name: RUN_SHELL.clone()
+            description: "Runs a command with /bin/sh and returns what it printed. Each command starts anew in the same folder, whose files stay. There is no network, nothing else can be changed, and a command is stopped after ${cell.limit_ms / 1000} seconds."
+            schema: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}"
+            needs_approval
+        })
+        all
+    }
+    fn call(name: str, args: str) -> str fails { agent.ToolError } {
+        if name != RUN_SHELL { return agent.Toolbox.call(name, args)? }
+        let c = std.json.decode<ShellCall>(args) catch { _ => fail agent.ToolError { why: "Say which command, as text." } }
+        cell.run(["/bin/sh", "-c", c.command])?.told(cell)
+    }
+}
+
+/// Lets the model run code in the cell. `runner` is the command that reads the code from its input, such as
+/// `["python3", "-"]`, and `language` is what the model is told to write.
+pub layer agent.Toolbox.RunCode(cell: Cell, language: str, runner: Vec<str>, needs_approval: bool): agent.Toolbox needs { agent.Toolbox, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    fn specs() -> Vec<agent.ToolSpec> {
+        let all = agent.Toolbox.specs()
+        all.push(agent.ToolSpec {
+            name: RUN_CODE.clone()
+            description: "Runs $language code and returns what it printed, so print what you want to know. Each run starts anew in the same folder, whose files stay. There is no network, and it's stopped after ${cell.limit_ms / 1000} seconds."
+            schema: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}"
+            needs_approval
+        })
+        all
+    }
+    fn call(name: str, args: str) -> str fails { agent.ToolError } {
+        if name != RUN_CODE { return agent.Toolbox.call(name, args)? }
+        let c = std.json.decode<CodeCall>(args) catch { _ => fail agent.ToolError { why: "Give the code as text." } }
+        cell.run(runner, c.code)?.told(cell)
+    }
+}
+
+/// What runs a script, by the end of its name.
+const RUNNERS: Vec<(str, str)> = [(".py", "python3"), (".sh", "sh"), (".js", "node"), (".rb", "ruby"), (".pl", "perl")]
+
+fn is_script(file: str) -> bool { RUNNERS.any({ r => file.ends_with(r.0) }) }
+
+/// Lets the model run the scripts of skills in the cell. A script can read the files of its own skill, and
+/// finds the cell's folder as the current one. Goes with [[agent.Toolbox.Skills]].
+pub layer agent.Toolbox.SkillScripts(skills: Vec<agent.files.Skill>, cell: Cell, needs_approval: bool): agent.Toolbox needs { agent.Toolbox, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    fn specs() -> Vec<agent.ToolSpec> {
+        let all = agent.Toolbox.specs()
+        let known: Vec<str> = []
+        for s in skills { for f in s.files { if is_script(f) { known.push("- ${s.name}: $f") } } }
+        if known.is_empty() { return all }
+        all.push(agent.ToolSpec {
+            name: RUN_SCRIPT.clone()
+            description: "Runs a script that belongs to a skill you have loaded, when its instructions say so, and returns what it printed. There is no network, and it's stopped after ${cell.limit_ms / 1000} seconds. The scripts are:\n${std.text.join(known, "\n")}"
+            schema: "{\"type\":\"object\",\"properties\":{\"skill\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"The words after the script's name on the command line\"}},\"required\":[\"skill\",\"script\"]}"
+            needs_approval
+        })
+        all
+    }
+    fn call(name: str, args: str) -> str fails { agent.ToolError } {
+        if name != RUN_SCRIPT { return agent.Toolbox.call(name, args)? }
+        let c = std.json.decode<ScriptCall>(args) catch { _ => fail agent.ToolError { why: "Say which skill and script, as text, and give the arguments as a list of texts." } }
+        let .Some(at) = skills.find_index({ s => s.name == c.skill }) else { fail agent.ToolError { why: "There is no skill called ${c.skill}." } }
+        if !skills[at].files.contains(c.script) || !is_script(c.script) { fail agent.ToolError { why: "The skill has no script called ${c.script}." } }
+        let .Some(r) = RUNNERS.find_index({ r => c.script.ends_with(r.0) }) else { fail agent.ToolError { why: "Nothing here can run ${c.script}." } }
+        let home = real_folder(skills[at].folder)?
+        let inside = cell.clone()
+        inside.readable.push(home.clone())
+        let command: Vec<str> = [RUNNERS[r].1, "$home/${c.script}"]
+        for a in c.args { command.push(a.clone()) }
+        inside.run(command)?.told(inside)
+    }
+}

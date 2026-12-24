@@ -1,0 +1,214 @@
+namespace agent.sandbox
+
+/// What keeps a program in. All of them stop it from reaching any network, from changing anything outside of
+/// its folder and from reading other people's or programs' files.
+@derive(std.Eq, std.Show)
+pub enum Walls {
+    /// The sandbox of macOS, for a developer's machine. It doesn't limit memory or the number of processes. A
+    /// program that is set on it can leave something running past its time, still inside of the same walls.
+    Seatbelt
+    /// Linux's namespaces, through the program `bwrap`. A program sees none of the others.
+    Bubblewrap { program: str = "bwrap" }
+    /// A container for each command, which is removed after it. `user` has to be able to write to the folder.
+    Container { image: str, engine: str = "docker", user: str = "65534:65534" }
+}
+
+/// Where a program runs. It gets no variables of the environment but the few that it needs, so no keys either.
+@derive(std.Eq, std.Show)
+pub struct Cell {
+    walls: Walls
+    /// The only folder that it can change, and where it starts. What it leaves there stays.
+    folder: str
+    /// Folders that it can read besides those of the system.
+    readable: Vec<str> = []
+    limit_ms: u64 = 30000
+    /// Longer output loses its middle.
+    most_output: u64 = 65536
+    memory_mb: u64 = 512
+    most_processes: u64 = 256
+    path: str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+}
+
+/// How a program ended. `output` is what it wrote, errors included, in the order in which it did.
+@derive(std.Eq, std.Show)
+pub struct Ran { exit: std.sys.Exit, output: str, timed_out: bool = false }
+
+/// The walls that this machine has, if any.
+pub fn Walls.here() -> Option<Walls> needs { std.sys.Fs } {
+    if std.sys.Fs.exists(SEATBELT) ?? false { return .Some(.Seatbelt) }
+    for path in ["/usr/bin/bwrap", "/usr/local/bin/bwrap"] { if std.sys.Fs.exists(path) ?? false { return .Some(.Bubblewrap { program: path.clone() }) } }
+    .None
+}
+
+const SEATBELT: str = "/usr/bin/sandbox-exec"
+
+/// The last rule that fits decides. A program that could leave its group would outlive its time.
+const PROFILE: str = """
+(version 1)
+(deny default)
+(allow process-fork)
+(allow process-exec)
+(allow signal (target same-sandbox))
+(allow sysctl-read)
+(allow file-read-metadata)
+(allow file-read* (literal "/") (subpath "/bin") (subpath "/sbin") (subpath "/usr") (subpath "/System") (subpath "/Library/Developer/CommandLineTools") (subpath "/Library/Frameworks") (subpath "/opt/homebrew") (subpath "/private/etc") (subpath "/private/var/db/dyld") (subpath "/private/var/select") (subpath "/dev"))
+(deny file-read* (subpath "/opt/homebrew/etc") (subpath "/opt/homebrew/var") (subpath "/usr/local/etc") (subpath "/usr/local/var"))
+(allow file-write* (literal "/dev/null") (literal "/dev/zero"))
+(deny syscall-unix (syscall-number SYS_setsid SYS_setpgid))
+"""
+
+/// Limits that every program inherits: no core files, no endless work and no huge files.
+fn limits(c: Cell) -> str { "ulimit -c 0; ulimit -t ${c.limit_ms / 1000 + 1}; ulimit -f 1048576; " }
+
+fn quoted_name(n: u64) -> str { "blood-agent-$n" }
+
+/// The command that runs `command` inside the walls. `name` is for a container.
+fn Cell.around(c: Cell, command: Vec<str>, name: str) -> std.sys.Command {
+    let line: Vec<str> = []
+    let env: Vec<str> = ["PATH=${c.path}", "HOME=${c.folder}", "LANG=en_US.UTF-8"]
+    match c.walls {
+        .Seatbelt => {
+            let profile = PROFILE.clone()
+            let names: Vec<str> = []
+            for i in 0..c.readable.len() { profile.push("(allow file-read* (subpath (param \"READ$i\")))\n"); names.push("-D"); names.push("READ$i=${c.readable[i]}") }
+            profile.push("(allow file-read* file-write* (subpath (param \"WORK\")))\n")
+            for word in [SEATBELT, "-p", profile.clone(), "-D", "WORK=${c.folder}"] { line.push(word.clone()) }
+            for n in names { line.push(n.clone()) }
+            env.push("TMPDIR=${c.folder}")
+            for word in ["/bin/sh", "-c", "${limits(c)}exec \"$@\"", "sh"] { line.push(word.clone()) }
+        }
+        .Bubblewrap { program } => {
+            for word in [program.clone(), "--unshare-all", "--die-with-parent", "--new-session", "--proc", "/proc", "--dev", "/dev", "--size", "67108864", "--tmpfs", "/tmp"] { line.push(word.clone()) }
+            for system in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/alternatives", "/etc/ld.so.cache", "/etc/ssl/certs", "/opt"] { for word in ["--ro-bind-try", system.clone(), system.clone()] { line.push(word.clone()) } }
+            for folder in c.readable { for word in ["--ro-bind", folder.clone(), folder.clone()] { line.push(word.clone()) } }
+            for word in ["--bind", c.folder.clone(), c.folder.clone(), "--remount-ro", "/", "--chdir", c.folder.clone(), "/bin/sh", "-c", "${limits(c)}ulimit -v ${c.memory_mb * 1024 * 4}; ulimit -u ${c.most_processes} 2>/dev/null || ulimit -p ${c.most_processes}; exec \"$@\"", "sh"] { line.push(word.clone()) }
+        }
+        .Container { image, engine, user } => {
+            for word in [engine.clone(), "run", "--rm", "-i", "--init", "--name", name.clone(), "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,size=64m", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"] { line.push(word.clone()) }
+            for word in ["--memory", "${c.memory_mb}m", "--memory-swap", "${c.memory_mb}m", "--pids-limit", "${c.most_processes}", "--user", user.clone(), "-e", "HOME=${c.folder}", "-e", "LANG=C.UTF-8"] { line.push(word.clone()) }
+            for folder in c.readable { for word in ["-v", "$folder:$folder:ro"] { line.push(word.clone()) } }
+            for word in ["-v", "${c.folder}:${c.folder}", "-w", c.folder.clone(), "--entrypoint", "/bin/sh", image.clone(), "-c", "${limits(c)}exec \"$@\"", "sh"] { line.push(word.clone()) }
+        }
+    }
+    for word in command { line.push(word.clone()) }
+    let start = std.sys.command(line[0])
+    for i in 1..line.len() { std.sys.arg(mut start, line[i]) }
+    // The program that talks to a container engine needs its settings, and nothing of them gets inside.
+    if !(c.walls is .Container { .. }) { start.env = .Some(env); start.cwd = c.folder.clone() }
+    start
+}
+
+/// The cell with the real paths of its folders, or why it can't be used.
+fn Cell.checked(c: Cell) -> Cell needs { std.sys.Fs } fails { agent.ToolError } {
+    let out = c.clone()
+    out.folder = real_folder(c.folder)?
+    out.readable.clear()
+    for r in c.readable { out.readable.push(real_folder(r)?) }
+    out
+}
+
+fn real_folder(path: str) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => fail agent.ToolError { why: "The sandbox's folder $path doesn't exist." } }
+    // A colon or a comma would mean something else to a container engine.
+    if real.split("/").len() < 3 || real.contains(":") || real.contains(",") { fail agent.ToolError { why: "$real can't be a sandbox's folder." } }
+    real
+}
+
+/// Runs a program in the cell, with `input` to read, and ends all that it started once it's done or its time is up.
+pub fn Cell.run(c: Cell, command: Vec<str>, input: str = "") -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { agent.ToolError } {
+    let cell = c.checked()?
+    let name = quoted_name(std.sys.Clock.now() ^ (std.sys.Process.pid().to_u64() << 40))
+    let child = std.sys.spawn_io(cell.around(command, name), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { kind, .. } => fail agent.ToolError { why: "The sandbox could not be started ($kind)." }
+    }
+    let unread = std.bytes.of_str(input)
+    let read: u64 = 0
+    let is_fed = false
+    let until = std.sys.Clock.now() + c.limit_ms * 1000000
+    let kept = Kept { most: c.most_output }
+    let piece = std.bytes.Bytes.new()
+    let exit: Option<std.sys.Exit> = .None
+    let is_open = true
+    while exit is .None {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        if !is_fed {
+            // A program that doesn't read its input may be gone before all of it was written.
+            let wrote: Result<u64, std.sys.IoError> = try child.write_some(unread.view_of()[read..unread.len()])
+            match wrote {
+                .Ok(n) => read += n
+                .Err(e) => if e.kind != .WouldBlock { read = unread.len() }
+            }
+            if read >= unread.len() { child.close_stdin(); is_fed = true }
+        }
+        let pause: u64 = std.num.min(until - now, if is_fed { 100000000 } else { 2000000 })
+        if is_open {
+            piece.clear()
+            let got: Option<u64> = try child.read_stdout_within(mut piece, pause)
+            if got == .Some(0) { is_open = false }
+            kept.add(piece.view_of())
+        }
+        // What a program leaves in the background may keep its output open, and isn't waited for.
+        let ended: Option<Option<std.sys.Exit>> = try child.wait_within(if is_open { 0 } else { pause })
+        if ended is .Some(e) { exit = e }
+    }
+    while is_open && exit is .Some(_) {
+        piece.clear()
+        let got: Option<u64> = try child.read_stdout_within(mut piece, 1000000)
+        if (got ?? 0) == 0 { break }
+        kept.add(piece.view_of())
+    }
+    child.abort()
+    if exit is .None && c.walls is .Container { engine, .. } {
+        let stop = std.sys.command(engine)
+        for word in ["kill", name] { std.sys.arg(mut stop, word) }
+        std.sys.timeout(mut stop, 10000000000)
+        let _: Option<std.sys.BytesOutput> = try std.sys.run_bytes(stop, 10000)
+    }
+    Ran { exit: exit ?? .Unknown, output: kept.text(), timed_out: exit is .None }
+}
+
+/// The beginning and the end of what a program writes.
+struct Kept { most: u64, start: std.bytes.Bytes = std.bytes.Bytes.new(), end: std.bytes.Bytes = std.bytes.Bytes.new(), dropped: u64 = 0 }
+
+fn Kept.add(mut k: Kept, bytes: [u8]) {
+    let half = k.most / 2
+    let fits = std.num.min(half - std.num.min(half, k.start.len()), bytes.len)
+    k.start.push_bytes(bytes[0..fits])
+    k.end.push_bytes(bytes[fits..bytes.len])
+    // Cut now and then instead of every time.
+    if k.end.len() > half * 2 { k.cut(half) }
+}
+
+fn Kept.cut(mut k: Kept, half: u64) {
+    if k.end.len() <= half { return }
+    let gone = k.end.len() - half
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(k.end.view_of()[gone..k.end.len()])
+    k.end = move rest
+    k.dropped += gone
+}
+
+fn Kept.text(mut k: Kept) -> str {
+    k.cut(k.most / 2)
+    let start = std.text.from_utf8_lossy(k.start.view_of())
+    let end = std.text.from_utf8_lossy(k.end.view_of())
+    if k.dropped == 0 {
+        let whole = std.bytes.Bytes.new()
+        whole.push_bytes(k.start.view_of())
+        whole.push_bytes(k.end.view_of())
+        return std.text.from_utf8_lossy(whole.view_of())
+    }
+    "$start\n[${k.dropped} bytes left out]\n$end"
+}
+
+/// What the model is told about it.
+fn Ran.told(r: Ran, c: Cell) -> str {
+    let output = if r.output.trim().is_empty() { "(no output)" } else { r.output.clone() }
+    if r.timed_out { return "$output\n[It was stopped after ${c.limit_ms / 1000} seconds.]" }
+    match r.exit {
+        .Code { code } => if code == 0 { output } else { "$output\n[It ended with the exit code $code.]" }
+        .Signal { number } => "$output\n[It was ended by the signal $number.]"
+        .Unknown => output
+    }
+}

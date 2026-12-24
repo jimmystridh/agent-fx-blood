@@ -1,0 +1,10 @@
+/// Runs commands, code and the scripts of skills where they can change only one folder and reach no network.
+Package {
+    name: "agent.sandbox"
+    caps: [.Clock, .Env, .Fs, .Process]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
+    deps: [
+        Dep { name: "agent", caps: [.Clock] }
+        Dep { name: "agent.files", caps: [.Clock, .Env, .Fs] }
+    ]
+}
