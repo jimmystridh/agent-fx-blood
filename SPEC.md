@@ -744,7 +744,7 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 | Fallback to Claude 5.5 while 5.6 isn't enabled | Works for Opus and Sonnet, with a tool call |
 | Chat with Gemini | Tool calls, follow-up questions and reloading the page all work |
 | Streaming | Text arrives in pieces through IAP and the gateway |
-| Deployments while people read long answers | All 19, 32, 39, 85, 80, 103, 79 and 69 answers complete, in eight deployments, with no text lost or repeated. Cloud Run lets the old instance finish the open ones, then stops it. |
+| Deployments while people read long answers | All 19, 32, 39, 85, 80, 103, 79, 69 and 81 answers complete, in nine deployments, with no text lost or repeated. Cloud Run lets the old instance finish the open ones, then stops it. |
 | 30 questions at once, each with a tool call | All complete. Half were answered within 6.6 s, the slowest took 8.4 s. A single one took 4.7 s. |
 | Thoughts, a chart from Python, a recording, a skill, `Proofreader` and web search | All work, in 3 to 10 s |
 | `Project team`, and starting it over from its first review | 46 s, and 24 s from there. Finished steps before it weren't repeated. |
@@ -795,7 +795,7 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 
 ## 12. Running it
 
-- **Deploy:** copy `deploy/settings.example.env` to `deploy/settings.env`, fill it in, and run `deploy/deploy.sh`. It needs Docker and a `gcloud` login.
+- **Deploy:** copy `deploy/settings.example.env` to `deploy/settings.env`, fill it in, and run `deploy/deploy.sh`. It needs Docker, with about 15 GB of memory for the build, and a `gcloud` login.
 - **Going back:** a new version only adds to the tables, and works next to the one before it during a deployment. But conversations with thoughts or code in them, which draft 9 brought, can't be continued by versions before it. If something is wrong, deploy a correction rather than the old version.
 - **Needed in the project first:** a Cloud SQL Postgres instance, an image repository and a service account, all named `blood-agents`, and IAP. There are no secrets.
 - **Give someone access:** add them, or a Google group, with this command. Use `group:` for a group.
