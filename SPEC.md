@@ -1,8 +1,8 @@
 # agent-fx-blood: a Blood-native agent library
 
-Status: draft 10, 2026-12-24. M0 to M7 are built; GitHub, BigQuery, tracing and metrics wait for keys and decisions (section 9). The packages are called `agent`. Checked against Blood 0.0.19 on macOS arm64 and Linux.
+Status: draft 11, 2026-12-24. M0 to M8 are built. GitHub, BigQuery, tracing, metrics and several providers wait for keys, accounts and decisions (section 9). The packages are called `agent`. Checked against Blood 0.0.19 on macOS arm64 and Linux.
 
-**New since draft 9:** a person can approve what an agent wants to do (section 4.15).
+**New since draft 10:** Bedrock, Mistral and Foundry as providers (4.9), tools that a provider runs (4.10), forms (4.15), labels against prompt injection (4.16), to-do lists, modes and loops (4.17), sandboxes (4.18), Claude Code (4.19), vector stores (4.20), workflows in files (4.14), storage in one file (5.8), Telegram (5.12) and hosting in Foundry (5.13).
 
 ## 1. Goal
 
@@ -27,7 +27,7 @@ A Blood library for running AI agents on a server, used by colleagues as an inte
 | D3 | Workflows are ordinary code with saved steps. Graphs are built on top of that, and their messages are text. | Typed messages in a graph would need one fixed enum for all of them. Saved steps need only `std.Json` on each result, and give resume for free. |
 | D4 | All network traffic, in and out, goes through a Caddy container next to the server (the gateway) | Out: Blood's TLS is unaudited and labelled not for production. In: Blood's HTTP server accepts 32 headers of 8 KB in total, and Cloud Run answered 431 to signed-in browsers. The gateway drops headers the server doesn't need. |
 | D5 | Identity-Aware Proxy (IAP) signs users in with their Google accounts and an allowlist, and the server checks IAP's signed token on every request | Nothing to build for sign-in. Google says apps must verify the token, in case IAP is switched off or bypassed. |
-| D6 | All state is in Postgres (Cloud SQL) | Cloud Run's disk is memory that disappears with the instance, and requests can reach any instance. |
+| D6 | On Cloud Run, all state is in Postgres (Cloud SQL). A server that runs alone can use one SQLite file. | Cloud Run's disk is memory that disappears with the instance, and requests can reach any instance. |
 | D7 | A run belongs to one instance at a time, through a lease with a counter | An instance can vanish at any moment. The counter stops one that lost a run from writing to it later. |
 | D8 | The set of agents and tools is fixed at compile time | Follows from D2. MCP tools are the exception: they are found at runtime and called by name. |
 | D9 | A tool that is marked `needs_approval` runs only after its user has approved that call. A run that waits for this has no process, and holds nothing but its rows in the database. | What a model reads can mislead it, so a person has to see what it's about to change. People may take days to answer, and deployments come in between. |
@@ -56,12 +56,16 @@ Containers in an instance reach each other on `localhost`. The server listens on
 
 | Package | Contents | Depends on |
 |---|---|---|
-| `agent` | messages, `Model`, `Toolbox`, the tools derive, the loop, workflow steps, test doubles | `std` only |
-| `agent.models` | `OpenAiChat`, `OpenAiResponses`, `ClaudeOnGoogle`, `Claude`; tokens from Google or Entra, or keys added by the gateway | `agent`, `http` |
+| `agent` | messages, `Model`, `Toolbox`, the tools derive, the loop, labels, workflow steps, test doubles | `std` only |
+| `agent.models` | The model providers, embeddings and files kept at a provider; tokens from Google, Entra, Azure or AWS, or keys added by the gateway | `agent`, `http` |
 | `agent.mcp` | MCP client over HTTP and stdio | `agent`, `http` |
-| `agent.files` | Agents and skills in files | `agent`, `yaml` |
+| `agent.files` | Agents, workflows and skills in files, and tools for the files of one folder | `agent`, `yaml` |
+| `agent.reach` | What workflows in files may reach outside of the program | `agent.files`, `agent.mcp`, `http` |
+| `agent.sandbox` | Commands, code and scripts behind walls | `agent`, `agent.files` |
+| `agent.claude_code` | Claude Code as an agent | `agent` |
+| `agent.vectors` | Records that are found by meaning, words and fields | `agent`, `agent.models`, `sql` |
 | `agent.eval` | Evaluation | `agent` |
-| `agent.server` | HTTP API, chat page, IAP check, workers, leases, tracing | all of the above, `sql.pg`, `tls` (signature check only), `otel` |
+| `agent.server` | HTTP API, chat page, sign-in, workers, leases, tracing, Telegram | `agent`, `agent.models`, `sql.pg`, `sql.sqlite`, `tls` (signature check only), `otel` |
 
 `agent` has no network access, so the core can be tested without any host services.
 
@@ -84,6 +88,8 @@ pub enum Part {
     Thought { text: str }
     /// Code that the provider ran for the model, and what it printed.
     Code { language: str, code: str, output: str, failed: bool }
+    /// A tool that the provider used itself, such as one of an MCP server.
+    Used { name: str, args: str, output: str, failed: bool }
 }
 pub enum Role { user, assistant, tool }
 pub struct Message { role: Role, parts: Vec<Part> }
@@ -203,6 +209,7 @@ provide { agent.Steps.Of(progress), agent.Toolbox.Empty, agent.Model.ClaudeOnGoo
 | `ask_each(name, config, inputs)` | Asks about every input, up to 8 at a time. One that fails doesn't stop the others. |
 
 - A resumed run reads saved results and continues from the first missing one. An agent that was interrupted **inside** a step goes on from its last message or tool call.
+- `agent.step_once(name, what, work)` is for work that mustn't be done twice, such as a payment. If it was interrupted, nobody knows whether it was done, so a person decides whether to do it now.
 - Names must be unique within a run. A repeated name fails the run.
 - After changing what a step does, change its name, or resumed runs will reuse the old result. This matters on every deployment, because runs can resume on the new version.
 - The last part, `agent.resume`, is the answer in the conversation, and is streamed to the user. What happens in steps is sent as `step.*` events.
@@ -263,6 +270,9 @@ Each server acts as itself, not as the user. Everyone on the allowlist can there
 | `Model.OpenAiResponses(url)` | OpenAI or Azure. We keep the history, so storage at the provider is off, and every output item goes back exactly as it came. |
 | `Model.ClaudeOnGoogle(models_url)` | Claude through Google Cloud, with the same Google token as Gemini. |
 | `Model.Claude(url)` | Claude on Anthropic's own API. The gateway adds the key. |
+| `Model.Bedrock(url, region)` | Any model on Amazon Bedrock, through its Converse API. Requests are signed (SigV4) with a fixed key, or with one that AWS gives in exchange for the service account's Google identity (`AwsKeys.FromGoogle`). |
+| `Model.Mistral(url)` | Mistral's own API. |
+| `Model.Foundry(project)` | The models that are deployed in a Microsoft Foundry project. `FoundryAgent` and `FoundryHostedAgent` ask an agent that was made there, or runs there. |
 
 What a provider needs back but nobody else can read, such as signed reasoning, is kept as `Opaque` with the provider's name. Other providers' parts are left out of a request, so a conversation can change model halfway.
 
@@ -275,7 +285,10 @@ How each was tested:
 | Gemini to Claude and back in one conversation | | yes |
 | Claude on Anthropic's API | yes | no key |
 | OpenAI Responses | yes | no key |
-| Azure with Entra, including the token exchange | yes | no app registration |
+| Azure with Entra, including the token exchange and managed identities | yes | no app registration |
+| Bedrock | yes, with frames and signatures from AWS's own library | no account |
+| Mistral | yes | no key |
+| Foundry | yes | no project |
 
 **Gemini** is used through its own API (`streamGenerateContent`) on Google Cloud's endpoint in the EU (`aiplatform.eu.rep.googleapis.com`, location `eu`), as `gemini-3.8-flash`:
 
@@ -303,6 +316,10 @@ Each worker fetches its own token when it first needs one, and renews it two min
 - `Part.File` holds an image, a PDF or a text in base64. Every model layer sends images and PDFs in its provider's format, and texts as text. Events are saved without the contents, which are stored once for each conversation.
 - `Config.web_search` lets the provider search the web while it answers. It works with Gemini and, tested only against a stand-in, with OpenAI's Responses. Gemini uses Web Grounding for Enterprise, which Google says doesn't log customer data. Claude's search on Google Cloud needs the organisation's permission, so it isn't used.
 - The pages come back as `Part.Sources`, with the places in the text that they support. Google requires its search suggestions to be shown as they are. They are HTML from outside, so they get a page of their own in a sandboxed frame.
+- `Config.cites_files` asks for the places in the user's files that an answer relies on. They come back as `Sources` too, with the page and the passage, which the chat page shows. Claude and OpenAI do this.
+- `Config.remote` offers tools that the provider runs: search in documents that are kept there (`FileSearch`), drawing (`DrawPictures`) and MCP servers that the provider calls (`Mcp`). OpenAI has all three and Anthropic the last. At OpenAI, a person can approve each call to such a server. A model layer fails a request for something that its provider doesn't have.
+- `Toolbox.OfComputer` offers a computer to a model, in the form that OpenAI's models know. The program supplies the computer, as a service that takes pictures of the screen and does what the model asks for.
+- `Model.KeepingFiles(above_bytes)` sends large files to the provider once and refers to them after that. OpenAI deletes them after a time that you choose, and a file is sent again before that, or if it turns out to be gone. Anthropic keeps them until the program deletes them.
 
 ### 4.11 Long conversations (**built**)
 
@@ -319,9 +336,9 @@ When the text of a conversation has grown beyond `Config.shorten_above` (100,000
 
 `agent.eval.evaluate` asks an agent a list of questions, with files or earlier messages if a case has them, each several times, and checks every answer: words it must or mustn't have, tools it must or mustn't use and with what arguments, time and tokens, and anything else through another model as the judge. The judge gives its reason before its decision. The assistant's own cases are in `evals/assistant.json`.
 
-### 4.14 Agents and skills in files (**built**)
+### 4.14 Agents, workflows and skills in files (**built**)
 
-`agent.files` reads agents in Agent Framework's YAML format and skills in the format of [Agent Skills](https://agentskills.io). [docs/files.md](docs/files.md) describes both. What can't be followed is refused, never ignored.
+`agent.files` reads agents and workflows in Agent Framework's YAML formats, and skills in the format of [Agent Skills](https://agentskills.io). [docs/files.md](docs/files.md) describes all three. What can't be followed is refused, never ignored. Workflows run as saved steps, like those in code, and reach only the addresses that the program allows.
 
 ### 4.15 Approval by a person (**built**)
 
@@ -336,6 +353,7 @@ fn send(to: str, text: str) -> str fails { agent.ToolError }
 - An approval is for one call: its ID, in one message of one run. It is saved before the tool starts. After an interruption the run asks again only about what is still open, and keeps to what was decided even if the tool has stopped needing approval by then.
 - `Toolbox.AskFirst(names)` marks tools of the toolboxes below it. An agent there that could use one of them by itself then needs approval too.
 - In a workflow, `agent.approve(name, what)` is a step that waits for a yes or no. The answer is for that exact text. If a resumed run puts together another one, the user is asked again, so build it from the results of saved steps.
+- `agent.ask_person<T>(name, question)` waits for more than a yes: the user fills in a form with the fields of `T`. With `Config.asks_user`, a model can ask such questions itself. The chat page, A2A, AG-UI, MCP and Telegram can show the form. OpenAI's API can't, so those questions are declined there.
 - An agent that is a tool of another doesn't get tools that need approval, since its call can't be put aside. In a step of a workflow it does.
 - `Events.decide` is where a program asks its user. `Events.Ignore` and `Events.Record` decline everything, and `Events.ApproveAll` is for programs whose tools are safe to leave alone.
 
@@ -344,6 +362,50 @@ fn send(to: str, text: str) -> str fails { agent.ToolError }
 Calls through Chat Completions, and MCP clients that can't show a question, have nobody to ask. Their agents are told so and do without.
 
 **In `apps/assistant`** only `forget`, which deletes a remembered fact, asks. All other tools only read, or save a fact that the user can see and delete.
+
+### 4.16 Labels against prompt injection (**built**)
+
+Whoever writes a web page or a document can hide instructions in it, and a model that reads them may follow them. With `Config.guard`, that can't do harm, whatever the model believes. The idea is Microsoft's [FIDES](https://arxiv.org/abs/2505.23643).
+
+- Every tool result has a label: whether a stranger may have written it, and who may see it. A tool says so with `results`, `secrecy`, `takes_untrusted` and `takes_up_to` in `@agent.tool(…)`, and `Toolbox.Trusting` says it for the tools of an MCP server. What isn't said counts as written by a stranger.
+- The model doesn't get to read such a result, only a reference to it. It can pass the reference on to a tool that takes it, have another model without tools read it (`ask_about_hidden`), or read it itself (`read_hidden`). The user sees everything.
+- Once the model has read what a stranger may have written, or something secret, calls that could do harm with it need a person's yes. With `asks: false` they are never made.
+- Labels are saved with the messages, so they survive restarts and summaries.
+
+This is off by default, since it takes more turns and more questions to the user.
+
+### 4.17 To-do lists, modes and loops (**built**)
+
+- `Config.keeps_todos` gives an agent a to-do list, and reminds it of what is left.
+- `Config.modes` are ways of working that it can change between, such as planning before it does anything. Each has its own instructions and tools.
+- `Config.until` has it go on when it stops too early: until its to-do list is done, or until another model finds that a condition is met.
+- `agent.files.Workspace` offers the files of one folder: listing, reading, searching, writing, replacing and deleting. Links are never followed and paths can't lead out of it. Whatever changes a file needs approval.
+
+### 4.18 Sandboxes (**built**)
+
+`agent.sandbox.Cell` runs a program that can change only one folder and reach no network, with limits on time, memory and output, and without the server's environment variables.
+
+| Walls | Where | How |
+|---|---|---|
+| `Seatbelt` | macOS | `sandbox-exec` |
+| `Bubblewrap` | Linux that lets users make namespaces | `bwrap`, with an empty file system besides the system's folders |
+| `Container` | Anywhere with Docker or the like | A new container for each command, without rights and as nobody |
+
+When its time is up, a program is ended with all that it started. **On macOS there is a gap:** a program that is set on it can leave something running, which stays inside of the walls and gets no more processor time than the limit. Seatbelt also doesn't limit memory or the number of processes, so it's for a developer's machine.
+
+`Toolbox.Shell`, `Toolbox.RunCode` and `Toolbox.SkillScripts` turn a cell into tools. **They aren't used on Cloud Run**, where neither bubblewrap nor containers have been tried.
+
+### 4.19 Claude Code as an agent (**built**)
+
+`agent.claude_code.run` starts the `claude` program in a folder and turns what it reports into the same events as any other run. It asks for approval through `Events.decide`, gets the program's own toolbox next to its own tools, and goes on with its own memory of a conversation. It gets only the environment variables that it's given. It needs Claude Code on the machine and an account for it.
+
+### 4.20 Vector stores (**built**)
+
+`agent.vectors.Vectors` keeps records with a text, fields and a vector. `InMemory`, `InFile(path)` and `InPostgres(config)` find the same things in the same order: the tests compare them.
+
+- `Filter` compares fields and combines conditions. `Query` looks for the nearest vectors, for words, or for both, which are then merged by rank.
+- `keep` and `find` get the vectors from `Embeddings`. `Toolbox.Records(shelf)` lets a model search, and change records if it may, with approval. `Shelf.context` adds what fits a question to an agent's instructions instead.
+- Postgres needs no extension. It compares one bit for each number first, and the numbers themselves for the nearest 200 or more. A file or memory is searched from end to end, so they are for thousands of records and not for millions.
 
 ## 5. Server
 
@@ -490,6 +552,8 @@ There are also `said` (messages during a run), `decisions` (the user's answers),
 
 Facts and documents are kept until the user deletes them.
 
+**Without Postgres:** `DATABASE_FILE=agents.db` keeps everything in one SQLite file instead. All features work, and it passes the same tests, but only one server can use the file. Search in documents looks at words by their beginning, without Postgres's knowledge of Swedish and English. On Cloud Run the server refuses to start like this, since the file would be lost.
+
 **Going back to a version from before M7:** it doesn't know the status `waiting`, so conversations that wait would stay locked. End those first, with `UPDATE runs SET status = 'cancelled' WHERE status = 'waiting'`.
 
 **Search in documents** uses Postgres's own text search, on passages of up to 1,400 bytes that carry their heading. Words are matched by their stem in Swedish and English, and long words also by their beginning. PDFs are read once, by Gemini, when they are added.
@@ -498,7 +562,7 @@ If `EMBEDDINGS_URL` is set, passages are also found by what they mean, in any la
 
 ### 5.9 Traces, metrics and logs (**built**; traces and metrics are off)
 
-One trace per run, with the run's ID as the trace ID. It has spans for the run, each step, each model call and each tool call, named after OpenTelemetry's conventions for generative AI. The server makes them from the workers' events, so a crashed worker still leaves a complete trace. Token counts and the time to the first words are included. Questions, answers, tool arguments and results are included only with `TRACES_CONTENT=yes`, each cut at 20,000 bytes, and without files or the agent's instructions. Leave it off where colleagues expect their conversations to be private.
+One trace per run, with the run's ID as the trace ID. It has spans for the run, each step, each model call and each tool call, named after OpenTelemetry's conventions for generative AI. The server makes them from the workers' events, so a crashed worker still leaves a complete trace. Token counts and the time to the first words are included. Questions, answers, the agent's instructions, the names of its tools, and what went in and out of tools and steps are included only with `TRACES_CONTENT=yes`, each cut at 20,000 bytes, and without files. Leave it off where colleagues expect their conversations to be private.
 
 They are sent as OTLP over HTTP to `TRACES_URL` through the gateway, which has a route for each of:
 
@@ -550,6 +614,27 @@ In all of them, another message instead of an answer declines.
 
 A client is let in by the same sign-in as a person. On Cloud Run, a program needs an identity on IAP's allowlist, such as a service account. That hasn't been tried.
 
+### 5.12 Telegram (**built**, off)
+
+People on a list can write to the agents through a bot. The server fetches what they wrote (long polling), so nothing has to reach it from outside, and only one instance does that at a time.
+
+- They can send texts, pictures, PDFs, recordings and text files. The answer grows while it's written. A question for approval has buttons, and a form is filled in with buttons or lines of text.
+- `/new` begins a new conversation, `/stop` stops an answer, and `/agents` changes who answers. The chat page shows these conversations too.
+- Everybody else is told their number and nothing more. In a group, the bot ignores them, and the people on the list share one conversation that all of the group can read.
+- What is said passes through Telegram's servers, which bots can't encrypt.
+
+To turn it on, make a bot with [@BotFather](https://t.me/BotFather), keep its token as the secret `blood-agents-telegram` in Secret Manager, let the service account read that, and set `TELEGRAM_USERS` in `deploy/settings.env`. The gateway gets the token as `TELEGRAM_TOKEN`, and the server these:
+
+| Setting | Value |
+|---|---|
+| `TELEGRAM_URL` | `http://127.0.0.1:8081/telegram` |
+| `TELEGRAM_USERS` | Who may use it: `123456=ada@example.com, 234567=bo@example.com`. The bot tells people their number. |
+| `TELEGRAM_AGENT` | Who answers at first; the first agent if it's left out |
+
+### 5.13 Hosting in Microsoft Foundry (**built**, not tried there)
+
+`apps/hosted` is a small agent that Foundry can run as a hosted agent. [deploy/foundry](deploy/foundry/README.md) has its container and explains how to deploy it, and what it can't do.
+
 ## 6. Failures
 
 | Event | Result |
@@ -573,7 +658,7 @@ A client is let in by the same sign-in as a person. On Cloud Run, a program need
 - Tools that fetch a URL chosen by the model must not reach `localhost` or the metadata server. Blood's HTTP client blocks private addresses by default; only the library's own calls turn that off.
 - Keys for GitHub, Datadog, OpenAI and Anthropic are given only to the gateway. Workers use them through it and never see them. Hostile code in a worker could still fetch them as the service account.
 - Facts and documents belong to one user, and only the server reads them, with that user's ID. A worker can ask for its own user's only.
-- What files, MCP tools and web pages say can contain instructions meant for the model. Agents are told to ignore them, but that isn't a guarantee. Don't give an agent that reads outside text a tool that changes data without approval.
+- What files, MCP tools and web pages say can contain instructions meant for the model. Agents are told to ignore them, but that isn't a guarantee. Don't give an agent that reads outside text a tool that changes data without approval. `Config.guard` (section 4.16) enforces that.
 - Google tokens and Entra tokens do enter the Blood process. They last about an hour, and are never logged, saved or put in traces.
 - Maps with keys from users or models use `std.SecureMap`, because the default map can be slowed down with chosen keys.
 
@@ -588,6 +673,10 @@ A client is let in by the same sign-in as a person. On Cloud Run, a program need
 - MCP tests run against servers built with the old and the new official Python SDK, and against one that misbehaves.
 - Trace tests check every trace and metric against OpenTelemetry's own types.
 - Protocol tests (`tests/protocol_tests.py`) use the official A2A, AG-UI, MCP and OpenAI clients, and Agent Framework's own for each.
+- The server and protocol tests also run with a SQLite file instead of Postgres.
+- Telegram tests play Telegram's part, and Foundry tests play the platform's, with the container's own start script and proxy.
+- Claude Code tests use the real program with a stand-in for its model, or a stand-in for both where it isn't installed.
+- Sandbox tests try to get out, and run with whichever walls the machine has. `SANDBOX_IMAGE=python:3-slim` runs them in containers.
 - `tools/test.sh` runs everything. The CI workflow runs it on Linux x86-64.
 
 ## 9. Milestones
@@ -602,6 +691,7 @@ A client is let in by the same sign-in as a person. On Cloud Run, a program need
 | M5 **done** | The biggest gaps to Agent Framework | Its own clients can use the agents, and the assistant passes its evaluation |
 | M6 **done** | Most of what was still missing | All but 25 of the 93 features in the comparison with Agent Framework are there in full |
 | M7 **done** | Approval by a person | A tool that needs approval never runs without it, whatever stops or restarts in between, and other programs can pass the question on to their users |
+| M8 built, waiting for accounts | What was still missing, except what needs Microsoft's own products | Each provider gives a tool-using answer with a real account |
 
 M1 comes before the other providers because it tests the riskiest assumptions: IAP, Cloud Run and moving runs between instances.
 
@@ -633,10 +723,15 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 
 | Claim | Result |
 |---|---|
-| All suites | 171 unit, 80 server, 33 page, 21 MCP, 21 protocol, 8 trace and 4 provider tests pass on macOS arm64. CI runs them on Linux x86-64. The type check is clean. Lint only has advice, such as about failures that are ignored on purpose. |
+| All suites | 235 unit tests, and 84 server, 36 page, 22 MCP, 21 protocol, 18 Telegram, 16 provider, 10 Foundry, 9 Claude Code and 8 trace tests pass on macOS arm64. The server and protocol tests also pass with the conversations in one file. CI runs them on Linux x86-64. The type check is clean. Lint only has advice, such as about failures that are ignored on purpose. |
 | Hostile and very large requests on Linux, in 1 GiB | All refused or answered, and the server never stopped. Memory peaked at 543 MB, with eight answers about 9 MB of files each at once. |
 | Two versions on one database | Conversations move between them both ways, and the old one's runs go on in the new one. From M7 on, one that waits for approval can't go back (section 5.8). |
-| The four model APIs | Gemini and Claude on Google Cloud with real models. OpenAI Responses, Claude's own API and Azure only against stand-ins that check requests with the providers' published types. |
+| The model APIs | Gemini and Claude on Google Cloud with real models. OpenAI, Claude's own API, Azure, Foundry, Bedrock and Mistral only against stand-ins, which check each request with the providers' published types, or Amazon's own signing code. |
+| Telegram and Foundry hosting | Only against stand-ins for both services |
+| Claude Code | With the real program and a pretended model, and again with a stand-in for the program |
+| Sandboxes | Programs try to get out, on macOS, with bubblewrap on Linux and in containers |
+| A message sent just as an answer ends | 24 of 24 answered. Before that was fixed, Telegram lost 3 of 24. |
+| Two code reviews of M8 | 26 findings, all fixed but one that is described in section 4.18 |
 | `Research` killed halfway, with real models | Server and workers killed with `kill -9`. Taken over after 18 s, and no finished step was repeated. |
 | Database away for 6 s | The answer pauses and completes. Nothing restarts. |
 | Database away for 30 s | The run is taken up again once it is back, and the text is exact |

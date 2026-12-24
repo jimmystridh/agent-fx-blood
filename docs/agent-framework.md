@@ -2,7 +2,9 @@
 
 [Microsoft Agent Framework](https://github.com/microsoft/agent-framework) is a large framework for Python and .NET. This is a small library for one job: running agents on a server. It isn't a port, and some of the framework's features are missing.
 
-✅ yes 🟡 partly ❌ no
+✅ yes  
+🔑 built, but tested only against a stand-in, because it needs an account that this project doesn't have  
+❌ no
 
 The Agent Framework columns give the stage of each feature, read from its source at commit `7e23e3f1c` (2026-12-21) and not tested. "Preview" means alpha, beta or release candidate, "MEAI" means that .NET gets it from Microsoft.Extensions.AI, and "–" that I found nothing. The last column says how far ours has been tested where that isn't obvious.
 
@@ -21,7 +23,7 @@ The Agent Framework columns give the stage of each feature, read from its source
 | Run options | released | released | ✅ | Temperature, tool choice, effort, output limit and turn limit. Newer Claude models don't take a temperature. |
 | Agent as a tool of another | released | released | ✅ | `Toolbox.Agent`. Its answer is saved, but not its steps. |
 | Adding messages during a run | released | released | ✅ | The model reads them before its next turn |
-| Harness: to-do lists, modes, file tools, sub-agents, loops | mixed | mixed | 🟡 | Sub-agents, skills, and a manager that keeps a plan. No to-do lists, modes or file tools. |
+| Harness: to-do lists, modes, file tools, sub-agents, loops | mixed | mixed | ✅ | `Config` has to-do lists, modes, questions to the user, and loops that go on until a check or another model is satisfied. `Workspace` has the file tools. |
 | Agents defined in YAML | experimental | preview | ✅ | [The same format](files.md), without what this library can't follow. That is refused, not ignored. |
 
 ## Models
@@ -29,14 +31,14 @@ The Agent Framework columns give the stage of each feature, read from its source
 | Feature | Python | .NET | Here | |
 |---|---|---|---|---|
 | Chat Completions | released | released | ✅ | Tested with gpt-oss on Google Cloud, and Gemini before it got its own layer |
-| OpenAI Responses | released | released | 🟡 | Tested only against a stand-in that checks OpenAI's types |
-| Azure OpenAI | released | released | 🟡 | The same, with sign-in through Entra |
+| OpenAI Responses | released | released | 🔑 | The stand-in checks OpenAI's types |
+| Azure OpenAI | released | released | 🔑 | The same, with sign-in through Entra, also as a managed identity |
 | Claude on Google Cloud | preview | – | ✅ | |
-| Claude on Anthropic's API | preview | released | 🟡 | Tested only against a stand-in that checks Anthropic's types |
+| Claude on Anthropic's API | preview | released | 🔑 | The stand-in checks Anthropic's types |
 | Gemini | preview | sample | ✅ | Through Google Cloud |
 | Ollama | preview | sample | ✅ | Through Chat Completions |
-| Microsoft Foundry | released | preview | ❌ | |
-| Amazon Bedrock, Mistral | preview | sample for Bedrock | ❌ | |
+| Microsoft Foundry | released | preview | 🔑 | Models of a project, and agents that were made or run there |
+| Amazon Bedrock, Mistral | preview | sample for Bedrock | 🔑 | Bedrock's Converse API with signed requests, also with keys that Google's identity is traded for |
 | Your own model client | released | released | ✅ | A layer over `Model` |
 | Embeddings | released | MEAI | ✅ | Google's, and OpenAI's format against a stand-in |
 
@@ -46,9 +48,9 @@ The Agent Framework columns give the stage of each feature, read from its source
 |---|---|---|---|---|
 | Text | released | released | ✅ | |
 | Images, audio and PDF | released | MEAI | ✅ | Also text files. Audio only with Gemini and Chat Completions. |
-| Files stored at the provider | released | MEAI | ❌ | |
+| Files stored at the provider | released | MEAI | 🔑 | OpenAI and Anthropic. Large files are sent once and then referred to. |
 | Reasoning | released | MEAI | ✅ | Summaries are shown and saved. |
-| Citations | released | MEAI | 🟡 | From web search |
+| Citations | released | MEAI | ✅ | Pages, and places in documents with the passage. Those in documents only with Claude and OpenAI, and so far against stand-ins. |
 | Token counts | released | MEAI | ✅ | With cached tokens |
 | Structured output | released | released | ✅ | For whole answers and for workflow steps |
 
@@ -65,7 +67,7 @@ The Agent Framework columns give the stage of each feature, read from its source
 | Limits per tool | released | – | ✅ | `Toolbox.AtMost` |
 | Tools that the client runs | released | released | ✅ | Over AG-UI and OpenAI's API. The run ends there, and goes on once the result comes. |
 | Changing tools during a run | experimental | sample | ✅ | A toolbox is asked again before every turn |
-| Tools run by the provider: web search, code interpreter, file search, images, computer use | mostly released | preview | 🟡 | Web search and code. Code only with Gemini. |
+| Tools run by the provider: web search, code interpreter, file search, images, computer use | mostly released | preview | 🔑 | Web search and code work with Gemini. The others are OpenAI's and Anthropic's. |
 
 ## MCP
 
@@ -76,7 +78,7 @@ The Agent Framework columns give the stage of each feature, read from its source
 | Prompts | released | MCP SDK | ✅ | Each becomes a tool, if you ask for it. Tested with the official library, 1.x and 2.x. |
 | Resources | in tool results | MCP SDK | ✅ | A tool lists them and another reads them, if you ask for it. No subscriptions. |
 | Sampling | released | MCP SDK | ❌ | Left out: MCP itself deprecated it in July 2026 |
-| Servers that the provider calls | released | preview | ❌ | |
+| Servers that the provider calls | released | preview | 🔑 | OpenAI and Anthropic, with approval of each call at OpenAI |
 | Offering an agent as an MCP server | released | sample | ✅ | Every agent is a tool. Tested with the official client and Agent Framework's. |
 
 ## Middleware
@@ -91,14 +93,14 @@ The Agent Framework columns give the stage of each feature, read from its source
 
 | Feature | Python | .NET | Here | |
 |---|---|---|---|---|
-| Saved conversations | released | released | ✅ | In Postgres, by the server. A conversation can change model halfway. |
-| Choice of storage | preview packages | preview packages | ❌ | Postgres only |
+| Saved conversations | released | released | ✅ | By the server. A conversation can change model halfway. |
+| Choice of storage | preview packages | preview packages | ✅ | Postgres, or one SQLite file for a server that runs alone. Nothing else, such as Redis or Cosmos DB. |
 | Adding context before a run | released | released | ✅ | What the user asked it to remember, and which documents they have |
 | Long-term memory | released | released | ✅ | Facts that the user can see and delete |
 | Search in your own documents (RAG) | preview | released | ✅ | By words and by meaning, together. PDFs are read by Gemini. |
-| Vector stores | experimental | separate library | 🟡 | Only Postgres, and only for the documents. Needs no extension. |
+| Vector stores | experimental | separate library | ✅ | `Vectors` in memory, in a SQLite file or in Postgres, with filters, search by meaning and by words, and tools for agents. No other databases. |
 | Shortening long conversations | released | experimental | ✅ | A summary replaces the older part for the model. The user still sees everything. |
-| Agent Skills | released | released | 🟡 | Instructions and files. Scripts are never run. |
+| Agent Skills | released | released | ✅ | Scripts run in a sandbox. The assistant doesn't run any. |
 
 ## Workflows
 
@@ -112,10 +114,10 @@ The Agent Framework columns give the stage of each feature, read from its source
 | Live progress | released | released | ✅ | |
 | Workflow offered as an agent | released | released | ✅ | |
 | Workflows inside workflows | released | released | ✅ | Graphs inside graphs, and functions that call functions |
-| Waiting for a person | released | released | 🟡 | For a yes or no with a note. No forms with other questions. |
+| Waiting for a person | released | released | ✅ | For a yes or no, or for a form with fields of your own |
 | Restarting from any earlier point | released | released | ✅ | From any finished step, also in the chat page |
 | Diagrams | released | released | ✅ | Mermaid text, not a picture |
-| Workflows in YAML | released | released | ❌ | |
+| Workflows in YAML | released | released | ✅ | [The same format](files.md), with formulas. All 77 workflow files among the framework's samples and tests can be read. |
 | Sequential and concurrent patterns | released | released | ✅ | `Graph.chain` and `Graph.side_by_side`, or `ask` and `ask_each` in code |
 | Handoff, group chat and Magentic | released | released | ✅ | `team`, `discuss` and `manage` |
 
@@ -130,24 +132,26 @@ The Agent Framework columns give the stage of each feature, read from its source
 | OpenAI-compatible endpoints | preview | preview | ✅ | Chat Completions and Responses. Tested with OpenAI's own Python library and Agent Framework's. |
 | A2A | preview | preview | ✅ | Version 1.0. No push notifications. Tested with the official client and Agent Framework's. |
 | AG-UI | released | preview | ✅ | With tools and state of the page's own. Tested with the official types, and Agent Framework's client for messages, tools and approvals. |
-| Hosting in Foundry | preview | preview | ❌ | |
+| Hosting in Foundry | preview | preview | 🔑 | [A container](../deploy/foundry/README.md) that a stand-in for the platform has tested |
 | Azure Functions | separate extension | separate extension | ❌ | |
-| Telegram and ChatKit | preview | – | ❌ | |
+| Telegram | preview | – | 🔑 | Conversations, files, approvals and forms, for people on a list |
+| ChatKit | preview | – | ❌ |  |
 
 ## Watching, testing and safety
 
 | Feature | Python | .NET | Here | |
 |---|---|---|---|---|
 | OpenTelemetry traces | released | released | ✅ | Checked against OpenTelemetry's types, not yet with Datadog |
-| Prompts and answers in traces | optional | optional | 🟡 | If you ask for it: questions, answers, tool arguments and results. Not the agent's instructions. |
+| Prompts and answers in traces | optional | optional | ✅ | If you ask for it, with the agent's instructions and the names of its tools |
 | Metrics | released | MEAI | ✅ | Under the same names. Checked against OpenTelemetry's types, not yet with Datadog. |
 | Logs | released | released | ✅ | JSON lines with the run and its trace, on standard error. Not over OpenTelemetry. |
 | Evaluation | experimental | released | ✅ | Fixed checks, tool calls and a model as judge, repeated as often as you like |
 | Refusals and content filters | released | MEAI | ✅ | The reason is shown, and another model can be asked |
 | Purview policies | preview | preview | ❌ | |
-| Labels against prompt injection (FIDES) | experimental | – | ❌ | |
-| Sandboxed code and shell tools | preview | preview | ❌ | |
-| Claude Code, GitHub Copilot and Copilot Studio as agents | mixed | preview, without Claude Code | ❌ | |
+| Labels against prompt injection (FIDES) | experimental | – | ✅ | `Config.guard`: hidden results, and a person decides once the model has read what a stranger may have written |
+| Sandboxed code and shell tools | preview | preview | ✅ | macOS's Seatbelt, bubblewrap or a container for each command. No network. The assistant doesn't use them. |
+| Claude Code as an agent | preview | – | ✅ | With approvals, and your own tools next to its own. The real program was tested with a stand-in for its model. |
+| GitHub Copilot and Copilot Studio as agents | mixed | preview | ❌ |  |
 
 ## Languages and systems
 
