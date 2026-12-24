@@ -7,7 +7,7 @@ const LARGEST_ANSWER: u64 = 64000000
 /// How long to go on when the database says that it has too much to do.
 const PATIENCE_MS: u64 = 5000
 
-struct Reply { status: u16, text: str, more: str = "", reason: str = "", wait_ms: u64 = 0 }
+pub struct Reply { status: u16, text: str, more: str = "", reason: str = "", wait_ms: u64 = 0 }
 
 fn Reply.is_ok(r: Reply) -> bool { r.status >= 200 && r.status < 300 }
 
@@ -15,19 +15,55 @@ fn Reply.value(r: Reply) -> std.json.Value fails { Error } { std.json.Value.pars
 
 fn Reply.refused(r: Reply) -> Error { .Refused { why: "the database answered ${r.status}: ${r.text[0..r.text.floor_char_boundary(std.num.min(r.text.len(), 400))]}" } }
 
-fn send(request: http.ClientRequest) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error } {
-    provide { http.TlsNone } {
-        try {
-            let limits = http.ClientTimeout { connect_ms: 5000, headers_ms: LONGEST_CALL_MS, idle_ms: LONGEST_CALL_MS, total_ms: LONGEST_CALL_MS }
-            let s = http.HttpStream.open(request.clone().with_timeout(limits).with_max_response_bytes(LARGEST_ANSWER), http.StreamConfig { allow_http: true, allow_private_ips: true })?
-            defer http.HttpStream.close(move s)
-            let text = s.read_all_text()?
-            let wait = if whole_number(s.header("x-ms-retry-after-ms") ?? "") is .Some(ms) { ms } else { (whole_number(s.header("retry-after") ?? "") ?? 0) * 1000 }
-            Reply { status: s.status(), text, more: s.header("x-ms-continuation") ?? "", reason: s.header("x-ms-substatus") ?? "", wait_ms: wait }
-        } catch {
-            e => fail .Unreachable { why: "the database can't be reached: ${e.describe()}" }
-        }
+/// A question to a database, or a change to it.
+pub struct Call { method: http.Method = .Post, url: str, headers: Vec<(str, str)>, body: str = "", is_question: bool = false }
+
+/// Takes calls to a database that is reached by HTTP.
+pub shareable service Wire { fn send(call: Call) -> Reply fails { Error } }
+
+/// Keeps its connections open for the next calls, one for each call that goes on at the same time. A call that
+/// `is_question` is made again if the connection turns out to have been closed in the meantime.
+pub layer Wire.Http: Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let kept: std.sync.Channel<http.Pool> = std.sync.Channel.unbounded()
+    defer hang_up(move kept)
+
+    fn send(call: Call) -> Reply fails { Error } {
+        let line = match kept.try_recv() { .Ok(p) => p, .Err(_) => http.Pool.new(1, KEPT_FOR_MS) }
+        let reused = line.reuses
+        let first = try say(mut line, call)
+        let is_stale = first is .Err(_) && call.is_question && line.reuses > reused
+        let answer = if is_stale { try say(mut line, call) } else { first }
+        match kept.try_send(move line) { .Ok(_) => {}, .Err(.Full { item }) | .Err(.Closed { item }) => item.close() }
+        match answer { .Ok(reply) => reply.clone(), .Err(e) => fail e.clone() }
     }
+}
+
+/// Shorter than what the proxy and the emulators wait for the next request.
+const KEPT_FOR_MS: u64 = 15000
+
+fn hang_up(move kept: std.sync.Channel<http.Pool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { kept.close_drain({ move p => p.close() }) }
+
+fn say(mut line: http.Pool, call: Call) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
+    let headers = ""
+    for (name, value) in call.headers {
+        if !http.is_valid_header(name, value) { fail .Refused { why: "that can't be asked of the database" } }
+        headers.push("$name: $value\r\n")
+    }
+    let body = if call.body.is_empty() { http.FetchBody.Empty } else { http.FetchBody.Text { value: call.body.clone() } }
+    let request = http.FetchRequest { url: call.url.clone(), method: call.method, headers, body, max_bytes: LARGEST_ANSWER, timeout_ms: LONGEST_CALL_MS, max_redirects: 0, allow_http: true, allow_private_ips: true }
+    let reply = line.send(request, tls.TrustStore.new()) catch { e => fail .Unreachable { why: "the database can't be reached: $e" } }
+    let text = std.text.from_utf8(reply.body) catch { _ => fail .Refused { why: "the database's answer isn't text" } }
+    let wait = if whole_number(header_in(reply.headers, "x-ms-retry-after-ms")) is .Some(ms) { ms } else { (whole_number(header_in(reply.headers, "retry-after")) ?? 0) * 1000 }
+    Reply { status: reply.status, text, more: header_in(reply.headers, "x-ms-continuation"), reason: header_in(reply.headers, "x-ms-substatus"), wait_ms: wait }
+}
+
+/// `name` in small letters.
+fn header_in(headers: str, name: str) -> str {
+    for line in headers.lines() {
+        let at = line.find(":") ?? continue
+        if std.text.lower(line[0..at]) == name { return line[at + 1..line.len()].trim() }
+    }
+    ""
 }
 
 fn whole_number(s: str) -> Option<u64> { let n: Option<u64> = try std.num.parse_u64(s); n }

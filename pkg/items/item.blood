@@ -167,6 +167,9 @@ shareable service Raw {
 fn commit_whole(part: str, writes: Vec<Write>) needs { Raw, std.sys.Random } fails { Error } {
     acceptable(part, writes)?
     if writes.is_empty() { return }
+    // The databases don't agree on what it means to change something twice at once.
+    let changing: Set<str> = Set.new()
+    for w in writes { if !changing.insert(w.item().id.clone()) { fail .Clash } }
     let old: Vec<(str, str)> = []
     let sized: Vec<Write> = []
     for w in writes {

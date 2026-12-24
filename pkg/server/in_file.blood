@@ -304,15 +304,23 @@ fn best_of(move all: Vec<Scored>) -> Vec<Spot> {
 /// Passages with the question's words: rare words count for more, and repeated ones for a little more.
 fn by_words_in_file(owner: str, question: str) -> Vec<Spot> needs { sql.Db } fails { sql.Error } {
     let passages = sql.scalar<i64>("SELECT count(*) FROM documents d JOIN passages p ON p.document = d.id WHERE d.owner = ?", [sql.text(owner)])?
-    let scores: Map<str, f64> = Map.new()
-    let spots: Vec<Spot> = []
+    let all: Vec<Vec<Hit>> = []
     let asked: Set<str> = Set.new()
     for w in words_in(question) {
         let from = beginning_of(w)
         if !asked.insert(from.clone()) { continue }
         // No letter comes after this one, so every word with that beginning is in between.
         let to = if w.len() <= 3 { from.clone() } else { "$from\u{10ffff}" }
-        let hits = sql.query_as<Hit>("SELECT w.document AS document, w.n AS n, sum(w.times) AS times FROM words w JOIN documents d ON d.id = w.document WHERE d.owner = ? AND w.word >= ? AND w.word <= ? GROUP BY w.document, w.n ORDER BY times DESC LIMIT ?", [sql.text(owner), sql.text(from), sql.text(to), sql.int(MOST_HITS)])?
+        all.push(sql.query_as<Hit>("SELECT w.document AS document, w.n AS n, sum(w.times) AS times FROM words w JOIN documents d ON d.id = w.document WHERE d.owner = ? AND w.word >= ? AND w.word <= ? GROUP BY w.document, w.n ORDER BY times DESC LIMIT ?", [sql.text(owner), sql.text(from), sql.text(to), sql.int(MOST_HITS)])?)
+    }
+    scored(all, passages)
+}
+
+/// The best of the passages that each of the question's words was found in, of so many `passages` in all.
+fn scored(found: Vec<Vec<Hit>>, passages: i64) -> Vec<Spot> {
+    let scores: Map<str, f64> = Map.new()
+    let spots: Vec<Spot> = []
+    for hits in found {
         let rare = std.f64.ln(1.0 + passages.to_f64() / (1.0 + hits.len().to_f64()))
         for h in hits {
             let key = "${h.document} ${h.n}"
@@ -344,9 +352,9 @@ fn by_meaning_in_file(owner: str, meaning: str) -> Vec<Spot> needs { sql.Db } fa
 }
 
 /// Like [[search_passages]]: a place in either order counts the same.
-fn search_in_file(owner: str, words: str, meaning: str) -> Vec<Passage> needs { sql.Db } fails { sql.Error } {
+fn in_either_order(by_words: Vec<Spot>, by_meaning: Vec<Spot>) -> Vec<Spot> {
     let all: Vec<Scored> = []
-    for found in [by_words_in_file(owner, words)?, by_meaning_in_file(owner, meaning)?] {
+    for found in [by_words.clone(), by_meaning.clone()] {
         for i in 0..found.len() {
             let score = 1.0 / (61.0 + i.to_f64())
             match all.find_index({ s => s.spot == found[i] }) {
@@ -355,8 +363,12 @@ fn search_in_file(owner: str, words: str, meaning: str) -> Vec<Passage> needs { 
             }
         }
     }
+    best_of(move all)
+}
+
+fn search_in_file(owner: str, words: str, meaning: str) -> Vec<Passage> needs { sql.Db } fails { sql.Error } {
     let passages: Vec<Passage> = []
-    for p in best_of(move all) {
+    for p in in_either_order(by_words_in_file(owner, words)?, by_meaning_in_file(owner, meaning)?) {
         if passages.len().to_i64() == MOST_FOUND { break }
         for f in sql.query_as<Passage>("SELECT d.name AS name, p.n AS n, p.body AS body, (SELECT max(a.n) FROM passages a WHERE a.document = d.id) AS last FROM documents d JOIN passages p ON p.document = d.id WHERE d.id = ? AND p.n = ?", [sql.text(p.document), sql.int(p.n)])? { passages.push(f.clone()) }
     }

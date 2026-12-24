@@ -6,11 +6,12 @@ With CADDY set to a Caddy program, every request goes through deploy/Caddyfile w
 as those from a browser and IAP, and both programs are stopped at the same time, as on Cloud Run.
 
 Needs PGHOST, PGPORT, PGUSER and PGPASSWORD for a Postgres it may create databases in. With
-STORAGE=file, the servers keep everything in files instead, and only the sqlite3 program is needed.
+STORAGE=file, the servers keep everything in files instead, and only the sqlite3 program is needed. With
+STORAGE=cosmos or STORAGE=firestore, they use the emulator at COSMOS_URL or FIRESTORE_URL.
 """
 import base64, concurrent.futures, http.client, json, os, pathlib, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, uuid
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-import mock_model
+import item_stores, mock_model
 
 PROGRAM = sys.argv[1]
 CADDY = os.environ.get("CADDY")
@@ -33,15 +34,27 @@ def free_port():
     with turn: return next(numbers)
 
 IN_FILE = os.environ.get("STORAGE") == "file"
+IN_ITEMS = os.environ.get("STORAGE") in ("cosmos", "firestore")
 SQLITE = os.environ.get("SQLITE", "/usr/bin/sqlite3" if os.path.exists("/usr/bin/sqlite3") else "sqlite3")
 
 def file_of(database): return FOLDER / f"{database}.db"
 
 def psql(sql, database="postgres"):
+    if IN_ITEMS: return item_stores.psql(sql, database)
     if IN_FILE:
         if database == "postgres": return ""
         return subprocess.run([SQLITE, "-batch", "-cmd", ".timeout 5000", "-cmd", ".separator |", file_of(database), sql], check=True, capture_output=True, text=True).stdout.strip()
     return subprocess.run([os.environ.get("PSQL", "psql"), "-d", database, "-Atqc", sql], check=True, capture_output=True, text=True).stdout.strip()
+
+def made_older(database, days, which, is_whole=True):
+    """As if these conversations had been begun so many days ago, and if `is_whole` also asked in for the last time."""
+    if IN_ITEMS: return item_stores.made_older(database, days, which.split("'")[1::2], "openai:" if "openai:" in which else "", is_whole)
+    psql(f"UPDATE sessions SET created_at = {days_ago(days)} WHERE {which}", database)
+    if is_whole: psql(f"UPDATE runs SET created_at = {days_ago(days)} WHERE session IN (SELECT id FROM sessions WHERE {which})", database)
+
+def second_last_event_is(database, run, body):
+    if IN_ITEMS: return item_stores.second_last_event_is(database, run, body)
+    psql(f"UPDATE events SET body = '{body}' WHERE run = '{run}' AND seq = (SELECT max(seq) - 1 FROM events WHERE run = '{run}')", database)
 
 def days_ago(days): return str(int((time.time() - days * 86400) * 1000)) if IN_FILE else f"now() - interval '{days} days'"
 
@@ -54,6 +67,7 @@ class Server:
         settings = {"SERVER_PORT": server_port, "DATABASE_HOST": os.environ.get("PGHOST"), "DATABASE_PORT": os.environ.get("PGPORT"), "DATABASE_USER": os.environ.get("PGUSER"),
                     "DATABASE_PASSWORD": os.environ.get("PGPASSWORD"), "DATABASE_NAME": database, "MODEL_URL": f"http://127.0.0.1:{MODEL_PORT}/v1/chat/completions", "DEV_USER": user, "ACTIVE_RUNS": 10}
         if IN_FILE: settings = {k: v for k, v in settings.items() if not k.startswith("DATABASE_")} | {"DATABASE_FILE": file_of(database)}
+        if IN_ITEMS: settings = {k: v for k, v in settings.items() if not k.startswith("DATABASE_")}; extra = extra | item_stores.settings(database)
         environment = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]} | {k: str(v) for k, v in (settings | extra).items() if v is not None}
         self.process = subprocess.Popen([PROGRAM], env=environment, stderr=self.log, stdout=self.log, start_new_session=True)
         if CADDY:
@@ -550,8 +564,7 @@ def old_conversations_are_deleted(database):
         brief = [s.call("POST", "/v1/chat/completions", {"model": "trouble", "messages": [{"role": "user", "content": "say brief"}]})[1], s.call("POST", "/v1/responses", {"model": "trouble", "input": "say brief", "store": False})[1]]
         stored = s.call("POST", "/v1/responses", {"model": "trouble", "input": "say stored"})[1]
         assert all("id" in b for b in brief + [stored]), brief
-        psql(f"UPDATE sessions SET created_at = {days_ago(2)} WHERE outside LIKE 'openai:%'; UPDATE runs SET created_at = {days_ago(2)} WHERE session IN (SELECT id FROM sessions WHERE outside LIKE 'openai:%')", database)
-        psql(f"UPDATE sessions SET created_at = {days_ago(91)} WHERE id IN ('{old}', '{recent}'); UPDATE runs SET created_at = {days_ago(91)} WHERE session = '{old}'", database)
+        made_older(database, 2, "outside LIKE 'openai:%'"); made_older(database, 91, f"id = '{old}'"); made_older(database, 91, f"id = '{recent}'", is_whole=False)
     finally: s.kill()
     s = Server(database).ready()
     try:
@@ -938,7 +951,8 @@ def heavy_runs_take_turns(database):
     try:
         big = pdf(9)
         heavy = lambda words: s.start(s.session(), "say " + "w " * words, files=[big])
-        first, second = heavy(160), heavy(160)
+        long = 400 if os.environ.get("STORAGE") == "cosmos" else 160
+        first, second = heavy(long), heavy(long)
         for _, stream in (first, second): next(e for e in stream if e["type"] == "text.delta")
         light, light_stream = s.start(s.session(), "say " + "w " * 50)
         assert s.add(light, "say seen", files=[big]) == 202
@@ -963,7 +977,9 @@ def oversized_requests_are_refused(s, database):
     assert s.call("POST", "/ag-ui/trouble", said)[0] == 413
     s.ask("say x", session)
     many = "hex(zeroblob(500000))" if IN_FILE else "repeat('x', 1000000)"
-    for n in range(17): psql(f"INSERT INTO events SELECT id, {1000 + n}, 'message', {many} FROM runs WHERE session = '{session}'", database)
+    if IN_ITEMS: item_stores.made_longer(database, session, 17_000_000)
+    else:
+        for n in range(17): psql(f"INSERT INTO events SELECT id, {1000 + n}, 'message', {many} FROM runs WHERE session = '{session}'", database)
     status, body = post({"input": "say y"})
     assert status == 400 and "too long" in body["message"], (status, body)
 
@@ -1007,7 +1023,7 @@ def words_nobody_read_are_dropped_with_the_run(s):
 def no_words_are_lost_at_the_end_of_a_run(s):
     def one(i):
         run, stream = s.start(s.session(), "say a b")
-        time.sleep(i * 0.012)
+        time.sleep(i * (0.06 if os.environ.get("STORAGE") == "cosmos" else 0.012))
         accepted = s.add(run, f"say extra{i}")
         es = list(stream)
         assert outcome(es)["status"] == "completed", es[-1]
@@ -1126,7 +1142,7 @@ def long_conversations_are_shortened_once(s):
 def search_suggestions_get_a_page_of_their_own(s, database):
     run, stream = s.start(s.session(), "say x"); list(stream)
     source = {"Sources": {"links": [{"title": "A", "url": "https://a.example"}], "marks": [], "suggestions": "<style>.chip{}</style><script>alert(1)</script>"}}
-    psql("UPDATE events SET body = '" + json.dumps({"role": "assistant", "parts": [source]}, separators=(",", ":")) + f"' WHERE run = '{run}' AND seq = (SELECT max(seq) - 1 FROM events WHERE run = '{run}')", database)
+    second_last_event_is(database, run, json.dumps({"role": "assistant", "parts": [source]}, separators=(",", ":")))
     reply = s.open("GET", f"/v1/runs/{run}/suggestions"); page = reply.read().decode()
     assert reply.status == 200 and ".chip" in page and "sandbox" in reply.headers["Content-Security-Policy"] and "script-src" not in reply.headers["Content-Security-Policy"]
     assert "chip" not in json.dumps([e["data"] for e in s.follow(run)])
@@ -1146,12 +1162,16 @@ OWN = [an_answer_that_waits_holds_nothing_and_outlives_its_server, an_approval_c
        runs_wait_for_a_free_place, a_server_waits_for_a_file_that_is_taken, sign_in_cannot_be_switched_off_on_cloud_run, requests_without_a_token_are_refused, iap_tokens_are_checked]
 
 NEEDS_POSTGRES = [a_lost_database_connection_does_not_stop_a_run, starting_leaves_the_tables_alone]
+NEEDS_NO_ITEMS = [a_server_waits_for_a_file_that_is_taken]
 
 def main():
     wanted = sys.argv[2:]
     unknown = set(wanted) - {t.__name__ for t in OWN + SHARED}
     if unknown: sys.exit(f"no such test: {', '.join(sorted(unknown))}")
-    chosen = lambda tests: [t for t in tests if (not wanted or t.__name__ in wanted) and not (IN_FILE and t in NEEDS_POSTGRES)]
+    # SHARD=2/3 is the second third of the checks.
+    shard, shards = map(int, os.environ.get("SHARD", "1/1").split("/"))
+    mine = {t.__name__ for i, t in enumerate(OWN + SHARED) if i % shards == shard - 1}
+    chosen = lambda tests: [t for t in tests if (t.__name__ in wanted if wanted else t.__name__ in mine) and not ((IN_FILE or IN_ITEMS) and t in NEEDS_POSTGRES) and not (IN_ITEMS and t in NEEDS_NO_ITEMS)]
     mock_model.start(MODEL_PORT)
     prefix = f"agent_test_{os.getpid()}"
     databases = {t.__name__: f"{prefix}_{i}" for i, t in enumerate(OWN)} | {"shared": f"{prefix}_shared"}
@@ -1169,7 +1189,7 @@ def main():
         except Exception as problem:
             return test.__name__, f"{type(problem).__name__}: {problem}"[:900] + f" (line {problem.__traceback__.tb_next.tb_lineno if problem.__traceback__.tb_next else '?'})", "", time.monotonic() - began
 
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("AT_ONCE", "8"))) as pool:
         results = list(pool.map(attempt, chosen(OWN) + chosen(SHARED)))
     if shared:
         shared.stop()

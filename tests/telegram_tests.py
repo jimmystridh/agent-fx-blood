@@ -3,7 +3,7 @@
     python3 tests/telegram_tests.py TESTBED_PROGRAM [name ...]
 """
 import concurrent.futures, email, html, html.parser, http.server, json, os, sys, threading, time, traceback, uuid
-os.environ.setdefault("FIRST_PORT", "18600")
+os.environ.setdefault("FIRST_PORT", "18400")
 from server_tests import FOLDER, MODEL_PORT, PNG, Server, conversation, free_port, mock_model, psql, rounds
 
 ADA, BO, STRANGER, GROUP = 11, 12, 99, -500

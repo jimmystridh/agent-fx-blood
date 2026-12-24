@@ -1,0 +1,496 @@
+namespace agent.server
+
+// How an item database keeps what the user asked to have remembered, documents, and Telegram's chats. In the
+// user's part:
+//
+//     facts                  what the agents are to remember
+//     doc:ID                 a document
+//     doc:ID:p:N             its passages, numbered from 1
+//     doc:ID:x:SLOT          which of its words are in which passages, spread over some slots
+//     doc:ID:m:GROUP         what its passages mean, for some hundred at a time
+//
+// To find passages by words, only the slots of those words are read, of all the user's documents at once.
+
+@derive(std.Json)
+struct FactsItem { next: i64 = 1, all: Vec<Fact> = [] }
+
+const FACTS_ITEM: str = "facts"
+
+fn facts_at(part: str) -> (FactsItem, str) needs { agent.items.Items, Log } fails { sql.Error } {
+    if item_at(part, FACTS_ITEM)? is .Some(i) { (body_in<FactsItem>(i)?, i.etag.clone()) } else { (FactsItem {}, "") }
+}
+
+fn facts_kept(part: str, facts: FactsItem, etag: str) -> bool needs { agent.items.Items, Log } fails { sql.Error } {
+    let item = agent.items.Item { id: FACTS_ITEM, kind: FACTS_ITEM, body: std.json.encode(facts), etag: etag.clone() }
+    changed(part, [if etag.is_empty() { .Create { item } } else { .Replace { item } }])?
+}
+
+fn facts_in_items(owner: str) -> Vec<Fact> needs { agent.items.Items, Log } fails { sql.Error } {
+    let (facts, _) = facts_at(part_of(owner))?
+    facts.all.clone()
+}
+
+fn keep_fact_in_items(owner: str, fact: str) -> bool needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    for attempt in 0..TRIES {
+        let (facts, etag) = facts_at(part_of(owner))?
+        if facts.all.any({ f => f.text == fact }) { return true }
+        if facts.all.len().to_i64() >= MOST_FACTS { return false }
+        facts.all.push(Fact { id: facts.next, text: fact.clone() })
+        facts.next += 1
+        if facts_kept(part_of(owner), facts, etag)? { return true }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+/// Forgets fact number `id`, if those are its words or none are given.
+fn forget_fact_in_items(owner: str, id: i64, words: Option<str>) -> bool needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    for attempt in 0..TRIES {
+        let (facts, etag) = facts_at(part_of(owner))?
+        let .Some(at) = facts.all.find_index({ f => f.id == id }) else { return false }
+        if words is .Some(w) && std.text.lower(facts.all[at].text.trim().clone()) != std.text.lower(w.trim().clone()) { return false }
+        facts.all.retain({ f => f.id != id })
+        if facts_kept(part_of(owner), facts, etag)? { return true }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+// ---- Documents
+
+/// `learned` is up to which passage it's known what they mean.
+@derive(std.Json)
+struct DocumentItem { id: str, owner: str, name: str, status: str = "reading", added: i64, passages: i64 = 0, learned: i64 = 0 }
+
+struct KnownDocument { part: str, etag: str, d: DocumentItem }
+
+fn document_id(id: str) -> str { "doc:$id" }
+
+fn document_item(d: DocumentItem, etag: str) -> agent.items.Item {
+    let tags: Vec<agent.items.Tag> = [key_tag("d:${d.id}")]
+    if d.learned < d.passages { tags.push(open_tag("learning:")) }
+    agent.items.Item { id: document_id(d.id), kind: "document", tags, body: std.json.encode(d), etag: etag.clone() }
+}
+
+fn as_document(i: agent.items.Item) -> KnownDocument fails { sql.Error } { KnownDocument { part: i.part.clone(), etag: i.etag.clone(), d: body_in<DocumentItem>(i)? } }
+
+fn document_at(id: str) -> Option<KnownDocument> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    if keyed("d:$id")? is .Some(i) { .Some(as_document(i)?) } else { .None }
+}
+
+fn KnownDocument.as_it_is_now(k: KnownDocument) -> agent.items.Write { .Replace { item: document_item(k.d, k.etag) } }
+
+/// The latest first.
+fn documents_at(part: str) -> Vec<KnownDocument> needs { agent.items.Items, Log } fails { sql.Error } {
+    let r = agent.items.under(part, "doc:")
+    r.kinds = ["document"]
+    let all: Vec<KnownDocument> = []
+    for i in items_in(r)? { all.push(as_document(i)?) }
+    all.sort_by({ a, b => std.Ord.cmp(b.d.added, a.d.added).then(std.text.cmp(a.d.id, b.d.id)) })
+    all
+}
+
+fn documents_in_items(owner: str) -> Vec<Document> needs { agent.items.Items, Log } fails { sql.Error } {
+    let all: Vec<Document> = []
+    for k in documents_at(part_of(owner))? { all.push(Document { id: k.d.id.clone(), name: k.d.name.clone(), status: k.d.status.clone(), added_ms: k.d.added }) }
+    all
+}
+
+fn add_document_in_items(id: str, owner: str, name: str) -> bool needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    let others: i64 = 0
+    for k in documents_at(part_of(owner))? { if k.d.name != name { others += 1 } }
+    if others >= MOST_DOCUMENTS { return false }
+    changed(part_of(owner), [.Create { item: document_item(DocumentItem { id: id.clone(), owner: owner.clone(), name: name.clone(), added: wall_ms() }, "") }])?
+}
+
+fn delete_document_in_items(id: str, owner: str) -> bool needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    if !is_id(id) { return false }
+    for attempt in 0..TRIES {
+        let .Some(i) = item_at(part_of(owner), document_id(id))? else { return false }
+        if i.kind != "document" { return false }
+        if changed(i.part, [.Replace { item: gone(i.id, i.etag, wall_ms()) }])? {
+            // If this fails, the rest goes later.
+            let _: Option<()> = try swept(i.part, "${i.id}:")
+            let _ = delete_session_in_items(id, owner)?
+            return true
+        }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+fn mark_document_in_items(id: str, status: str) needs { agent.items.Items, Places, Log, std.sys.Clock } fails { sql.Error } {
+    for attempt in 0..TRIES {
+        let .Some(k) = document_at(id)? else { return }
+        k.d.status = status.clone()
+        if changed(k.part, [k.as_it_is_now()])? { drop_old_copies_in_items(k)?; return }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+fn drop_old_copies_in_items(k: KnownDocument) needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    let has_ready = false
+    let has_failed = false
+    // The latest comes first.
+    for d in documents_at(k.part)? {
+        if d.d.name != k.d.name { continue }
+        if has_ready || (has_failed && d.d.status == "failed") { let _ = delete_document_in_items(d.d.id, d.d.owner)? }
+        if d.d.status == "ready" || d.d.status == "partly" { has_ready = true }
+        if d.d.status == "failed" { has_failed = true }
+    }
+}
+
+// ---- Passages
+
+const SLOTS: u64 = 48
+/// How many letters decide a word's slot. A word is found by at least as many.
+const SLOT_BYTES: u64 = 3
+const MEANINGS_TOGETHER: i64 = 400
+
+fn slot_of(word: str) -> str {
+    let n: u64 = 0
+    for i in 0..std.num.min(word.len(), SLOT_BYTES) { n = (n * 31 + word.byte(i).to_u64()) % 1000003 }
+    "x${10 + n % SLOTS}"
+}
+
+/// `at` has the number of a passage and how often the word is in it, and so on for the others.
+@derive(std.Json)
+struct WordItem { w: str, at: Vec<i64> }
+
+fn passage_id(document: str, n: i64) -> str { "doc:$document:p:${wide(n, RUN_DIGITS)}" }
+
+fn index_document_in_items(id: str, text: str) -> u64 needs { agent.items.Items, Places, Log, std.sys.Clock } fails { sql.Error } {
+    let found = passages(text)
+    let .Some(k) = document_at(id)? else { return found.len() }
+    let whole = document_id(id)
+    for what in ["p", "x", "m"] { swept(k.part, "$whole:$what:")? }
+    let writes: Vec<agent.items.Write> = []
+    let words: Map<str, Vec<i64>> = Map.new()
+    for i in 0..found.len() {
+        let n = i.to_i64() + 1
+        writes.push(.Put { item: agent.items.Item { id: passage_id(id, n), kind: "passage", body: found[i].clone() } })
+        for (word, times) in counted("${k.d.name} ${found[i]}") {
+            let at = words.remove(word) ?? []
+            at.push(n)
+            at.push(times)
+            words.insert(word.clone(), at)
+        }
+    }
+    let slots: Map<str, Vec<WordItem>> = Map.new()
+    words.for_each({ word, at =>
+        let slot = slot_of(word)
+        let all = slots.remove(slot) ?? []
+        all.push(WordItem { w: word.clone(), at: at.clone() })
+        slots.insert(slot, all)
+    })
+    slots.for_each({ slot, all => writes.push(.Put { item: agent.items.Item { id: "$whole:x:$slot", kind: slot.clone(), body: std.json.encode(all) } }) })
+    written(k.part, writes)?
+    for attempt in 0..TRIES {
+        // It may have been deleted meanwhile. Then this goes with it.
+        let .Some(now) = document_at(id)? else { return found.len() }
+        now.d.passages = found.len().to_i64()
+        now.d.learned = 0
+        if changed(now.part, [now.as_it_is_now()])? { return found.len() }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+/// How often each word is in the text.
+fn counted(text: str) -> Vec<(str, i64)> {
+    let times: Map<str, i64> = Map.new()
+    for w in words_in(text) { let before = times.lookup(w) ?? 0; times.insert(w.clone(), before + 1) }
+    let all: Vec<(str, i64)> = []
+    times.for_each({ word, n => all.push((word.clone(), n)) })
+    all
+}
+
+fn unlearned_in_items() -> Vec<Unlearned> needs { agent.items.Items, Log } fails { sql.Error } {
+    let one = agent.items.tagged("open", "learning:")
+    one.limit = 1
+    let next: Vec<Unlearned> = []
+    let found = items_with(one)?
+    if found.is_empty() { return next }
+    let k = as_document(found[0])?
+    let r = agent.items.under(k.part, "${document_id(k.d.id)}:p:")
+    r.from = passage_id(k.d.id, k.d.learned + 1)
+    r.limit = LEARNED_AT_ONCE.to_u64()
+    for p in items_in(r)? { next.push(Unlearned { document: k.d.id.clone(), n: seq_of(p.id), name: k.d.name.clone(), body: p.body.clone() }) }
+    next
+}
+
+/// Four bits in a letter.
+fn packed(bits: str) -> str {
+    let all = std.bytes.Bytes.new()
+    let n: u64 = 0
+    for i in 0..bits.len() {
+        n = n * 2 + (if bits.byte(i) == '1' { 1 } else { 0 })
+        if i % 4 == 3 { all.push_byte(std.enc.hex_digit_lower(n)); n = 0 }
+    }
+    all.to_str() ?? ""
+}
+
+fn packed_difference(a: str, b: str) -> i64 {
+    if a.len() != b.len() { return MOST_DIFFERENT + 1 }
+    let n: i64 = 0
+    for i in 0..a.len() {
+        let x = (std.enc.hex_nibble(a.byte(i)) ?? 0).to_u64()
+        let y = (std.enc.hex_nibble(b.byte(i)) ?? 0).to_u64()
+        for bit in [1u64, 2, 4, 8] { if (x / bit) % 2 != (y / bit) % 2 { n += 1 } }
+    }
+    n
+}
+
+fn keep_meanings_in_items(learned: Vec<(Unlearned, str)>) needs { agent.items.Items, Places, Log, std.sys.Clock } fails { sql.Error } {
+    for (p, bits) in learned {
+        for attempt in 0..TRIES {
+            let .Some(k) = document_at(p.document)? else { return }
+            // Another instance was faster, or the document was read again.
+            if p.n != k.d.learned + 1 { break }
+            if !(item_at(k.part, passage_id(p.document, p.n))? is .Some(there) && there.body == p.body) { return }
+            let group = (p.n - 1) / MEANINGS_TOGETHER
+            let id = "${document_id(p.document)}:m:${wide(group, RUN_DIGITS)}"
+            let before: Option<agent.items.Item> = if p.n % MEANINGS_TOGETHER == 1 { .None } else { item_at(k.part, id)? }
+            let body = if before is .Some(b) { "${b.body}\n${packed(bits)}" } else { packed(bits) }
+            k.d.learned = p.n
+            if changed(k.part, [k.as_it_is_now(), .Put { item: agent.items.Item { id, kind: "meanings", body } }])? { break }
+            step_aside(attempt)
+        }
+    }
+}
+
+/// Like [[by_words_in_file]].
+fn by_words_in_items(part: str, documents: Vec<KnownDocument>, question: str) -> Vec<Spot> needs { agent.items.Items, Log } fails { sql.Error } {
+    let asked: Vec<(str, bool)> = []
+    let r = agent.items.under(part, "doc:")
+    for w in words_in(question) {
+        let from = beginning_of(w)
+        if asked.any({ a => a.0 == from }) { continue }
+        asked.push((from.clone(), w.len() <= SLOT_BYTES))
+        if !r.kinds.contains(slot_of(from)) { r.kinds.push(slot_of(from)) }
+    }
+    if asked.is_empty() { return [] }
+    let hits: Vec<Vec<Hit>> = []
+    for _ in asked { hits.push([]) }
+    for i in items_in(r)? {
+        let document = session_in(i.id)
+        if !documents.any({ d => d.d.id == document }) { continue }
+        for word in body_in<Vec<WordItem>>(i)? {
+            for a in 0..asked.len() {
+                if !(word.w == asked[a].0 || (!asked[a].1 && word.w.starts_with(asked[a].0))) { continue }
+                for n in 0..word.at.len() / 2 { add_hit(mut hits[a], document, word.at[n * 2], word.at[n * 2 + 1]) }
+            }
+        }
+    }
+    let passages: i64 = 0
+    for d in documents { passages += d.d.passages }
+    scored(hits, passages)
+}
+
+fn add_hit(mut hits: Vec<Hit>, document: str, n: i64, times: i64) {
+    match hits.find_index({ h => h.n == n && h.document == document }) {
+        .Some(at) => hits[at].times += times
+        .None => hits.push(Hit { document: document.clone(), n, times })
+    }
+}
+
+fn by_meaning_in_items(part: str, documents: Vec<KnownDocument>, meaning: str) -> Vec<Spot> needs { agent.items.Items, Log } fails { sql.Error } {
+    if meaning.is_empty() { return [] }
+    let asked = packed(meaning)
+    let r = agent.items.under(part, "doc:")
+    r.kinds = ["meanings"]
+    let near: Vec<Scored> = []
+    for i in items_in(r)? {
+        let document = session_in(i.id)
+        if !documents.any({ d => d.d.id == document }) { continue }
+        let n = seq_of(i.id) * MEANINGS_TOGETHER
+        for bits in i.body.split("\n") {
+            n += 1
+            let apart = packed_difference(bits, asked)
+            if apart <= MOST_DIFFERENT { near.push(Scored { spot: Spot { document: document.clone(), n }, score: 0.0 - apart.to_f64() }) }
+        }
+    }
+    best_of(move near)
+}
+
+fn search_in_items(owner: str, words: str, meaning: str) -> Vec<Passage> needs { agent.items.Items, Log } fails { sql.Error } {
+    let part = part_of(owner)
+    let documents = documents_at(part)?
+    if documents.is_empty() { return [] }
+    let all: Vec<Passage> = []
+    for spot in in_either_order(by_words_in_items(part, documents, words)?, by_meaning_in_items(part, documents, meaning)?) {
+        if all.len().to_i64() == MOST_FOUND { break }
+        let .Some(at) = documents.find_index({ d => d.d.id == spot.document }) else { continue }
+        if item_at(part, passage_id(spot.document, spot.n))? is .Some(p) { all.push(Passage { name: documents[at].d.name.clone(), n: spot.n, body: p.body.clone(), last: documents[at].d.passages }) }
+    }
+    all
+}
+
+fn read_in_items(owner: str, name: str, from: i64) -> Vec<Passage> needs { agent.items.Items, Log } fails { sql.Error } {
+    let part = part_of(owner)
+    let all: Vec<Passage> = []
+    for k in documents_at(part)? {
+        if k.d.name != name { continue }
+        let r = agent.items.under(part, "${document_id(k.d.id)}:p:")
+        r.from = passage_id(k.d.id, std.num.max(from, 0))
+        r.limit = PASSAGES_AT_ONCE.to_u64()
+        for p in items_in(r)? { all.push(Passage { name: name.clone(), n: seq_of(p.id), body: p.body.clone(), last: k.d.passages }) }
+    }
+    all.sort_by({ a, b => std.Ord.cmp(a.n, b.n) })
+    all.truncate(PASSAGES_AT_ONCE.to_u64())
+    all
+}
+
+// ---- Telegram, in a part of its own
+
+const TELEGRAM: str = "telegram"
+
+@derive(std.Json)
+struct JobItem { next: i64 = 0, holder: str = "", until: i64 = 0 }
+
+/// Changes an item, or makes it if there is none. `change` says no if it's to stay as it is.
+fn telegram_changed<T: std.Json + std.Clone>(id: str, kind: str, otherwise: Option<T>, change: (T) -> Option<T>) -> bool needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    for attempt in 0..TRIES {
+        let there = item_at(TELEGRAM, id)?
+        let before: Option<T> = if there is .Some(i) { .Some(body_in<T>(i)?) } else { otherwise.clone() }
+        let .Some(b) = before else { return false }
+        let .Some(after) = change(b) else { return false }
+        let item = agent.items.Item { id: id.clone(), kind: kind.clone(), body: std.json.encode(after), etag: if there is .Some(i) { i.etag.clone() } else { "" } }
+        if changed(TELEGRAM, [if there.is_some() { .Replace { item } } else { .Create { item } }])? { return true }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+fn job_at(job: str) -> JobItem needs { agent.items.Items, Log } fails { sql.Error } { if item_at(TELEGRAM, "job:$job")? is .Some(i) { body_in<JobItem>(i)? } else { JobItem {} } }
+
+fn take_turn_in_items(job: str, me: str, now: i64) -> bool needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    telegram_changed<JobItem>("job:$job", "job", .Some(JobItem {}), { j => if j.holder == me || j.until < now { .Some(JobItem { next: j.next, holder: me.clone(), until: now + TURN_MS }) } else { .None } })?
+}
+
+fn give_up_turn_in_items(job: str, me: str) needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    let _ = telegram_changed<JobItem>("job:$job", "job", .None, { j => if j.holder == me { .Some(JobItem { next: j.next, holder: j.holder.clone(), until: 0 }) } else { .None } })?
+}
+
+fn heard_until_in_items(next: i64, me: str) needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    let _ = telegram_changed<JobItem>("job:hears", "job", .None, { j => if j.holder == me { .Some(JobItem { next, holder: j.holder.clone(), until: j.until }) } else { .None } })?
+}
+
+fn chat_in_items(chat: str) -> Chat needs { agent.items.Items, Log } fails { sql.Error } {
+    if item_at(TELEGRAM, "chat:$chat")? is .Some(i) { body_in<Chat>(i)? } else { Chat { owner: "", agent: "", talk: 0 } }
+}
+
+fn know_chat_in_items(chat: str, owner: str, who: str) needs { agent.items.Items, Log } fails { sql.Error } {
+    let _ = changed(TELEGRAM, [.Create { item: agent.items.Item { id: "chat:$chat", kind: "chat", body: std.json.encode(Chat { owner: owner.clone(), agent: who.clone(), talk: 0 }) } }])?
+}
+
+fn begin_talk_in_items(chat: str) needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    let _ = telegram_changed<Chat>("chat:$chat", "chat", .None, { c => .Some(Chat { owner: c.owner.clone(), agent: c.agent.clone(), talk: c.talk + 1 }) })?
+}
+
+fn pick_agent_in_items(chat: str, who: str) needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    let _ = telegram_changed<Chat>("chat:$chat", "chat", .None, { c => .Some(Chat { owner: c.owner.clone(), agent: who.clone(), talk: c.talk }) })?
+}
+
+fn tell_of_in_items(run: str, chat: str, owner: str, at: i64) needs { agent.items.Items, Log } fails { sql.Error } {
+    let _ = changed(TELEGRAM, [.Create { item: agent.items.Item { id: "run:$run", kind: "run to tell", body: std.json.encode(ToTell { chat: chat.clone(), owner: owner.clone(), run: run.clone(), told: "{}", asked_at: at }) } }])?
+}
+
+fn told_all_in_items(run: str) needs { agent.items.Items, Log } fails { sql.Error } { let _ = changed(TELEGRAM, [.Remove { item: agent.items.Item { id: "run:$run" } }])? }
+
+fn to_tell_in_items() -> Vec<ToTell> needs { agent.items.Items, Log } fails { sql.Error } {
+    let all: Vec<ToTell> = []
+    for i in items_in(agent.items.under(TELEGRAM, "run:"))? { all.push(body_in<ToTell>(i)?) }
+    all.sort_by({ a, b => std.Ord.cmp(a.asked_at, b.asked_at).then(std.text.cmp(a.run, b.run)) })
+    all
+}
+
+fn keep_told_in_items(run: str, told: str) needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    let _ = telegram_changed<ToTell>("run:$run", "run to tell", .None, { t => .Some(ToTell { chat: t.chat.clone(), owner: t.owner.clone(), run: t.run.clone(), told: told.clone(), asked_at: t.asked_at }) })?
+}
+
+/// Keeps everything in an item database.
+layer Store.InItems: Store needs { agent.items.Items, Places, Log, std.sys.Clock, std.sys.Random } {
+    /// There are none, but this finds out whether the database is there.
+    fn set_up_tables() fails { sql.Error } { let _ = item_at("check", "check")? }
+    fn create_session(id: str, owner: str) fails { sql.Error } { create_session_in_items(id, owner)? }
+    fn create_run(id: str, session: str, caller: Caller, agent: str, messages: Vec<agent.Message>) -> Created fails { sql.Error } { create_run_in_items(id, session, caller, agent, messages)? }
+    fn claim(run: str) -> Option<Taken> fails { sql.Error } { claim_in_items(run)? }
+    fn claimable(limit: u64) -> Vec<str> fails { sql.Error } { claimable_in_items(limit)? }
+    fn renew(run: str, epoch: i64) -> Option<bool> fails { sql.Error } { renew_in_items(run, epoch)? }
+    fn append(run: str, epoch: i64, event: Saved) -> bool fails { sql.Error } { append_in_items(run, epoch, event)? }
+    fn say_in_run(run: str, owner: str, message: str) -> bool fails { sql.Error } { say_in_items(run, owner, message)? }
+    fn said_in(run: str) -> Vec<Said> fails { sql.Error } { said_in_items(run)? }
+    fn append_said(run: str, epoch: i64, n: i64, event: Saved) -> bool fails { sql.Error } { append_said_in_items(run, epoch, n, event)? }
+    fn close_run(run: str, epoch: i64, status: str, event: Saved) -> Closing fails { sql.Error } { close_in_items(run, epoch, status, event)? }
+    fn give_back(run: str, epoch: i64) fails { sql.Error } { give_back_in_items(run, epoch)? }
+    fn try_cancel(run: str, owner: str) -> bool fails { sql.Error } { cancel_in_items(run, owner)? }
+    fn events_after(run: str, seq: i64) -> Vec<Saved> fails { sql.Error } { events_in_items(run, seq)? }
+    fn status_of(run: str, owner: str) -> Option<str> fails { sql.Error } { if their_run(run, owner)? is .Some(k) { .Some(k.r.status.clone()) } else { .None } }
+    fn session_of(run: str, owner: str) -> Option<str> fails { sql.Error } { if their_run(run, owner)? is .Some(k) { .Some(k.r.session.clone()) } else { .None } }
+    fn searched_in(run: str) -> Vec<agent.Message> fails { sql.Error } { searched_in_items(run)? }
+    fn session_known_as(name: str, outside: str, owner: str, fresh: str) -> str fails { sql.Error } { session_known_as_in_items(name, outside, owner, fresh)? }
+    fn session_called(name: str, outside: str, owner: str) -> Option<str> fails { sql.Error } { session_called_in_items(name, outside, owner)? }
+    fn begin_session(fresh: str, outside: str, caller: Caller, agent: str, past_run: str, past: Vec<agent.Message>, now: Vec<agent.Message>) -> str fails { sql.Error } { begin_session_in_items(fresh, outside, caller, agent, past_run, past, now)? }
+    fn outside_name(session: str) -> str fails { sql.Error } { outside_name_in_items(session)? }
+    fn calls_left(session: str) -> Vec<str> fails { sql.Error } { calls_left_in_items(session)? }
+    fn latest_run(session: str) -> Option<str> fails { sql.Error } { latest_run_in_items(session)? }
+    fn about_run(run: str, owner: str) -> Option<AboutRun> fails { sql.Error } { about_in_items(run, owner)? }
+    fn session_exists(session: str, owner: str) -> bool fails { sql.Error } { their_session(session, owner)?.is_some() }
+    fn active_run(session: str) -> Option<str> fails { sql.Error } { latest_in_items(session, { s => is_going(s) })? }
+    fn add_file(session: str, file: agent.Part, drawn: bool) fails { sql.Error } { add_file_in_items(session, file, drawn)? }
+    fn delete_file(id: str) fails { sql.Error } { delete_file_in_items(id)? }
+    fn file_bytes_in(session: str) -> i64 fails { sql.Error } { file_bytes_in_items(session)? }
+    fn text_bytes_in(session: str, run: str) -> i64 fails { sql.Error } { text_bytes_in_items(session, run)? }
+    fn weight_of(run: str) -> u64 fails { sql.Error } { weight_in_items(run)? }
+    fn file_of(id: str, owner: str) -> Option<FileData> fails { sql.Error } { file_of_in_items(id, owner)? }
+    fn resume_run(run: str, owner: str) -> Option<i64> fails { sql.Error } { resume_in_items(run, owner)? }
+    fn restart_run(run: str, owner: str, step: str) -> Option<i64> fails { sql.Error } { restart_in_items(run, owner, step)? }
+    fn conversations(owner: str) -> Vec<Listed> fails { sql.Error } { conversations_in_items(owner)? }
+    fn delete_session(session: str, owner: str) -> bool fails { sql.Error } { delete_session_in_items(session, owner)? }
+    fn forget_older_than(days: u64, known_as: str) -> u64 fails { sql.Error } { forget_older_in_items(wall_ms(), wall_ms() - days.to_i64() * 86400000, known_as)? }
+    fn runs_of(session: str, before: str) -> Vec<PastRun> fails { sql.Error } { runs_in_items(session, before)? }
+    fn past_events(runs: Vec<PastRun>) -> Vec<PastEvent> fails { sql.Error } { past_events_in_items(runs)? }
+    fn last_seq(run: str) -> i64 fails { sql.Error } { if run_at(run)? is .Some(k) { k.last()? } else { 0 } }
+    fn run_exists(run: str) -> bool fails { sql.Error } { run_at(run)?.is_some() }
+    fn facts_of(owner: str) -> Vec<Fact> fails { sql.Error } { facts_in_items(owner)? }
+    fn keep_fact(owner: str, fact: str) -> bool fails { sql.Error } { keep_fact_in_items(owner, fact)? }
+    fn forget_said_fact(owner: str, id: i64, words: str) -> bool fails { sql.Error } { forget_fact_in_items(owner, id, .Some(words.clone()))? }
+    fn forget_fact(owner: str, id: i64) -> bool fails { sql.Error } { forget_fact_in_items(owner, id, .None)? }
+    fn documents_of(owner: str) -> Vec<Document> fails { sql.Error } { documents_in_items(owner)? }
+    fn add_document(id: str, owner: str, name: str) -> bool fails { sql.Error } { add_document_in_items(id, owner, name)? }
+    fn delete_document(id: str, owner: str) -> bool fails { sql.Error } { delete_document_in_items(id, owner)? }
+    fn mark_document(id: str, status: str) fails { sql.Error } { mark_document_in_items(id, status)? }
+    fn index_document(id: str, text: str) -> u64 fails { sql.Error } { index_document_in_items(id, text)? }
+    fn search_passages(owner: str, words: str, meaning: str) -> Vec<Passage> fails { sql.Error } { search_in_items(owner, words, meaning)? }
+    fn read_passages(owner: str, name: str, from: i64) -> Vec<Passage> fails { sql.Error } { read_in_items(owner, name, from)? }
+    fn answers_to(run: str) -> Vec<Answer> fails { sql.Error } { answers_in_items(run)? }
+    fn allowed_in(session: str, agent: str) -> Vec<str> fails { sql.Error } { allowed_in_items(session, agent)? }
+    fn unread_in(run: str) -> Unread fails { sql.Error } { unread_in_items(run)? }
+    fn park(run: str, epoch: i64, seen: u64, unread: i64, open: u64, event: Saved) -> bool fails { sql.Error } { park_in_items(run, epoch, seen, unread, open, event)? }
+    /// What wakes a run changes that event in the same step.
+    fn woke_up(run: str, epoch: i64) fails { sql.Error } {}
+    fn waiting_run(session: str) -> Option<str> fails { sql.Error } { latest_in_items(session, { s => s == "waiting" })? }
+    fn saved_messages(session: str, except: str) -> Vec<SavedMessage> fails { sql.Error } { saved_messages_in_items(session, except)? }
+    fn file_data(id: str) -> Option<str> fails { sql.Error } { file_data_in_items(id)? }
+    fn unlearned() -> Vec<Unlearned> fails { sql.Error } { unlearned_in_items()? }
+    fn keep_meanings(learned: Vec<(Unlearned, str)>) fails { sql.Error } { keep_meanings_in_items(learned)? }
+    fn take_answers(run: str, owner: str, all: Vec<Answer>, tools: Vec<str>) -> bool fails { sql.Error } { take_answers_in_items(run, owner, all, tools)? }
+    fn went_on(run: str) -> i64 fails { sql.Error } { went_on_in_items(run)? }
+    fn keep_name(name: str, run: str, part: str) fails { sql.Error } { keep_name_in_items(name, run, part)? }
+    fn named(name: str) -> Option<NamedPart> fails { sql.Error } { named_in_items(name)? }
+    fn went_on_at(run: str, seq: i64) -> bool fails { sql.Error } { went_on_at_in_items(run, seq)? }
+    fn take_turn(job: str, me: str, now: i64) -> bool fails { sql.Error } { take_turn_in_items(job, me, now)? }
+    fn give_up_turn(job: str, me: str) fails { sql.Error } { give_up_turn_in_items(job, me)? }
+    fn chat_of(chat: str) -> Chat fails { sql.Error } { chat_in_items(chat)? }
+    fn next_update() -> i64 fails { sql.Error } { job_at("hears")?.next }
+    fn heard_until(next: i64, me: str) fails { sql.Error } { heard_until_in_items(next, me)? }
+    fn know_chat(chat: str, owner: str, agent: str) fails { sql.Error } { know_chat_in_items(chat, owner, agent)? }
+    fn begin_talk(chat: str) fails { sql.Error } { begin_talk_in_items(chat)? }
+    fn pick_agent(chat: str, agent: str) fails { sql.Error } { pick_agent_in_items(chat, agent)? }
+    fn tell_of(run: str, chat: str, owner: str, at: i64) fails { sql.Error } { tell_of_in_items(run, chat, owner, at)? }
+    fn told_all(run: str) fails { sql.Error } { told_all_in_items(run)? }
+    fn to_tell() -> Vec<ToTell> fails { sql.Error } { to_tell_in_items()? }
+    fn keep_told(run: str, told: str) fails { sql.Error } { keep_told_in_items(run, told)? }
+}

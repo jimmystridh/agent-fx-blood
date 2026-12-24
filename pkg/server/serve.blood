@@ -11,8 +11,27 @@ pub struct Config {
     limits: Limits = Limits {}
 }
 
-/// Where conversations are kept. With a file, there can be only one instance of the server.
-pub enum Database { Postgres { config: pg.Config, connections: u64 = 5 }, File { path: str } }
+/// Where conversations are kept. With a file, there can be only one instance of the server. Cosmos DB and
+/// Firestore are reached by plain HTTP, through a local proxy that does TLS.
+pub enum Database {
+    Postgres { config: pg.Config, connections: u64 = 5 }
+    File { path: str }
+    /// See [[agent.items.Items.InCosmos]] for what the account has to be like. With a `key`, there is nobody to sign in.
+    Cosmos { at: agent.items.Cosmos, as_whom: DatabaseUser = .Nobody }
+    Firestore { at: agent.items.Firestore, as_whom: DatabaseUser = .Nobody }
+}
+
+/// Who the server is for its database.
+pub enum DatabaseUser {
+    /// The proxy adds what is needed, or the database has a key.
+    Nobody
+    /// The service account it runs as on Google Cloud, or whoever `local_token` is of.
+    Google { local_token: str = "" }
+    /// The managed identity it has in Azure.
+    Azure { who: agent.models.AzureIdentity }
+    /// An Entra app that trusts its Google service account.
+    Entra { app: agent.models.EntraApp }
+}
 
 pub struct Misconfigured { why: str }
 
@@ -34,6 +53,16 @@ fn database_from_env() -> Database needs { std.sys.Env } fails { Misconfigured }
         if on_cloud_run() { fail Misconfigured { why: "DATABASE_FILE would be lost with the instance, so it isn't allowed on Cloud Run" } }
         return .File { path }
     }
+    if std.sys.Env.var("COSMOS_URL") is .Some(url) {
+        let at = agent.items.Cosmos { url, database: setting("COSMOS_DATABASE", "agents"), container: setting("COSMOS_CONTAINER", "items"), key: setting("COSMOS_KEY", "") }
+        return .Cosmos { at, as_whom: cosmos_user_from_env() }
+    }
+    if std.sys.Env.var("FIRESTORE_URL") is .Some(url) {
+        let project = setting("FIRESTORE_PROJECT", setting("GOOGLE_CLOUD_PROJECT", ""))
+        if project.is_empty() { fail Misconfigured { why: "set FIRESTORE_PROJECT to the Google Cloud project that has the database" } }
+        let at = agent.items.Firestore { url, project, database: setting("FIRESTORE_DATABASE", "(default)"), collection: setting("FIRESTORE_COLLECTION", "agent_items") }
+        return .Firestore { at, as_whom: .Google { local_token: setting("GOOGLE_TOKEN", "") } }
+    }
     let config = pg.Config {
         host: setting("DATABASE_HOST", "127.0.0.1")
         port: number_setting("DATABASE_PORT", 5432)?.to_u16()
@@ -44,6 +73,31 @@ fn database_from_env() -> Database needs { std.sys.Env } fails { Misconfigured }
         application_name: "agent.server"
     }
     .Postgres { config, connections: number_setting("DATABASE_CONNECTIONS", 5)? }
+}
+
+/// With an Entra app, the server runs on Google Cloud. Without one or a key, it runs in Azure.
+fn cosmos_user_from_env() -> DatabaseUser needs { std.sys.Env } {
+    if !setting("COSMOS_KEY", "").is_empty() { return .Nobody }
+    let tenant = setting("ENTRA_TENANT", "")
+    if !tenant.is_empty() { return .Entra { app: agent.models.EntraApp { login_url: setting("ENTRA_LOGIN_URL", ""), tenant, client: setting("ENTRA_CLIENT", ""), scope: "https://cosmos.azure.com/.default" } } }
+    let who = azure_identity_from_env()
+    // One of several identities that the program may have.
+    if who.token_file.is_empty() { who.client = who.app.client.clone() }
+    who.resource = "https://cosmos.azure.com"
+    who.app.scope = "https://cosmos.azure.com/.default"
+    .Azure { who }
+}
+
+/// Who a program is that runs in Azure. Azure sets one pair of these variables for it, or none.
+pub fn azure_identity_from_env() -> agent.models.AzureIdentity needs { std.sys.Env } {
+    let is_older = setting("IDENTITY_ENDPOINT", "").is_empty()
+    agent.models.AzureIdentity {
+        endpoint: if is_older { setting("MSI_ENDPOINT", "") } else { setting("IDENTITY_ENDPOINT", "") }
+        header: if is_older { setting("MSI_SECRET", "") } else { setting("IDENTITY_HEADER", "") }
+        is_older
+        token_file: setting("AZURE_FEDERATED_TOKEN_FILE", "")
+        app: agent.models.EntraApp { login_url: setting("ENTRA_LOGIN_URL", ""), tenant: setting("AZURE_TENANT_ID", ""), client: setting("AZURE_CLIENT_ID", "") }
+    }
 }
 
 pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Misconfigured } {
@@ -144,10 +198,16 @@ pub fn serve(move config: Config) needs { Agents, Log, SignIn, Traces, agent.mod
             fail Misconfigured { why: "another program keeps using the file $path" }
         }
         .Postgres { config: database, connections } => {
-            let pool_config = sql.pg.PoolConfig { pg: database, max_size: connections, acquire_timeout_ms: 10000, test_on_checkout: true }
+            let pool_config = sql.pg.PoolConfig { pg: database.clone(), max_size: connections, acquire_timeout_ms: 10000, test_on_checkout: true }
             let pool = sql.pg.Pool.open(pool_config) catch { e => fail Misconfigured { why: "database settings: $e" } }
             defer pool.close()
             provide { sql.pg.Pooled(pool) } { serve_with_sql(config.port, config.limits)? }
+        }
+        .Cosmos { as_whom, .. } | .Firestore { as_whom, .. } => match as_whom {
+            .Nobody => provide { agent.models.Credentials.AddedByProxy } { serve_from_items(config.database, config.port, config.limits)? }
+            .Google { local_token } => provide { agent.models.Credentials.Google(local_token) } { serve_from_items(config.database, config.port, config.limits)? }
+            .Azure { who } => provide { agent.models.Credentials.Azure(who) } { serve_from_items(config.database, config.port, config.limits)? }
+            .Entra { app } => provide { agent.models.Credentials.Entra(app) } { serve_from_items(config.database, config.port, config.limits)? }
         }
     }
 }
@@ -167,14 +227,48 @@ fn serve_from_file(path: str, port: u16, limits: Limits) -> bool needs { Agents,
     }
 }
 
+fn serve_from_items(database: Database, port: u16, limits: Limits) needs { agent.models.Credentials, Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+    provide { agent.items.Wire.Http } {
+        if database is .Cosmos { at, .. } {
+            prepare_cosmos(at)?
+            provide { agent.items.Items.InCosmos(at) } { serve_with_items(port, limits)? }
+        }
+        if database is .Firestore { at, .. } {
+            provide { agent.items.Items.InFirestore(at) } { serve_with_items(port, limits)? }
+        }
+    }
+}
+
+/// The proxy starts at the same time as this server.
+fn prepare_cosmos(at: agent.items.Cosmos) needs { agent.models.Credentials, agent.items.Wire, Log, std.sys.Clock } fails { Misconfigured } {
+    for attempt in 1..=STARTUP_ATTEMPTS {
+        let made = try at.set_up_items()
+        match made {
+            .Ok(_) => return
+            .Err(.Refused { why }) => fail Misconfigured { why: "Cosmos DB can't be used: $why" }
+            .Err(e) => Log.write(LogEntry { severity: .Warning, message: "database not ready (attempt $attempt): $e" })
+        }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+    fail Misconfigured { why: "the database can't be used" }
+}
+
+fn serve_with_items(port: u16, limits: Limits) needs { agent.items.Items, Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+    // Nobody has to do errands, since all workers can use the database themselves.
+    let errands: std.sync.Channel<Errand> = std.sync.Channel.new(1)
+    defer errands.close_drain({ move e => e.end() })
+    provide { Places.Memory } { provide { Store.InItems } { serve_with(port, limits, errands, .None)? } }
+}
+
 fn serve_with_sql(port: u16, limits: Limits) needs { sql.Db, Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     let errands: std.sync.Channel<Errand> = std.sync.Channel.new(API_WORKERS)
     defer errands.close_drain({ move e => e.end() })
-    provide { Store.InSql } {
+    // The items stay empty.
+    provide { Store.InSql, agent.items.Items.InMemory, Places.Memory } {
         scope {
             let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for _ in 0..API_WORKERS { crew.push_linear(fork { run_errands(errands) }) }
-            let served = try serve_with(port, limits, errands, sql.Db.dialect())
+            let served = try serve_with(port, limits, errands, .Some(sql.Db.dialect()))
             std.sync.Channel.close(errands)
             std.Vec.drain_with(move crew, { move t => std.tasks.Task.join_ok(move t) })
             served?
@@ -182,7 +276,7 @@ fn serve_with_sql(port: u16, limits: Limits) needs { sql.Db, Agents, Log, SignIn
     }
 }
 
-fn serve_with(port: u16, limits: Limits, errands: std.sync.Channel<Errand>, speaks: sql.Dialect) needs { Store, Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
+fn serve_with(port: u16, limits: Limits, errands: std.sync.Channel<Errand>, speaks: Option<sql.Dialect>) needs { Store, agent.items.Items, Places, Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     let program = std.sys.Process.self_path() catch { _ => fail Misconfigured { why: "the program can't find itself" } }
     let telegram = telegram_from_env(Agents.list())?
     prepare()?

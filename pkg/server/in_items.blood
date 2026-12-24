@@ -1,0 +1,1052 @@
+namespace agent.server
+
+// How an item database, Cosmos DB or Firestore, keeps conversations.
+//
+// All that is a user's is in one part, so that what belongs together can be changed together:
+//
+//     s:SESSION               a conversation
+//     s:SESSION:r:RUN         its runs, numbered from 1
+//     s:SESSION:b:RUN         what the caller's program brought to a run
+//     s:SESSION:e:RUN:SEQ     what happened in a run
+//     s:SESSION:u:RUN:N       what the user said in a run and the agent hasn't seen
+//     s:SESSION:d:RUN:ABOUT   the user's answers
+//     s:SESSION:a:TOOL        what the agent may do without asking
+//     s:SESSION:f:FILE        files
+//     s:SESSION:n:NAME        what other programs call a run
+//     o:NAME                  a conversation by the name that other programs know it by
+//     l:TIME:SESSION          the user's conversations, the latest first
+//
+// Nobody can take a run from the instance that has it by just changing the run: that instance only adds events.
+// So whoever takes it adds an event in the same step, and the other finds that its next number is taken.
+
+struct Whereabouts { part: str, id: str }
+
+/// Where runs, conversations, files and documents are, for those who only know their IDs. That never changes.
+shareable service Places {
+    fn whereabouts(key: str) -> Option<Whereabouts>
+    fn remember(key: str, place: Whereabouts)
+}
+
+const MOST_PLACES: u64 = 20000
+
+layer Places.Memory: Places {
+    let all: std.sync.Shared<std.sync.Mutex<Map<str, Whereabouts>>> = std.sync.Shared.new_mutex(Map.new())
+
+    fn whereabouts(key: str) -> Option<Whereabouts> { std.sync.Shared.with_mutex(all, { m => m.lookup(key) }) }
+    fn remember(key: str, place: Whereabouts) {
+        std.sync.Shared.with_mutex(all, { mut m =>
+            if m.len() >= MOST_PLACES { m.clear() }
+            m.insert(key.clone(), place.clone())
+        })
+    }
+}
+
+/// The part that is the user's. Their name may have letters that a part's name can't have.
+fn part_of(owner: str) -> str { "u:${short_hash(owner)}" }
+
+fn short_hash(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))[0..40].clone() }
+
+/// Whether this can be an ID that [[new_id]] made. Callers may ask for anything.
+fn is_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 100 { return false }
+    for b in std.bytes.of_str(id) { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') { return false } }
+    true
+}
+
+/// A number with zeros in front, so that names are in the same order as numbers.
+fn wide(n: i64, digits: u64) -> str {
+    let text = "$n"
+    if text.len() >= digits { text } else { "${std.text.repeat("0", digits - text.len())}$text" }
+}
+
+const RUN_DIGITS: u64 = 6
+const SEQ_DIGITS: u64 = 9
+/// Milliseconds since 1970 have as many until the year 2286.
+const TIME_DIGITS: u64 = 13
+const END_OF_TIME: i64 = 9999999999999
+
+// ---- The database, with the errors that the rest of the server knows
+
+fn trouble(e: agent.items.Error) -> sql.Error needs { Log } {
+    match e {
+        .Clash => sql.Error.UniqueViolation
+        .Busy => sql.Error.Busy
+        .Unreachable { why } => { Log.write(LogEntry { severity: .Warning, message: "the database can't be reached: $why" }); sql.Error.Connection }
+        .TooLarge { why } => { Log.write(LogEntry { severity: .Error, message: "too much for the database: $why" }); sql.Error.Internal }
+        .Refused { why } => { Log.write(LogEntry { severity: .Error, message: "the database refused: $why" }); sql.Error.Internal }
+    }
+}
+
+/// While something is read, it can be replaced. Then it has to be read again.
+fn reading_trouble(e: agent.items.Error) -> sql.Error needs { Log } { if e is .Clash { sql.Error.Busy } else { trouble(e) } }
+
+fn item_at(part: str, id: str) -> Option<agent.items.Item> needs { agent.items.Items, Log } fails { sql.Error } {
+    agent.items.Items.get(part, id) catch { e => fail reading_trouble(e) }
+}
+
+fn items_in(of: agent.items.Range) -> Vec<agent.items.Item> needs { agent.items.Items, Log } fails { sql.Error } {
+    agent.items.Items.list(of) catch { e => fail reading_trouble(e) }
+}
+
+fn items_with(by: agent.items.Tagged) -> Vec<agent.items.Item> needs { agent.items.Items, Log } fails { sql.Error } {
+    agent.items.Items.find(by) catch { e => fail reading_trouble(e) }
+}
+
+/// Makes all the changes, or none and returns false if something isn't what it was when it was read.
+fn changed(part: str, writes: Vec<agent.items.Write>) -> bool needs { agent.items.Items, Log } fails { sql.Error } {
+    let done = try agent.items.Items.commit(part, writes)
+    match done { .Ok(_) => true, .Err(.Clash) => false, .Err(e) => fail trouble(e) }
+}
+
+fn swept(part: str, prefix: str) needs { agent.items.Items, Log } fails { sql.Error } {
+    agent.items.sweep(agent.items.under(part, prefix)) catch { e => fail trouble(e) }
+}
+
+const WRITES_TOGETHER: u64 = 90
+const BYTES_TOGETHER: u64 = 200000
+
+/// Makes many changes that nobody can see yet, or that needn't be made together.
+fn written(part: str, writes: Vec<agent.items.Write>) needs { agent.items.Items, Log } fails { sql.Error } {
+    let next: Vec<agent.items.Write> = []
+    let weight: u64 = 0
+    for w in writes {
+        let more = if w is .Put { item } { item.body.len() } else { 0 }
+        if !next.is_empty() && (next.len() == WRITES_TOGETHER || weight + more > BYTES_TOGETHER) {
+            if !changed(part, next)? { fail sql.Error.Busy }
+            next.clear()
+            weight = 0
+        }
+        next.push(w.clone())
+        weight += more
+    }
+    if !next.is_empty() && !changed(part, next)? { fail sql.Error.Busy }
+}
+
+/// How often a change is tried that others keep getting in the way of.
+const TRIES: i64 = 40
+
+fn step_aside(attempt: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(std.num.min(2 + attempt * 5, 100))) }
+
+/// What has this key in all of the database.
+fn keyed(key: str) -> Option<agent.items.Item> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    if Places.whereabouts(key) is .Some(p) {
+        let there = item_at(p.part, p.id)?
+        return if there is .Some(i) && i.tag("key") == key { there } else { .None }
+    }
+    let found = items_with(agent.items.tagged("key", key))?
+    if found.is_empty() { return .None }
+    Places.remember(key, Whereabouts { part: found[0].part.clone(), id: found[0].id.clone() })
+    .Some(found[0].clone())
+}
+
+fn body_in<T: std.Json>(i: agent.items.Item) -> T fails { sql.Error } { body_as<T>(i.body)? }
+
+fn key_tag(key: str) -> agent.items.Tag { agent.items.Tag { name: "key", value: key.clone() } }
+
+fn open_tag(value: str) -> agent.items.Tag { agent.items.Tag { name: "open", value: value.clone() } }
+
+// ---- What is being deleted
+
+/// Takes the place of something that is being deleted, or that isn't complete yet. All that is under it goes,
+/// and what an instance that didn't know adds later goes when [[finish_deleting]] comes by.
+const GONE: str = "gone"
+const GONE_FOR_MS: i64 = 600000
+
+fn gone(id: str, etag: str, at: i64) -> agent.items.Item {
+    agent.items.Item { id: id.clone(), kind: GONE, tags: [open_tag("gone:${wide(at, TIME_DIGITS)}")], etag: etag.clone() }
+}
+
+fn finish_deleting(now: i64) needs { agent.items.Items, Log } fails { sql.Error } {
+    let old = agent.items.Tagged { tag: "open", from: "gone:", to: "gone:${wide(now - GONE_FOR_MS, TIME_DIGITS)}", limit: 200 }
+    for i in items_with(old)? {
+        swept(i.part, "${i.id}:")?
+        let _ = changed(i.part, [.Remove { item: i.clone() }])?
+    }
+}
+
+// ---- Conversations
+
+/// `latest` is the number of the latest run, `next` the first that is free, and `touched` when the latest was
+/// asked for. `listed` is the name of the item that lists the conversation, and `question` the message it began with.
+@derive(std.Json)
+struct SessionItem { id: str, owner: str, outside: str = "", created: i64, touched: i64, latest: i64 = 0, next: i64 = 1, listed: str = "", question: str = "" }
+
+struct KnownSession { part: str, etag: str, s: SessionItem }
+
+fn session_item(s: SessionItem, etag: str) -> agent.items.Item {
+    let class = if s.outside.starts_with(BRIEF) { "brief" } else { "kept" }
+    agent.items.Item { id: "s:${s.id}", kind: "session", tags: [key_tag("s:${s.id}"), agent.items.Tag { name: "day", value: "$class:${wide(s.touched, TIME_DIGITS)}" }], body: std.json.encode(s), etag: etag.clone() }
+}
+
+fn as_session(found: Option<agent.items.Item>) -> Option<KnownSession> fails { sql.Error } {
+    let .Some(i) = found else { return .None }
+    if i.kind != "session" { return .None }
+    .Some(KnownSession { part: i.part.clone(), etag: i.etag.clone(), s: body_in<SessionItem>(i)? })
+}
+
+fn session_at(session: str) -> Option<KnownSession> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    if !is_id(session) { return .None }
+    as_session(keyed("s:$session")?)?
+}
+
+/// The same, for who knows whose it has to be.
+fn their_session(session: str, owner: str) -> Option<KnownSession> needs { agent.items.Items, Log } fails { sql.Error } {
+    if !is_id(session) { return .None }
+    as_session(item_at(part_of(owner), "s:$session")?)?
+}
+
+fn KnownSession.latest(k: KnownSession) -> Option<KnownRun> needs { agent.items.Items, Log } fails { sql.Error } {
+    if k.s.latest == 0 { return .None }
+    as_run(item_at(k.part, run_id(k.s.id, k.s.latest))?)?
+}
+
+/// Every run of the conversation, oldest first.
+fn KnownSession.runs(k: KnownSession) -> Vec<KnownRun> needs { agent.items.Items, Log } fails { sql.Error } {
+    let all: Vec<KnownRun> = []
+    for i in items_in(agent.items.under(k.part, "s:${k.s.id}:r:"))? { if as_run(.Some(i.clone()))? is .Some(r) { all.push(r.clone()) } }
+    all
+}
+
+fn outside_id(outside: str) -> str { "o:${short_hash(outside)}" }
+
+fn known_by(part: str, outside: str) -> Option<str> needs { agent.items.Items, Log } fails { sql.Error } {
+    if item_at(part, outside_id(outside))? is .Some(i) { .Some(i.body.clone()) } else { .None }
+}
+
+fn outside_item(outside: str, session: str) -> agent.items.Item { agent.items.Item { id: outside_id(outside), kind: "name", body: session.clone() } }
+
+fn create_session_in_items(id: str, owner: str) needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    let now = wall_ms()
+    if !changed(part_of(owner), [.Create { item: session_item(SessionItem { id: id.clone(), owner: owner.clone(), created: now, touched: now }, "") }])? { fail sql.Error.UniqueViolation }
+}
+
+fn session_known_as_in_items(name: str, outside: str, owner: str, fresh: str) -> str needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    if session_called_in_items(name, outside, owner)? is .Some(known) { return known }
+    let part = part_of(owner)
+    let now = wall_ms()
+    let s = SessionItem { id: fresh.clone(), owner: owner.clone(), outside: outside.clone(), created: now, touched: now }
+    if changed(part, [.Create { item: session_item(s, "") }, .Create { item: outside_item(outside, fresh) }])? { return fresh.clone() }
+    known_by(part, outside)? ?? fail sql.Error.Busy
+}
+
+fn session_called_in_items(name: str, outside: str, owner: str) -> Option<str> needs { agent.items.Items, Log } fails { sql.Error } {
+    if their_session(name, owner)?.is_some() { return .Some(name.clone()) }
+    known_by(part_of(owner), outside)?
+}
+
+/// As much of the message as [[title_of]] needs.
+fn beginning(m: agent.Message) -> str {
+    let line = m.text().trim().clone()
+    let parts: Vec<agent.Part> = []
+    if line.is_empty() {
+        for p in without_contents(m).parts { if p is .File { .. } { parts.push(p.clone()) } }
+    } else { parts.push(.Text { text: line[0..line.floor_char_boundary(std.num.min(line.len(), LONGEST_TITLE * 4))].clone() }) }
+    std.json.encode(agent.Message { role: m.role, parts })
+}
+
+@derive(std.Json)
+struct ListedItem { id: str, updated: i64, question: str }
+
+/// Puts the conversation first in its owner's list, if it belongs there.
+fn KnownSession.listed_anew(mut k: KnownSession, now: i64, is_document: bool) -> Vec<agent.items.Write> {
+    let writes: Vec<agent.items.Write> = []
+    if is_document || k.s.outside.starts_with("ag-ui:") || k.s.outside.starts_with("openai:") { return writes }
+    if !k.s.listed.is_empty() { writes.push(.Remove { item: agent.items.Item { id: k.s.listed.clone() } }) }
+    let id = "l:${wide(END_OF_TIME - now, TIME_DIGITS)}:${k.s.id}"
+    // Two runs may begin in the same millisecond.
+    if id == k.s.listed { return [] }
+    k.s.listed = id.clone()
+    writes.push(.Create { item: agent.items.Item { id, kind: "listed", body: std.json.encode(ListedItem { id: k.s.id.clone(), updated: now, question: k.s.question.clone() }) } })
+    writes
+}
+
+fn begin_session_in_items(fresh: str, outside: str, caller: Caller, who: str, past_run: str, past: Vec<agent.Message>, now: Vec<agent.Message>) -> str needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    let part = part_of(caller.id)
+    if known_by(part, outside)? is .Some(known) { return known }
+    let at = wall_ms()
+    let head = "s:$fresh"
+    if !changed(part, [.Create { item: gone(head, "", at) }])? { fail sql.Error.UniqueViolation }
+    let run = RunItem { id: past_run.clone(), no: 1, session: fresh.clone(), owner: caller.id.clone(), email: caller.email.clone(), agent: who.clone(), status: "completed", created: at, last: past.len().to_i64() }
+    let tally = Amount {}
+    let writes: Vec<agent.items.Write> = []
+    for i in 0..past.len() {
+        let e = event_item(run, i.to_i64() + 1, "message", std.json.encode(without_contents(past[i])), 0)
+        tally.count(e)
+        writes.push(.Put { item: e })
+    }
+    let files: Vec<KeptFile> = []
+    for m in past { add_files(m, mut files) }
+    for m in now { add_files(m, mut files) }
+    for f in files { writes.push(.Put { item: file_item(fresh, f, false) }) }
+    written(part, writes)?
+    run.tally = .Some(tally)
+    let .Some(there) = item_at(part, head)? else { fail sql.Error.Busy }
+    let k = KnownSession { part: part.clone(), etag: there.etag.clone(), s: SessionItem { id: fresh.clone(), owner: caller.id.clone(), outside: outside.clone(), created: at, touched: at } }
+    let last: Vec<agent.items.Write> = [.Create { item: outside_item(outside, fresh) }]
+    if !past.is_empty() {
+        k.s.latest = 1
+        k.s.next = 2
+        k.s.question = beginning(past[0])
+        last.push(.Create { item: run_item(run, "") })
+        for w in k.listed_anew(at, false) { last.push(w.clone()) }
+    }
+    last.push(.Replace { item: session_item(k.s, k.etag) })
+    if changed(part, last)? { return fresh.clone() }
+    // Somebody else has begun it meanwhile, or this has worked already.
+    let known = known_by(part, outside)? ?? fail sql.Error.Busy
+    if known != fresh { swept(part, "$head:")?; let _ = changed(part, [.Remove { item: there }])? }
+    known
+}
+
+fn outside_name_in_items(session: str) -> str needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    if session_at(session)? is .Some(k) { k.s.outside.clone() } else { "" }
+}
+
+fn conversations_in_items(owner: str) -> Vec<Listed> needs { agent.items.Items, Log } fails { sql.Error } {
+    let part = part_of(owner)
+    let listed = agent.items.under(part, "l:")
+    listed.limit = 100
+    let found = items_in(listed)?
+    let waiting: Set<str> = Set.new()
+    let who_waits = agent.items.tagged("open", "waiting:$part")
+    who_waits.is_light = true
+    for i in items_with(who_waits)? { let _ = waiting.insert(session_in(i.id)) }
+    let all: Vec<Listed> = []
+    for i in found {
+        let l = body_in<ListedItem>(i)?
+        all.push(Listed { id: l.id.clone(), updated_ms: l.updated, question: l.question.clone(), waiting: waiting.contains(l.id) })
+    }
+    all
+}
+
+/// The conversation that an item under it belongs to.
+fn session_in(id: str) -> str { let names = id.split(":"); if names.len() > 1 { names[1].clone() } else { "" } }
+
+fn delete_session_in_items(session: str, owner: str) -> bool needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    for attempt in 0..TRIES {
+        let .Some(k) = their_session(session, owner)? else { return false }
+        let id = "s:$session"
+        let writes: Vec<agent.items.Write> = [.Replace { item: gone(id, k.etag, wall_ms()) }]
+        if !k.s.outside.is_empty() { writes.push(.Remove { item: agent.items.Item { id: outside_id(k.s.outside) } }) }
+        if !k.s.listed.is_empty() { writes.push(.Remove { item: agent.items.Item { id: k.s.listed.clone() } }) }
+        // The instance that has it looks for it now and then.
+        if k.latest()? is .Some(r) { writes.push(.Remove { item: agent.items.Item { id: run_id(session, r.r.no) } }) }
+        if changed(k.part, writes)? {
+            // If this fails, the rest goes later.
+            let _: Option<()> = try swept(k.part, "$id:")
+            return true
+        }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+fn forget_older_in_items(now: i64, before: i64, known_as: str) -> u64 needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    finish_deleting(now)?
+    let forgotten: u64 = 0
+    for class in ["brief", "kept"] {
+        if class == "kept" && !known_as.is_empty() { continue }
+        for i in items_with(agent.items.Tagged { tag: "day", from: "$class:", to: "$class:${wide(before, TIME_DIGITS)}", limit: 500 })? {
+            let .Some(k) = as_session(.Some(i.clone()))? else { continue }
+            let latest = k.latest()?
+            if latest is .Some(r) && (r.r.status == "queued" || r.r.status == "running") { continue }
+            if delete_session_in_items(k.s.id, k.s.owner)? { forgotten += 1 }
+        }
+    }
+    forgotten
+}
+
+// ---- Runs
+
+/// How many bytes a run has left behind, how many of them are messages, and whether the agent has said anything.
+@derive(std.Json, std.Copy)
+struct Amount { bytes: i64 = 0, messages: i64 = 0, answered: bool = false }
+
+fn Amount.count(mut t: Amount, e: agent.items.Item) {
+    let size = std.num.max(e.size, e.body.len()).to_i64()
+    t.bytes += size
+    if is_message(e.kind) { t.messages += size }
+    if e.kind == ANSWER { t.answered = true }
+}
+
+/// `holder` is a mark of who has the run, and `lease` until when. `last` is an event that there is, and the last
+/// one if the run is over or waits. `said` is how many messages the user has sent since the run began, and
+/// `waiting_at` the event that says what the run waited for the last time. A run that is over has a `tally`.
+@derive(std.Json)
+struct RunItem {
+    id: str
+    no: i64
+    session: str
+    owner: str
+    email: str
+    agent: str
+    status: str = "queued"
+    epoch: i64 = 0
+    holder: str = ""
+    lease: i64 = 0
+    takeovers: i64 = 0
+    cancel: bool = false
+    created: i64
+    unread: i64 = 0
+    said: i64 = 0
+    answers: i64 = 0
+    wake_at: i64 = 0
+    last: i64 = 0
+    waiting_at: i64 = 0
+    tally: Option<Amount> = .None
+}
+
+struct KnownRun { part: str, etag: str, r: RunItem }
+
+fn run_id(session: str, no: i64) -> str { "s:$session:r:${wide(no, RUN_DIGITS)}" }
+
+/// Where a run has things of its own: `e` for its events, and so on.
+fn RunItem.under(r: RunItem, what: str) -> str { "s:${r.session}:$what:${wide(r.no, RUN_DIGITS)}" }
+
+fn run_item(r: RunItem, etag: str) -> agent.items.Item {
+    let tags: Vec<agent.items.Tag> = [key_tag("r:${r.id}")]
+    match r.status {
+        "queued" => tags.push(open_tag("queued:${wide(r.created, TIME_DIGITS)}"))
+        "running" => tags.push(open_tag("running:${wide(r.lease, TIME_DIGITS)}"))
+        "waiting" => tags.push(open_tag("waiting:${part_of(r.owner)}"))
+        _ => {}
+    }
+    agent.items.Item { id: run_id(r.session, r.no), kind: "run", tags, body: std.json.encode(r), etag: etag.clone() }
+}
+
+fn KnownRun.as_it_is_now(k: KnownRun) -> agent.items.Write { .Replace { item: run_item(k.r, k.etag) } }
+
+fn as_run(found: Option<agent.items.Item>) -> Option<KnownRun> fails { sql.Error } {
+    let .Some(i) = found else { return .None }
+    if i.kind != "run" { return .None }
+    .Some(KnownRun { part: i.part.clone(), etag: i.etag.clone(), r: body_in<RunItem>(i)? })
+}
+
+fn run_at(run: str) -> Option<KnownRun> needs { agent.items.Items, Places, Log } fails { sql.Error } { as_run(keyed("r:$run")?)? }
+
+fn their_run(run: str, owner: str) -> Option<KnownRun> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let .Some(k) = run_at(run)? else { return .None }
+    if k.r.owner == owner { .Some(k) } else { .None }
+}
+
+fn create_run_in_items(id: str, session: str, caller: Caller, who: str, messages: Vec<agent.Message>) -> Created needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    let queued = agent.items.Tagged { tag: "open", from: "queued:", to: "queued:~", limit: MOST_QUEUED.to_u64(), is_light: true }
+    if items_with(queued)?.len().to_i64() >= MOST_QUEUED { return .Full }
+    // The number of the run if its messages were too many for one step and are there already.
+    let reserved: i64 = 0
+    for attempt in 0..TRIES {
+        let .Some(k) = their_session(session, caller.id)? else { return .NoSession }
+        if k.latest()? is .Some(l) {
+            if l.r.id == id { return .Queued }
+            if is_going(l.r.status) { return .Busy }
+        }
+        if reserved > 0 && k.s.latest > reserved { reserved = 0 }
+        let now = wall_ms()
+        let r = RunItem { id: id.clone(), no: if reserved > 0 { reserved } else { k.s.next }, session: session.clone(), owner: caller.id.clone(), email: caller.email.clone(), agent: who.clone(), created: now, last: messages.len().to_i64() }
+        k.s.next = std.num.max(k.s.next, r.no + 1)
+        let events: Vec<agent.items.Write> = []
+        for i in 0..messages.len() { events.push(.Put { item: event_item(r, i.to_i64() + 1, "message", std.json.encode(messages[i]), 0) }) }
+        if reserved == 0 && events.len() > WRITES_TOGETHER {
+            if changed(k.part, [.Replace { item: session_item(k.s, k.etag) }])? { written(k.part, events)?; reserved = r.no } else { step_aside(attempt) }
+            continue
+        }
+        k.s.latest = r.no
+        k.s.touched = now
+        if k.s.question.is_empty() && !messages.is_empty() { k.s.question = beginning(messages[0]) }
+        let writes = k.listed_anew(now, who == READER)
+        writes.push(.Replace { item: session_item(k.s, k.etag) })
+        writes.push(.Create { item: run_item(r, "") })
+        let brought = std.json.encode(caller.brought)
+        if brought != "{}" { writes.push(.Put { item: agent.items.Item { id: r.under("b"), kind: "brought", body: brought } }) }
+        if reserved == 0 { for e in events { writes.push(e.clone()) } }
+        if changed(k.part, writes)? { return .Queued }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+/// The number of the run's last event.
+fn KnownRun.last(k: KnownRun) -> i64 needs { agent.items.Items, Log } fails { sql.Error } {
+    let r = agent.items.under(k.part, "${k.r.under("e")}:")
+    r.from = agent.items.after(event_id(k.r, k.r.last))
+    r.is_light = true
+    let later = items_in(r)?
+    if later.is_empty() { k.r.last } else { seq_of(later[later.len() - 1].id) }
+}
+
+fn claim_in_items(run: str) -> Option<Taken> needs { agent.items.Items, Places, Log, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let me = new_id()?
+    for attempt in 0..TRIES {
+        let .Some(k) = run_at(run)? else { return .None }
+        let now = wall_ms()
+        // An earlier attempt may have worked although it seemed to fail.
+        let is_mine = k.r.holder == me
+        let kind = if k.r.epoch == 0 || (k.r.epoch == 1 && is_mine) { "run.started" } else { "turn.restarted" }
+        let before = if is_mine { k.before(k.r.last)? } else { k.last()? }
+        if !is_mine {
+            if !(k.r.status == "queued" || (k.r.status == "running" && k.r.lease < now)) { return .None }
+            if k.r.status == "running" { k.r.takeovers += 1 }
+            k.r.last = before + 1
+            k.r.status = "running"
+            k.r.epoch += 1
+            k.r.holder = me.clone()
+            k.r.lease = now + LEASE_MS.to_i64()
+            if !changed(k.part, [k.as_it_is_now(), .Create { item: event_item(k.r, k.r.last, kind, "{}", 0) }])? { step_aside(attempt); continue }
+        }
+        let brought = item_at(k.part, k.r.under("b"))?
+        let claim = Claim { epoch: k.r.epoch, takeovers: k.r.takeovers, cancel: k.r.cancel, session: k.r.session.clone(), agent: k.r.agent.clone(), owner: k.r.owner.clone(), owner_email: k.r.email.clone(), brought: if brought is .Some(b) { b.body.clone() } else { "{}" } }
+        return .Some(Taken { claim, first: .Some(Saved { seq: k.r.last, before, kind, body: "{}" }) })
+    }
+    fail sql.Error.Busy
+}
+
+fn claimable_in_items(limit: u64) -> Vec<str> needs { agent.items.Items, Log, std.sys.Clock } fails { sql.Error } {
+    let ready: Vec<(str, str)> = []
+    for (from, to) in [("queued:", "queued:~"), ("running:", "running:${wide(wall_ms(), TIME_DIGITS)}")] {
+        for i in items_with(agent.items.Tagged { tag: "open", from: from.clone(), to: to.clone(), limit: MOST_QUEUED.to_u64() })? {
+            if as_run(.Some(i.clone()))? is .Some(k) { ready.push((wide(k.r.created, TIME_DIGITS), k.r.id.clone())) }
+        }
+    }
+    ready.sort_by({ a, b => std.text.cmp(a.0, b.0) })
+    let ids: Vec<str> = []
+    for (_, id) in ready { if ids.len() < limit { ids.push(id.clone()) } }
+    ids
+}
+
+/// The run if it's still that instance's to change.
+fn held_run(run: str, epoch: i64) -> Option<KnownRun> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let .Some(k) = run_at(run)? else { return .None }
+    if k.r.epoch == epoch && k.r.status == "running" { .Some(k) } else { .None }
+}
+
+fn renew_in_items(run: str, epoch: i64) -> Option<bool> needs { agent.items.Items, Places, Log, std.sys.Clock } fails { sql.Error } {
+    for attempt in 0..TRIES {
+        let .Some(k) = held_run(run, epoch)? else { return .None }
+        k.r.lease = wall_ms() + LEASE_MS.to_i64()
+        if changed(k.part, [k.as_it_is_now()])? { return .Some(k.r.cancel) }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+fn append_in_items(run: str, epoch: i64, event: Saved) -> bool needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let p = Places.whereabouts("r:$run")
+    let here = if p is .Some(known) { as_place(known) } else { if held_run(run, epoch)? is .Some(k) { k.r.under("e") } else { return false } }
+    let part = if p is .Some(known) { known.part.clone() } else { if Places.whereabouts("r:$run") is .Some(q) { q.part.clone() } else { return false } }
+    let item = event_named("$here:${wide(event.seq, SEQ_DIGITS)}", event.kind, event.body, 0)
+    if changed(part, [.Create { item: item.clone() }])? { return true }
+    // The number is taken: by another instance, or by an attempt that seemed to fail.
+    if held_run(run, epoch)?.is_none() { return false }
+    let there = item_at(part, item.id)?
+    there is .Some(e) && e.kind == item.kind && e.body == item.body
+}
+
+/// Where the events are of the run that is there.
+fn as_place(p: Whereabouts) -> str { p.id.replace(":r:", ":e:") }
+
+fn say_in_items(run: str, owner: str, message: str) -> bool needs { agent.items.Items, Places, Log, std.sys.Clock } fails { sql.Error } {
+    for attempt in 0..TRIES {
+        let .Some(k) = their_run(run, owner)? else { return false }
+        if !is_going(k.r.status) || k.r.unread >= MOST_UNREAD { return false }
+        k.r.unread += 1
+        k.r.said += 1
+        let writes: Vec<agent.items.Write> = [.Create { item: agent.items.Item { id: said_id(k.r, k.r.said), kind: "said", body: message.clone() } }]
+        if k.r.status == "waiting" { for w in k.woken()? { writes.push(w.clone()) } }
+        writes.push(k.as_it_is_now())
+        if changed(k.part, writes)? { return true }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+fn said_id(r: RunItem, n: i64) -> str { "${r.under("u")}:${wide(n, SEQ_DIGITS)}" }
+
+fn KnownRun.unread(k: KnownRun, is_light: bool) -> Vec<agent.items.Item> needs { agent.items.Items, Log } fails { sql.Error } {
+    let r = agent.items.under(k.part, "${k.r.under("u")}:")
+    r.is_light = is_light
+    items_in(r)?
+}
+
+/// Lets a run that waits go on. What it waited for doesn't matter any more.
+fn KnownRun.woken(mut k: KnownRun) -> Vec<agent.items.Write> needs { agent.items.Items, Log } fails { sql.Error } {
+    k.r.status = "queued"
+    k.waited("run.continued")?
+}
+
+fn KnownRun.waited(k: KnownRun, kind: str) -> Vec<agent.items.Write> needs { agent.items.Items, Log } fails { sql.Error } {
+    let .Some(e) = item_at(k.part, event_id(k.r, k.r.waiting_at))? else { return [] }
+    if e.kind != "run.waiting" { return [] }
+    [.Put { item: event_item(k.r, k.r.waiting_at, kind, e.body, 0) }]
+}
+
+fn said_in_items(run: str) -> Vec<Said> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let all: Vec<Said> = []
+    let .Some(k) = run_at(run)? else { return all }
+    for i in k.unread(false)? { all.push(Said { n: seq_of(i.id), body: i.body.clone() }) }
+    all
+}
+
+fn append_said_in_items(run: str, epoch: i64, n: i64, event: Saved) -> bool needs { agent.items.Items, Places, Log, std.sys.Clock } fails { sql.Error } {
+    for attempt in 0..TRIES {
+        let .Some(k) = held_run(run, epoch)? else { return false }
+        let item = event_item(k.r, event.seq, event.kind, event.body, 0)
+        if item_at(k.part, said_id(k.r, n))?.is_none() { return item_at(k.part, item.id)?.is_some() }
+        k.r.unread = std.num.max(k.r.unread - 1, 0)
+        if changed(k.part, [k.as_it_is_now(), .Remove { item: agent.items.Item { id: said_id(k.r, n) } }, .Create { item }])? { return true }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+/// Forgets what the user said and the agent hasn't seen. Its files are left for [[KnownRun.forget_files_of]].
+fn KnownRun.unsaid(mut k: KnownRun) -> (Vec<agent.items.Write>, Vec<agent.items.Item>) needs { agent.items.Items, Log } fails { sql.Error } {
+    let unheard: Vec<agent.items.Item> = if k.r.unread > 0 { k.unread(false)? } else { [] }
+    let writes: Vec<agent.items.Write> = []
+    for i in unheard { writes.push(.Remove { item: agent.items.Item { id: i.id.clone() } }) }
+    k.r.unread = 0
+    (writes, unheard)
+}
+
+fn KnownRun.forget_files_of(k: KnownRun, unheard: Vec<agent.items.Item>) needs { agent.items.Items, Log } fails { sql.Error } {
+    for i in unheard {
+        for p in body_in<agent.Message>(i)?.parts {
+            if p is .File { id, .. } { if item_at(k.part, file_id(k.r.session, id))? is .Some(f) { let _ = changed(k.part, [.Remove { item: f }])? } }
+        }
+    }
+}
+
+fn close_in_items(run: str, epoch: i64, status: str, event: Saved) -> Closing needs { agent.items.Items, Places, Log, std.sys.Clock } fails { sql.Error } {
+    for attempt in 0..TRIES {
+        let .Some(k) = run_at(run)? else { return .Lost }
+        if k.r.epoch != epoch { return .Lost }
+        let item = event_item(k.r, event.seq, event.kind, event.body, 0)
+        if k.r.status != "running" { return if k.r.last == event.seq && item_at(k.part, item.id)? is .Some(e) && e.kind == item.kind { .Closed } else { .Lost } }
+        if k.r.unread > 0 && status == "completed" { return .Unread }
+        let (writes, unheard) = k.unsaid()?
+        let tally = k.tally()?
+        tally.count(item)
+        k.r.tally = .Some(tally)
+        k.r.status = status.clone()
+        k.r.last = event.seq
+        writes.push(.Create { item })
+        writes.push(k.as_it_is_now())
+        if changed(k.part, writes)? { k.forget_files_of(unheard)?; return .Closed }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+fn give_back_in_items(run: str, epoch: i64) needs { agent.items.Items, Places, Log, std.sys.Clock } fails { sql.Error } {
+    for attempt in 0..TRIES {
+        let .Some(k) = held_run(run, epoch)? else { return }
+        k.r.status = "queued"
+        if changed(k.part, [k.as_it_is_now()])? { return }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+fn cancel_in_items(run: str, owner: str) -> bool needs { agent.items.Items, Places, Log, std.sys.Clock } fails { sql.Error } {
+    let body = std.json.encode(FinishedBody { status: "cancelled", error: "" })
+    for attempt in 0..TRIES {
+        let .Some(k) = their_run(run, owner)? else { return false }
+        if k.r.status == "running" || (k.r.status == "queued" && k.r.agent == READER) {
+            k.r.cancel = true
+            if changed(k.part, [k.as_it_is_now()])? { return true }
+        } else if is_going(k.r.status) && k.r.agent != READER {
+            let (writes, unheard) = k.unsaid()?
+            if k.r.status == "waiting" { for w in k.waited("run.continued")? { writes.push(w.clone()) } }
+            k.r.last = k.last()? + 1
+            let item = event_item(k.r, k.r.last, "run.finished", body, 0)
+            let tally = k.tally()?
+            tally.count(item)
+            k.r.tally = .Some(tally)
+            k.r.status = "cancelled"
+            writes.push(.Create { item })
+            writes.push(k.as_it_is_now())
+            if changed(k.part, writes)? { k.forget_files_of(unheard)?; return true }
+        } else { return false }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+fn resume_in_items(run: str, owner: str) -> Option<i64> needs { agent.items.Items, Places, Log, std.sys.Clock } fails { sql.Error } {
+    for attempt in 0..TRIES {
+        let .Some(k) = their_run(run, owner)? else { return .None }
+        if !(k.r.status == "failed" || k.r.status == "cancelled") { return .None }
+        let .Some(s) = their_session(k.r.session, owner)? else { return .None }
+        if s.s.latest != k.r.no { return .None }
+        k.go_again()
+        let writes: Vec<agent.items.Write> = [k.as_it_is_now(), .Replace { item: session_item(s.s, s.etag) }]
+        if item_at(k.part, event_id(k.r, k.r.last))? is .Some(e) && e.kind == "run.finished" { writes.push(.Put { item: event_item(k.r, k.r.last, "run.stopped", e.body, 0) }) }
+        if changed(k.part, writes)? { return .Some(k.r.last) }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+/// The session has to be replaced in the same step, so that no other run can begin.
+fn KnownRun.go_again(mut k: KnownRun) {
+    k.r.status = "queued"
+    k.r.cancel = false
+    k.r.takeovers = 0
+    k.r.tally = .None
+}
+
+fn restart_in_items(run: str, owner: str, step: str) -> Option<i64> needs { agent.items.Items, Places, Log, std.sys.Clock } fails { sql.Error } {
+    for attempt in 0..TRIES {
+        let .Some(k) = their_run(run, owner)? else { return .None }
+        if is_going(k.r.status) { return .None }
+        let .Some(s) = their_session(k.r.session, owner)? else { return .None }
+        if s.s.latest != k.r.no { return .None }
+        let first: i64 = 0
+        let last = k.r.last
+        for e in k.events(0, [], false)? {
+            if first == 0 && e.kind.starts_with("step.") && body_in<StepBody>(e)?.step == step { first = seq_of(e.id) }
+            last = seq_of(e.id)
+        }
+        if first == 0 { return .None }
+        k.go_again()
+        k.r.last = last + 1
+        if changed(k.part, [k.as_it_is_now(), .Replace { item: session_item(s.s, s.etag) }, .Create { item: event_item(k.r, k.r.last, "run.stopped", "{}", first) }])? {
+            // Nobody sees them any more, so it does no harm if this fails.
+            let _: Option<()> = try agent.items.sweep(agent.items.Range { part: k.part.clone(), from: event_id(k.r, first), to: event_id(k.r, k.r.last) })
+            return .Some(k.r.last)
+        }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+fn about_in_items(run: str, owner: str) -> Option<AboutRun> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let .Some(k) = their_run(run, owner)? else { return .None }
+    .Some(AboutRun { agent: k.r.agent.clone(), status: k.r.status.clone(), at: k.r.created / 1000 })
+}
+
+/// The latest run, if `is_wanted` says so of its status.
+fn latest_in_items(session: str, is_wanted: (str) -> bool) -> Option<str> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let .Some(k) = session_at(session)? else { return .None }
+    let .Some(l) = k.latest()? else { return .None }
+    if is_wanted(l.r.status) { .Some(l.r.id.clone()) } else { .None }
+}
+
+fn latest_run_in_items(session: str) -> Option<str> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let .Some(k) = session_at(session)? else { return .None }
+    let latest: Option<str> = .None
+    for r in k.runs()? { if r.r.status != "failed" && r.r.status != "cancelled" { latest = .Some(r.r.id.clone()) } }
+    latest
+}
+
+fn calls_left_in_items(session: str) -> Vec<str> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let ids: Vec<str> = []
+    let .Some(k) = session_at(session)? else { return ids }
+    let latest: Option<KnownRun> = .None
+    for r in k.runs()? { if r.r.status == "completed" { latest = .Some(r.clone()) } }
+    let .Some(run) = latest else { return ids }
+    let has_message = false
+    for e in run.events(0, ["message", ANSWER, "tool.left"], false)? {
+        if e.kind == "tool.left" { ids.push(body_in<StartedBody>(e)?.id.clone()) } else { ids.clear(); has_message = true }
+    }
+    if has_message { ids } else { [] }
+}
+
+const PAST_EVENTS_LEFT_OUT: str = ",\"data\":{\"role\":\"tool\""
+
+fn past_events_in_items(runs: Vec<PastRun>) -> Vec<PastEvent> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let all: Vec<PastEvent> = []
+    for r in runs {
+        if !r.is_quiet() { continue }
+        let .Some(k) = run_at(r.id)? else { continue }
+        for e in k.events(0, [], false)? {
+            let is_left_out = (e.kind == "text.delta" && r.status == "completed") || (e.kind == "message" && e.body.starts_with("{\"role\":\"tool\"")) || (e.kind == "step.message" && e.body.starts_with("{\"step\":") && e.body.contains(PAST_EVENTS_LEFT_OUT))
+            if !is_left_out { all.push(PastEvent { run: r.id.clone(), seq: seq_of(e.id), kind: public_kind(e), body: e.body.clone() }) }
+        }
+    }
+    all
+}
+
+fn runs_in_items(session: str, before: str) -> Vec<PastRun> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let page: Vec<PastRun> = []
+    let .Some(k) = session_at(session)? else { return page }
+    let runs = k.runs()?
+    if !before.is_empty() { runs.truncate(runs.find_index({ r => r.r.id == before }) ?? 0) }
+    let bytes: i64 = 0
+    let at = runs.len()
+    while at > 0 && bytes < PAGE_BYTES {
+        at -= 1
+        page.push(PastRun { id: runs[at].r.id.clone(), agent: runs[at].r.agent.clone(), status: runs[at].r.status.clone(), has_earlier: at > 0 })
+        bytes += runs[at].tally()?.bytes
+    }
+    page.reverse()
+    page
+}
+
+// ---- Events
+
+/// An agent's own message, so that it can be told from the others without reading it. Everyone else knows it
+/// as a `message`.
+const ANSWER: str = "answer"
+
+fn is_message(kind: str) -> bool { kind == "message" || kind == ANSWER }
+
+fn public_kind(e: agent.items.Item) -> str { if e.kind == ANSWER { "message" } else { e.kind.clone() } }
+
+fn event_id(r: RunItem, seq: i64) -> str { "${r.under("e")}:${wide(seq, SEQ_DIGITS)}" }
+
+/// If it `cuts`, the events from that number up to this one don't count any more.
+fn event_item(r: RunItem, seq: i64, kind: str, body: str, cuts: i64) -> agent.items.Item { event_named(event_id(r, seq), kind, body, cuts) }
+
+fn event_named(id: str, kind: str, body: str, cuts: i64) -> agent.items.Item {
+    let tags: Vec<agent.items.Tag> = if cuts > 0 { [agent.items.Tag { name: "cuts", value: "$cuts" }] } else { [] }
+    agent.items.Item { id: id.clone(), kind: if kind == "message" && body.starts_with("{\"role\":\"assistant\"") { ANSWER } else { kind.clone() }, tags, body: body.clone() }
+}
+
+/// The number at the end of an item's name.
+fn seq_of(id: str) -> i64 { let names = id.split(":"); std.num.parse_i64(names[names.len() - 1]) ?? 0 }
+
+/// Those that weren't cut off by a later one.
+fn uncut(all: Vec<agent.items.Item>) -> Vec<agent.items.Item> {
+    let left: Vec<agent.items.Item> = []
+    for e in all {
+        let cuts = std.num.parse_i64(e.tag("cuts")) ?? 0
+        if cuts > 0 { left.retain({ l => seq_of(l.id) < cuts }) }
+        left.push(e.clone())
+    }
+    left
+}
+
+/// The run's events after number `after`, only of these `kinds` if there are any.
+fn KnownRun.events(k: KnownRun, after: i64, kinds: Vec<str>, is_light: bool) -> Vec<agent.items.Item> needs { agent.items.Items, Log } fails { sql.Error } {
+    let r = agent.items.under(k.part, "${k.r.under("e")}:")
+    if after > 0 { r.from = agent.items.after(event_id(k.r, after)) }
+    r.kinds = kinds.clone()
+    if !kinds.is_empty() { r.kinds.push("run.stopped") }
+    r.is_light = is_light
+    let found = uncut(items_in(r)?)
+    if !kinds.is_empty() { found.retain({ e => kinds.contains(e.kind) }) }
+    found
+}
+
+/// The number of the event before this one.
+fn KnownRun.before(k: KnownRun, seq: i64) -> i64 needs { agent.items.Items, Log } fails { sql.Error } {
+    if seq <= 1 { return 0 }
+    // Numbers only have gaps where a run was restarted, and there is an event right after those.
+    if item_at(k.part, event_id(k.r, seq - 1))?.is_some() { return seq - 1 }
+    let before: i64 = 0
+    for e in k.events(0, [], true)? { if seq_of(e.id) < seq { before = seq_of(e.id) } }
+    before
+}
+
+fn KnownRun.tally(k: KnownRun) -> Amount needs { agent.items.Items, Log } fails { sql.Error } {
+    if k.r.tally is .Some(t) { return t }
+    let t = Amount {}
+    for e in k.events(0, [], true)? { t.count(e) }
+    t
+}
+
+fn events_in_items(run: str, seq: i64) -> Vec<Saved> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let all: Vec<Saved> = []
+    let .Some(k) = run_at(run)? else { return all }
+    let before = seq
+    for e in k.events(seq, [], false)? {
+        all.push(Saved { seq: seq_of(e.id), before, kind: public_kind(e), body: e.body.clone() })
+        before = seq_of(e.id)
+    }
+    all
+}
+
+fn searched_in_items(run: str) -> Vec<agent.Message> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let found: Vec<agent.Message> = []
+    let .Some(k) = run_at(run)? else { return found }
+    for e in k.events(0, ["message", ANSWER], false)? { if e.body.contains("{\"Sources\":{") { found.push(body_in<agent.Message>(e)?) } }
+    found
+}
+
+fn saved_messages_in_items(session: str, except: str) -> Vec<SavedMessage> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let all: Vec<SavedMessage> = []
+    let .Some(k) = session_at(session)? else { return all }
+    let r = agent.items.under(k.part, "s:$session:e:")
+    r.kinds = ["message", ANSWER, "history.shortened", "run.stopped"]
+    let theirs: Map<str, Vec<agent.items.Item>> = Map.new()
+    for e in items_in(r)? {
+        let run = e.id.split(":")[3].clone()
+        let of_run = theirs.lookup(run) ?? []
+        of_run.push(e.clone())
+        theirs.insert(run, of_run)
+    }
+    for run in k.runs()? {
+        let events = uncut(theirs.lookup(wide(run.r.no, RUN_DIGITS)) ?? [])
+        let answered = events.any({ e => e.kind == ANSWER })
+        for is_message_now in [false, true] {
+            for e in events {
+                if is_message(e.kind) != is_message_now || e.kind == "run.stopped" || (is_message_now && run.r.id == except) { continue }
+                all.push(SavedMessage { run: run.r.id.clone(), kind: public_kind(e), body: e.body.clone(), answered, completed: run.r.status == "completed" })
+            }
+        }
+    }
+    all
+}
+
+fn went_on_in_items(run: str) -> i64 needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let .Some(k) = run_at(run)? else { return 0 }
+    let last: i64 = 0
+    for e in k.events(0, ["run.continued"], true)? { last = seq_of(e.id) }
+    last
+}
+
+fn went_on_at_in_items(run: str, seq: i64) -> bool needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let .Some(k) = run_at(run)? else { return false }
+    item_at(k.part, event_id(k.r, seq))? is .Some(e) && e.kind == "run.continued"
+}
+
+// ---- Files
+
+fn file_id(session: str, id: str) -> str { "s:$session:f:$id" }
+
+fn file_item(session: str, f: KeptFile, drawn: bool) -> agent.items.Item {
+    let tags: Vec<agent.items.Tag> = [key_tag("f:${f.id}"), agent.items.Tag { name: "bytes", value: "${f.data.len()}" }]
+    if drawn { tags.push(agent.items.Tag { name: "drawn", value: "yes" }) }
+    agent.items.Item { id: file_id(session, f.id), kind: "file", tags, body: "${std.json.encode(FileHead { name: f.name.clone(), media_type: f.media_type.clone() })}\n${f.data}" }
+}
+
+@derive(std.Json)
+struct FileHead { name: str, media_type: str }
+
+fn kept_file(i: agent.items.Item) -> FileData fails { sql.Error } {
+    let end = i.body.find("\n") catch { _ => fail sql.Error.Decode }
+    let head = body_as<FileHead>(i.body[0..end].clone())?
+    FileData { name: head.name.clone(), media_type: head.media_type.clone(), data: i.body[end + 1..i.body.len()].clone() }
+}
+
+fn add_file_in_items(session: str, file: agent.Part, drawn: bool) needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    if file is .File { id, name, media_type, data } {
+        let .Some(k) = session_at(session)? else { fail sql.Error.ForeignKeyViolation }
+        let _ = changed(k.part, [.Create { item: file_item(session, KeptFile { id: id.clone(), name: name.clone(), media_type: media_type.clone(), data: data.clone() }, drawn) }])?
+    }
+}
+
+fn delete_file_in_items(id: str) needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    if keyed("f:$id")? is .Some(f) { let _ = changed(f.part, [.Remove { item: f.clone() }])? }
+}
+
+fn file_of_in_items(id: str, owner: str) -> Option<FileData> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let .Some(f) = keyed("f:$id")? else { return .None }
+    if f.part == part_of(owner) { .Some(kept_file(f)?) } else { .None }
+}
+
+fn file_data_in_items(id: str) -> Option<str> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    if keyed("f:$id")? is .Some(f) { .Some(kept_file(f)?.data) } else { .None }
+}
+
+fn file_bytes_in_items(session: str) -> i64 needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let .Some(k) = session_at(session)? else { return 0 }
+    let r = agent.items.under(k.part, "s:$session:f:")
+    r.is_light = true
+    let files = items_in(r)?
+    files.retain({ f => f.tag("drawn").is_empty() })
+    if files.is_empty() { return 0 }
+    for run in k.runs()? {
+        if !(run.r.status == "failed" || run.r.status == "cancelled") || run.tally()?.answered { continue }
+        for e in run.events(0, ["message"], false)? { files.retain({ f => !e.body.contains(f.id[file_id(session, "").len()..f.id.len()].clone()) }) }
+    }
+    let bytes: i64 = 0
+    for f in files { bytes += std.num.parse_i64(f.tag("bytes")) ?? 0 }
+    bytes
+}
+
+fn text_bytes_in_items(session: str, run: str) -> i64 needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let .Some(k) = session_at(session)? else { return 0 }
+    let bytes: i64 = 0
+    for r in k.runs()? { let t = r.tally()?; bytes += if r.r.id == run { t.bytes } else { t.messages } }
+    bytes
+}
+
+fn weight_in_items(run: str) -> u64 needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let .Some(k) = run_at(run)? else { return 0 }
+    (file_bytes_in_items(k.r.session)? + text_bytes_in_items(k.r.session, run)?).to_u64()
+}
+
+// ---- What the user decides
+
+fn answers_in_items(run: str) -> Vec<Answer> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let all: Vec<Answer> = []
+    let .Some(k) = run_at(run)? else { return all }
+    for i in items_in(agent.items.under(k.part, "${k.r.under("d")}:"))? { all.push(body_in<Answer>(i)?) }
+    all
+}
+
+@derive(std.Json)
+struct AllowedItem { agent: str, tool: str }
+
+fn allowed_in_items(session: str, who: str) -> Vec<str> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let tools: Vec<str> = []
+    let .Some(k) = session_at(session)? else { return tools }
+    for i in items_in(agent.items.under(k.part, "s:$session:a:"))? { let a = body_in<AllowedItem>(i)?; if a.agent == who { tools.push(a.tool.clone()) } }
+    tools
+}
+
+fn unread_in_items(run: str) -> Unread needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    let .Some(k) = run_at(run)? else { return Unread {} }
+    let all = k.unread(true)?
+    Unread { count: all.len().to_i64(), latest: if all.is_empty() { 0 } else { seq_of(all[all.len() - 1].id) } }
+}
+
+fn park_in_items(run: str, epoch: i64, seen: u64, unread: i64, open: u64, event: Saved) -> bool needs { agent.items.Items, Places, Log, std.sys.Clock } fails { sql.Error } {
+    for attempt in 0..TRIES {
+        let .Some(k) = run_at(run)? else { return false }
+        let can = k.r.status == "running" && k.r.epoch == epoch && k.r.unread == unread && !k.r.cancel && k.r.answers == seen.to_i64()
+        if !can { return item_at(k.part, event_id(k.r, event.seq))? is .Some(e) && (e.kind == "run.waiting" || e.kind == "run.continued") }
+        k.r.status = "waiting"
+        k.r.wake_at = k.r.answers + open.to_i64()
+        k.r.waiting_at = event.seq
+        k.r.last = event.seq
+        if changed(k.part, [k.as_it_is_now(), .Create { item: event_item(k.r, event.seq, event.kind, event.body, 0) }])? { return true }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+fn take_answers_in_items(run: str, owner: str, all: Vec<Answer>, tools: Vec<str>) -> bool needs { agent.items.Items, Places, Log, std.sys.Clock } fails { sql.Error } {
+    for i in 0..all.len() { for j in 0..i { if all[i].approval == all[j].approval { fail sql.Error.UniqueViolation } } }
+    for attempt in 0..TRIES {
+        let .Some(k) = their_run(run, owner)? else { return false }
+        if !is_going(k.r.status) { return false }
+        let known = answers_in_items(run)?
+        if all.any({ a => known.any({ b => a.approval == b.approval }) }) { fail sql.Error.UniqueViolation }
+        let writes: Vec<agent.items.Write> = []
+        for a in all { writes.push(.Create { item: agent.items.Item { id: "${k.r.under("d")}:${wide(a.approval, SEQ_DIGITS)}", kind: "answered", body: std.json.encode(a) } }) }
+        let given: Set<str> = Set.new()
+        for tool in tools {
+            if !given.insert(tool.clone()) { continue }
+            writes.push(.Put { item: agent.items.Item { id: "s:${k.r.session}:a:${short_hash("${k.r.agent}\n$tool")}", kind: "allowed", body: std.json.encode(AllowedItem { agent: k.r.agent.clone(), tool: tool.clone() }) } })
+        }
+        k.r.answers += all.len().to_i64()
+        if k.r.status == "waiting" {
+            if k.r.answers >= k.r.wake_at { for w in k.woken()? { writes.push(w.clone()) } } else { for w in k.still_waiting_for(all)? { writes.push(w.clone()) } }
+        }
+        writes.push(k.as_it_is_now())
+        if changed(k.part, writes)? { return true }
+        step_aside(attempt)
+    }
+    fail sql.Error.Busy
+}
+
+fn KnownRun.still_waiting_for(k: KnownRun, answered: Vec<Answer>) -> Vec<agent.items.Write> needs { agent.items.Items, Log } fails { sql.Error } {
+    let .Some(e) = item_at(k.part, event_id(k.r, k.r.waiting_at))? else { return [] }
+    let waiting = body_in<WaitingBody>(e)?
+    waiting.approvals.retain({ o => !answered.any({ a => a.approval == o.approval }) })
+    [.Put { item: event_item(k.r, k.r.waiting_at, e.kind, std.json.encode(waiting), 0) }]
+}
+
+// ---- What other programs call a run
+
+fn keep_name_in_items(name: str, run: str, called: str) needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    if keyed("n:$name")?.is_some() { return }
+    let .Some(k) = run_at(run)? else { fail sql.Error.ForeignKeyViolation }
+    let _ = changed(k.part, [.Create { item: agent.items.Item { id: "s:${k.r.session}:n:${short_hash(name)}", kind: "name", tags: [key_tag("n:$name")], body: std.json.encode(NamedPart { run: run.clone(), part: called.clone() }) } }])?
+}
+
+fn named_in_items(name: str) -> Option<NamedPart> needs { agent.items.Items, Places, Log } fails { sql.Error } {
+    if keyed("n:$name")? is .Some(i) { .Some(body_in<NamedPart>(i)?) } else { .None }
+}

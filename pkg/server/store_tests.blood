@@ -1,0 +1,124 @@
+namespace agent.server
+
+// What the server relies on when several instances share a database, said once for every kind of database.
+
+fn made(c: Created) -> str { match c { .Queued => "queued", .NoSession => "no session", .Busy => "busy", .Full => "full" } }
+
+fn closed(c: Closing) -> str { match c { .Closed => "closed", .Unread => "unread", .Lost => "lost" } }
+
+fn maybe(s: Option<str>) -> str { (s ?? "-").clone() }
+
+fn flag(b: Option<bool>) -> str { match b { .Some(x) => "$x", .None => "-" } }
+
+layer Log.Quiet: Log { fn write(e: LogEntry) {} }
+
+fn of_events(all: Vec<Saved>) -> str {
+    let lines: Vec<str> = []
+    for e in all { lines.push("${e.seq}<${e.before} ${e.kind} ${e.body}") }
+    std.text.join(lines, " | ")
+}
+
+fn is_text(m: SavedMessage) -> str { "${m.run} ${m.kind} ${m.body} ${m.answered} ${m.completed}" }
+
+const ADA: Caller = Caller { id: "ada", email: "ada@example.com" }
+
+fn asks(words: str) -> Vec<agent.Message> { [agent.Message.user(words)] }
+
+/// Says that the run goes on now, unless the store did that in the same step.
+fn took_over(run: str, taken: Taken, last: i64) needs { Store } fails { sql.Error } {
+    if taken.first is .None { let _ = Store.append(run, taken.claim.epoch, Saved { seq: last + 1, before: last, kind: if taken.claim.epoch == 1 { "run.started" } else { "turn.restarted" }, body: "{}" })? }
+}
+
+/// Everything that a store says while three instances and a user get in each other's way.
+fn go(mut all: Vec<str>) needs { Store } fails { sql.Error } {
+    Store.set_up_tables()?
+    Store.create_session("s1", "ada")?
+    all.push("theirs: ${Store.session_exists("s1", "ada")?} ${Store.session_exists("s1", "eve")?}")
+    all.push("${made(Store.create_run("r1", "s1", ADA, "a", asks("one"))?)} ${made(Store.create_run("r2", "s1", ADA, "a", asks("two"))?)} ${made(Store.create_run("r2", "s9", ADA, "a", asks("two"))?)}")
+    all.push("waiting: ${std.text.join(Store.claimable(10)?, " ")}")
+    let first = Store.claim("r1")? ?? return
+    took_over("r1", first, 1)?
+    all.push("second: ${Store.claim("r1")?.is_some()} claimable: ${Store.claimable(10)?.len()}")
+    all.push("${first.claim.epoch} ${first.claim.takeovers} ${first.claim.cancel} ${first.claim.session} ${first.claim.agent} ${first.claim.owner}")
+    let said = Saved { seq: 3, before: 2, kind: "message", body: "{\"role\":\"assistant\",\"parts\":[{\"Text\":{\"text\":\"hi\"}}]}" }
+    // The same once more, as after an answer that got lost.
+    all.push("append: ${Store.append("r1", 1, said)?} ${Store.append("r1", 1, said)?}")
+    all.push("say: ${Store.say_in_run("r1", "ada", "\"more\"")?} ${Store.say_in_run("r1", "eve", "\"no\"")?}")
+    let heard = Store.said_in("r1")?
+    all.push("heard: ${heard.len()} ${heard[0].body}")
+    all.push("close: ${closed(Store.close_run("r1", 1, "completed", Saved { seq: 4, before: 3, kind: "run.finished", body: "{}" })?)}")
+    all.push("read: ${Store.append_said("r1", 1, heard[0].n, Saved { seq: 4, before: 3, kind: "message", body: heard[0].body.clone() })?} left ${Store.said_in("r1")?.len()}")
+    all.push("renew: ${flag(Store.renew("r1", 1)?)} ${flag(Store.renew("r1", 2)?)}")
+    // Waits for two answers, and one comes.
+    let open = std.json.encode(WaitingBody { approvals: [OpenApproval { approval: 11, name: "send" }, OpenApproval { approval: 12, name: "drop" }] })
+    all.push("park: ${Store.park("r1", 1, 0, 0, 2, Saved { seq: 5, before: 4, kind: "run.waiting", body: open })?} ${maybe(Store.status_of("r1", "ada")?)} ${maybe(Store.waiting_run("s1")?)}")
+    all.push("late: ${Store.append("r1", 1, Saved { seq: 5, before: 4, kind: "message", body: "x" })?} ${Store.claimable(10)?.len()}")
+    let yes = Answer { approval: 11, approved: true }
+    let no = Answer { approval: 12, approved: false }
+    all.push("answer: ${Store.take_answers("r1", "eve", [yes.clone()], [])?} ${Store.take_answers("r1", "ada", [yes.clone()], ["send"])?} ${maybe(Store.status_of("r1", "ada")?)}")
+    all.push("again: ${tried(try Store.take_answers("r1", "ada", [yes.clone()], []))}")
+    all.push("last: ${Store.take_answers("r1", "ada", [no], [])?} ${maybe(Store.status_of("r1", "ada")?)} ${Store.answers_to("r1")?.len()} ${std.text.join(Store.allowed_in("s1", "a")?, " ")} ${Store.allowed_in("s1", "b")?.len()}")
+    let second = Store.claim("r1")? ?? return
+    Store.woke_up("r1", second.claim.epoch)?
+    took_over("r1", second, 5)?
+    all.push("events: ${of_events(Store.events_after("r1", 4)?)}")
+    all.push("goes on: ${second.claim.epoch} ${second.claim.takeovers}")
+    let last = Store.last_seq("r1")?
+    // The first instance goes on from what it knows of, which is where the second one began.
+    all.push("fenced: ${Store.append("r1", 1, Saved { seq: 6, before: 5, kind: "message", body: "x" })?}")
+    all.push("cancel: ${Store.try_cancel("r1", "eve")?} ${Store.try_cancel("r1", "ada")?} ${flag(Store.renew("r1", second.claim.epoch)?)}")
+    all.push("close: ${closed(Store.close_run("r1", second.claim.epoch, "cancelled", Saved { seq: last + 1, before: last, kind: "run.finished", body: "{\"status\":\"cancelled\"}" })?)} ${closed(Store.close_run("r1", 1, "failed", Saved { seq: last + 2, before: last + 1, kind: "run.finished", body: "{}" })?)}")
+    all.push("over: ${maybe(Store.status_of("r1", "ada")?)} ${Store.active_run("s1")?.is_none()} ${Store.say_in_run("r1", "ada", "\"late\"")?} ${Store.try_cancel("r1", "ada")?}")
+    all.push("resume: ${Store.resume_run("r1", "eve")?.is_some()} ${Store.resume_run("r1", "ada")?.is_some()} ${maybe(Store.status_of("r1", "ada")?)} ${Store.resume_run("r1", "ada")?.is_some()}")
+    let third = Store.claim("r1")? ?? return
+    Store.give_back("r1", third.claim.epoch)?
+    all.push("given back: ${maybe(Store.status_of("r1", "ada")?)} ${Store.claimable(10)?.len()}")
+    let fourth = Store.claim("r1")? ?? return
+    let end = Store.last_seq("r1")?
+    all.push("close: ${closed(Store.close_run("r1", fourth.claim.epoch, "completed", Saved { seq: end + 1, before: end, kind: "run.finished", body: "{\"status\":\"completed\"}" })?)}")
+    for m in Store.saved_messages("s1", "")? { all.push("message: ${is_text(m)}") }
+    all.push("events: ${of_events(Store.events_after("r1", 2)?).len() > 100}")
+    // The next question, and the pages of the conversation.
+    all.push("next: ${made(Store.create_run("r3", "s1", ADA, "a", asks("three"))?)} ${maybe(Store.latest_run("s1")?)} ${maybe(Store.active_run("s1")?)}")
+    let fifth = Store.claim("r3")? ?? return
+    let at = Store.last_seq("r3")?
+    all.push("close: ${closed(Store.close_run("r3", fifth.claim.epoch, "failed", Saved { seq: at + 1, before: at, kind: "run.finished", body: "{\"status\":\"failed\"}" })?)} ${Store.resume_run("r1", "ada")?.is_some()}")
+    all.push("latest that came to something: ${maybe(Store.latest_run("s1")?)}")
+    let past = Store.runs_of("s1", "")?
+    all.push("page: ${past.len()} ${past[0].id} ${past[0].has_earlier} ${Store.runs_of("s1", "r3")?.len()} ${Store.past_events(past)?.len() > 3}")
+    let listed = Store.conversations("ada")?
+    all.push("listed: ${listed.len()} ${listed[0].id} ${listed[0].question} ${listed[0].waiting} ${Store.conversations("eve")?.len()}")
+    // Names from other protocols.
+    all.push("known: ${Store.session_known_as("", "a2a:x", "ada", "s2")?} ${Store.session_known_as("", "a2a:x", "ada", "s3")?} ${Store.session_called("s1", "", "eve")?.is_none()} ${Store.session_called("", "a2a:x", "eve")?.is_none()} ${Store.outside_name("s2")?}")
+    all.push("begun: ${Store.begin_session("s4", "ag-ui:y", ADA, "a", "r4", asks("before"), asks("now"))?} ${Store.begin_session("s5", "ag-ui:y", ADA, "a", "r5", asks("before"), asks("now"))?} ${maybe(Store.latest_run("s4")?)} ${Store.run_exists("r5")?} ${Store.session_exists("s5", "ada")?}")
+    // Facts and documents.
+    all.push("facts: ${Store.keep_fact("ada", "Likes tea")?} ${Store.keep_fact("ada", "Likes tea")?} ${Store.facts_of("ada")?.len()} ${Store.facts_of("eve")?.len()} ${Store.forget_said_fact("ada", Store.facts_of("ada")?[0].id, "Likes cats")?} ${Store.forget_fact("ada", Store.facts_of("ada")?[0].id)?} ${Store.facts_of("ada")?.len()}")
+    all.push("document: ${Store.add_document("d1", "ada", "Guide.md")?} ${Store.index_document("d1", "# Hotell\n\nHogst 1500 kronor.\n\n# Mat\n\nLunch is included.")?}")
+    Store.mark_document("d1", "ready")?
+    let found = Store.search_passages("ada", "hotellet kronor", "")?
+    all.push("found: ${found.len()} ${found[0].body.contains("1500")} ${Store.search_passages("eve", "hotellet", "")?.len()} ${Store.search_passages("ada", "walrus", "")?.len()} ${Store.read_passages("ada", "Guide.md", 1)?.len()} ${Store.unlearned()?.len()}")
+    all.push("gone: ${Store.delete_document("d1", "eve")?} ${Store.delete_document("d1", "ada")?} ${Store.documents_of("ada")?.len()} ${Store.search_passages("ada", "hotell", "")?.len()}")
+    all.push("deleted: ${Store.delete_session("s1", "eve")?} ${Store.delete_session("s1", "ada")?} ${Store.session_exists("s1", "ada")?} ${Store.run_exists("r1")?} ${Store.claim("r1")?.is_none()} ${Store.conversations("ada")?.len()}")
+}
+
+/// The last line says what went wrong, if anything did.
+fn went() -> Vec<str> needs { Store } {
+    let all: Vec<str> = []
+    let done = try go(mut all)
+    if done is .Err(e) { all.push("$e") }
+    all
+}
+
+fn tried(r: Result<bool, sql.Error>) -> str { match r { .Ok(b) => "$b", .Err(e) => "$e" } }
+
+test "stores on tables and on items do the same" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("store")?
+        let on_tables: Vec<str> = try { provide { Log.Quiet, sql.sqlite.Open("${folder.path()}/a.db", readers: 1) } { provide { Store.InSql } { went() } } } catch { e => ["$e"] }
+        let on_items: Vec<str> = provide { Log.Quiet, agent.items.Items.InMemory, Places.Memory } { provide { Store.InItems } { went() } }
+        folder.close()?
+        for i in 0..std.num.min(on_tables.len(), on_items.len()) { assert on_items[i] == on_tables[i] }
+        assert on_items.len() == on_tables.len()
+        assert on_tables.len() > 40
+    }
+}

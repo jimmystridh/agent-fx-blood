@@ -291,9 +291,10 @@ fn suggestions_page(messages: Vec<agent.Message>) -> str {
 
 fn problem(status: u16, code: str, message: str) -> http.Outcome { .Reply(http.Response.error_json(status, code, message)) }
 
-/// Answers requests that need the database, on the server's small pool of blocking workers.
-layer Api(jobs: std.sync.Channel<str>, errands: std.sync.Channel<Errand>, speaks: sql.Dialect, agents: Vec<AgentInfo>): http.WorkerHandler
-    needs { Hub, SignIn, Log, std.sys.Clock, std.sys.Random }
+/// Answers requests that need the database, on the server's small pool of blocking workers. A database that
+/// `speaks` SQL is reached by `errands`, and any other one directly.
+layer Api(jobs: std.sync.Channel<str>, errands: std.sync.Channel<Errand>, speaks: Option<sql.Dialect>, agents: Vec<AgentInfo>): http.WorkerHandler
+    needs { agent.items.Items, Places, Hub, SignIn, Log, std.sys.Clock, std.sys.Random }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let host = SignIn.host()
@@ -305,14 +306,16 @@ layer Api(jobs: std.sync.Channel<str>, errands: std.sync.Channel<Errand>, speaks
                 return problem(401, "not_signed_in", "Sign in to use this service.")
             }
         }
-        provide { ByErrand(errands, speaks) } { provide { Store.InSql } {
-            let answered = try answer(meta, req, caller, jobs, agents, host)
-            match answered {
-                .Ok(outcome) => return move outcome
-                .Err(e) => Log.write(LogEntry { severity: .Error, message: "request failed: database error: $e" })
+        let answered = if speaks is .Some(dialect) {
+            provide { ByErrand(errands, dialect) } { provide { Store.InSql } { try answer(meta, req, caller, jobs, agents, host) } }
+        } else { provide { Store.InItems } { try answer(meta, req, caller, jobs, agents, host) } }
+        match move answered {
+            .Ok(outcome) => move outcome
+            .Err(e) => {
+                Log.write(LogEntry { severity: .Error, message: "request failed: database error: $e" })
+                problem(503, "unavailable", "The database can't be reached. Try again in a moment.")
             }
-        } }
-        problem(503, "unavailable", "The database can't be reached. Try again in a moment.")
+        }
     }
 }
 

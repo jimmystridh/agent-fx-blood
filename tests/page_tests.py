@@ -10,7 +10,7 @@ Needs the same Postgres settings as server_tests.py. BROWSER=chromium uses Playw
 import json, os, struct, sys, time, uuid, zlib
 from playwright.sync_api import expect, sync_playwright
 os.environ.setdefault("FIRST_PORT", "19800")
-from server_tests import FOLDER, MODEL_PORT, Server, mock_model, psql
+from server_tests import FOLDER, MODEL_PORT, Server, mock_model, psql, second_last_event_is
 
 HOSTILE = """# Title <b>not bold</b>
 
@@ -393,7 +393,7 @@ def what_was_not_read_can_be_sent_again(page):
 def answer_is(page, parts):
     message = json.dumps({"role": "assistant", "parts": parts}, separators=(",", ":")).replace("'", "''")
     run = psql("SELECT id FROM runs ORDER BY created_at DESC LIMIT 1", page.database)
-    psql(f"UPDATE events SET body = '{message}' WHERE run = '{run}' AND seq = (SELECT max(seq) - 1 FROM events WHERE run = '{run}')", page.database)
+    second_last_event_is(page.database, run, message)
     page.reload(); page.wait_for_selector(".run .text")
 
 def sources_are_linked_where_they_belong(page):

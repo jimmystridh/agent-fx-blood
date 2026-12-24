@@ -25,23 +25,11 @@ layer Players(model: str): agent.server.Agents needs { agent.Model, agent.Events
 
 fn setting(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
 
-/// Azure sets one pair of these for a program that it runs, or none.
-fn identity() -> agent.models.AzureIdentity needs { std.sys.Env } {
-    let is_older = setting("IDENTITY_ENDPOINT").is_empty()
-    agent.models.AzureIdentity {
-        endpoint: if is_older { setting("MSI_ENDPOINT") } else { setting("IDENTITY_ENDPOINT") }
-        header: if is_older { setting("MSI_SECRET") } else { setting("IDENTITY_HEADER") }
-        is_older
-        token_file: setting("AZURE_FEDERATED_TOKEN_FILE")
-        app: agent.models.EntraApp { login_url: setting("ENTRA_LOGIN_URL"), tenant: setting("AZURE_TENANT_ID"), client: setting("AZURE_CLIENT_ID") }
-    }
-}
-
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let project = setting("PROJECT_URL")
         let model = setting("MODEL_DEPLOYMENT_NAME")
-        let who = identity()
+        let who = agent.server.azure_identity_from_env()
         provide { http.DnsLookup, agent.Events.ToServer, agent.models.Credentials.Azure(who), agent.Model.Foundry(project), agent.Model.Retry(agent.RetryPolicy {}), Players(model) } { agent.server.run_app() }
     }
 }

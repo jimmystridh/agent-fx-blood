@@ -15,6 +15,8 @@ fn Shelf.fits(s: Shelf, part: str, w: Write) -> bool {
 }
 
 fn Shelf.make(mut s: Shelf, part: str, writes: Vec<Write>) -> bool {
+    let changing: Set<str> = Set.new()
+    for w in writes { if !changing.insert(w.item().id.clone()) { return false } }
     for w in writes { if !s.fits(part, w) { return false } }
     for w in writes {
         let item = w.item()

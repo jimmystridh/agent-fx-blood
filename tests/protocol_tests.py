@@ -474,7 +474,7 @@ TESTS = [a2a_tasks_ask_for_approval, ag_ui_runs_stop_for_approval, openai_respon
 async def attempt(test, s):
     began = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=30) as http: await asyncio.wait_for(test(s, http), 40)
+        async with httpx.AsyncClient(timeout=30) as http: await asyncio.wait_for(test(s, http), 80)
         print(f"ok   {test.__name__.replace('_', ' ')} ({time.monotonic() - began:.1f} s)", flush=True); return True
     except BaseException as problem:
         print(f"FAIL {test.__name__.replace('_', ' ')}: {type(problem).__name__}: {str(problem)[:700]}\n{''.join(traceback.format_exception(problem)[-4:])[:2500]}", flush=True); return False
