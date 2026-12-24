@@ -8,7 +8,7 @@ pub layer agent.Model.ClaudeOnGoogle(models_url: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
-        if request.web_search || request.run_code { fail failure(.BadRequest { why: if request.web_search { NO_WEB_SEARCH } else { NO_CODE } }, false) }
+        if beyond(request, false, false, []) is .Some(error) { fail failure(error, false) }
         let headers: Vec<(str, str)> = [("anthropic-beta", THINKING_CONTROLS)]
         ask_claude(request.step, Call { url: "$models_url/${request.model}:streamRawPredict", headers, body: claude_body(request, "\"anthropic_version\":\"vertex-2023-10-16\"") })?
     }
@@ -20,8 +20,10 @@ pub layer agent.Model.Claude(url: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
-        if request.web_search || request.run_code { fail failure(.BadRequest { why: if request.web_search { NO_WEB_SEARCH } else { NO_CODE } }, false) }
-        let headers: Vec<(str, str)> = [("anthropic-version", "2026-10-21"), ("anthropic-beta", THINKING_CONTROLS)]
+        if beyond(request, true, true, ["mcp"]) is .Some(error) { fail failure(error, false) }
+        if request.remote.any({ t => t is .Mcp { approval, .. } && !(approval is .NoCall) }) { fail failure(.BadRequest { why: "Claude uses MCP servers without waiting for approval, so the server's `approval` has to be `NoCall`" }, false) }
+        let betas = if request.remote.is_empty() { THINKING_CONTROLS.clone() } else { "$THINKING_CONTROLS,$MCP_CONNECTOR" }
+        let headers: Vec<(str, str)> = [("anthropic-version", "2026-10-21"), ("anthropic-beta", betas)]
         ask_claude(request.step, Call { url: url.clone(), headers, body: claude_body(request, "\"model\":${quoted(request.model)}") })?
     }
 }
@@ -30,6 +32,7 @@ pub layer agent.Model.Claude(url: str): agent.Model
 /// happens when a deployment changes an agent's instructions or tools: the old reasoning is then
 /// dropped, where it would otherwise fail the request.
 const THINKING_CONTROLS: str = "thinking-binding-controls-2026-08-01"
+const MCP_CONNECTOR: str = "mcp-client-2025-11-20"
 
 fn ask_claude(step: str, call: Call) -> agent.Reply
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
@@ -64,49 +67,112 @@ fn claude_input(args: str) -> str {
     if parsed is .Ok(v) && v.is_object() { args.clone() } else { "{\"INVALID_JSON\":${quoted(args)}}" }
 }
 
-fn claude_block(p: agent.Part) -> Option<str> {
+/// What belongs to a file in a message, so that Claude can cite it.
+fn cited(name: str) -> str { ",\"title\":${quoted(name)},\"citations\":{\"enabled\":true}" }
+
+fn claude_file(name: str, media_type: str, data: str, cites: bool) -> str {
+    if cites && media_type.starts_with("text/") && place_of(data) is .Here && !data.is_empty() {
+        let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)
+        let text = if bytes is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+        if !text.trim().is_empty() { return "{\"type\":\"document\",\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":${quoted(text)}}${cited(name)}}" }
+    }
+    if text_file(name, media_type, data) is .Some(text) { return "{\"type\":\"text\",\"text\":${quoted(text)}}" }
+    if is_sound(media_type) { return "{\"type\":\"text\",\"text\":${quoted(unheard(name))}}" }
+    let source = match place_of(data) {
+        .Here => "{\"type\":\"base64\",\"media_type\":${quoted(media_type)},\"data\":\"$data\"}"
+        .Address { url } => "{\"type\":\"url\",\"url\":${quoted(url)}}"
+        .AtProvider { provider, id } => if provider == CLAUDE { "{\"type\":\"file\",\"file_id\":${quoted(id)}}" } else { return "{\"type\":\"text\",\"text\":${quoted(out_of_reach(name))}}" }
+    }
+    if is_picture(media_type) { "{\"type\":\"image\",\"source\":$source}" } else { "{\"type\":\"document\",\"source\":$source${if cites { cited(name) } else { "" }}}" }
+}
+
+/// Whether the message's own blocks hold the call in the form that Claude made it.
+fn has_original(m: agent.Message, id: str) -> bool { m.parts.any({ p => p is .Opaque { provider, json } && provider == CLAUDE && json.starts_with(TOOLSET_CALL) && json.contains(quoted(id)) }) }
+
+/// How the calls of a toolset are kept: with what tells them apart from other calls.
+const TOOLSET_CALL: str = "{\"type\":\"tool_use\",\"toolset_name\":\"computer\""
+
+/// `looks` tells for each call of the computer toolset whether it was for a picture.
+fn claude_result(id: str, content: str, is_error: bool, looks: Vec<(str, bool)>) -> str {
+    let toolset = ""
+    let shown = if agent.picture_in(content) is .Some((kind, data)) { "[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${quoted(kind)},\"data\":\"$data\"}}]" } else { quoted(content) }
+    for (its, is_look) in looks {
+        if its != id { continue }
+        toolset = ",\"toolset_name\":\"computer\""
+        if !is_look && !is_error { shown = "\"OK\"" }
+    }
+    "{\"type\":\"tool_result\",\"tool_use_id\":${quoted(claude_id(id))},\"content\":$shown,\"is_error\":$is_error$toolset}"
+}
+
+fn claude_block(p: agent.Part, cites: bool, looks: Vec<(str, bool)>) -> Option<str> {
     match p {
         .Text { text } => if text.trim().is_empty() { .None } else { .Some("{\"type\":\"text\",\"text\":${quoted(text)}}") }
         .ToolCall { id, name, args } => .Some("{\"type\":\"tool_use\",\"id\":${quoted(claude_id(id))},\"name\":${quoted(name)},\"input\":${claude_input(args)}}")
-        .ToolResult { id, content, is_error } => .Some("{\"type\":\"tool_result\",\"tool_use_id\":${quoted(claude_id(id))},\"content\":${quoted(content)},\"is_error\":$is_error}")
+        .ToolResult { id, content, is_error, .. } => .Some(claude_result(id, content, is_error, looks))
         .Opaque { provider, json } => if provider == CLAUDE { .Some(json.clone()) } else { .None }
-        .File { name, media_type, data, .. } => .Some(if text_file(name, media_type, data) is .Some(text) { "{\"type\":\"text\",\"text\":${quoted(text)}}" } else if is_sound(media_type) { "{\"type\":\"text\",\"text\":${quoted(unheard(name))}}" } else {
-            let kind = if is_picture(media_type) { "image" } else { "document" }
-            "{\"type\":\"$kind\",\"source\":{\"type\":\"base64\",\"media_type\":${quoted(media_type)},\"data\":\"$data\"}}"
-        })
-        .Sources { .. } | .Thought { .. } | .Code { .. } => .None
+        .File { name, media_type, data, .. } => .Some(claude_file(name, media_type, data, cites))
+        .Sources { .. } | .Thought { .. } | .Code { .. } | .Used { .. } => .None
+    }
+}
+
+/// Claude's newest models refuse to be made to use a tool, so they are asked to.
+fn wish_for(choice: agent.ToolChoice) -> str {
+    match choice {
+        .Always => "Use at least one of the tools before you answer."
+        .Only { tool } => "Use the tool $tool before you answer."
+        _ => ""
     }
 }
 
 fn claude_body(r: agent.Request, host_fields: str) -> str {
-    let messages: Vec<str> = []
+    let messages: Vec<(str, Vec<str>)> = []
+    let looks: Vec<(str, bool)> = []
+    let cites = r.cites_files && r.answer.is_none()
     for m in r.messages {
         let blocks: Vec<str> = []
-        for p in m.parts { if claude_block(p) is .Some(b) { blocks.push(b.clone()) } }
+        for p in m.parts {
+            if p is .ToolCall { id, name, args } && name == agent.COMPUTER && has_original(m, id) { looks.push((id.clone(), args.contains("\"Look\""))); continue }
+            if claude_block(p, cites, looks) is .Some(b) { blocks.push(b.clone()) }
+        }
         let role = if m.role is .assistant { "assistant" } else { "user" }
-        if !blocks.is_empty() { messages.push("{\"role\":\"$role\",\"content\":[${std.text.join(blocks, ",")}]}") }
+        if !blocks.is_empty() { messages.push((role, blocks)) }
     }
+    let wish = if r.tools.is_empty() { "" } else { wish_for(r.tool_choice) }
+    let last = messages.len()
+    if !wish.is_empty() && last > 0 && messages[last - 1].0 == "user" { messages[last - 1].1.push("{\"type\":\"text\",\"text\":${quoted(wish)}}") }
+    let said: Vec<str> = []
+    for (role, blocks) in messages { said.push("{\"role\":\"$role\",\"content\":[${std.text.join(blocks, ",")}]}") }
     let tools: Vec<str> = []
     for t in r.tools {
-        tools.push("{\"name\":${quoted(t.name)},\"description\":${quoted(t.description)},\"input_schema\":${t.schema},\"eager_input_streaming\":true}")
+        tools.push(if is_computer(t) { COMPUTER_TOOLSET.clone() } else { "{\"name\":${quoted(t.name)},\"description\":${quoted(t.description)},\"input_schema\":${t.schema},\"eager_input_streaming\":true}" })
     }
+    if r.web_search { tools.push("{\"type\":\"web_search_20260318\",\"name\":\"web_search\"}") }
+    if r.run_code { tools.push("{\"type\":\"code_execution_20260521\",\"name\":\"code_execution\"}") }
+    let servers: Vec<str> = []
+    for t in r.remote {
+        if t is .Mcp { name, url, token, only, .. } {
+            servers.push("{\"type\":\"url\",\"name\":${quoted(name)},\"url\":${quoted(url)}${if token.is_empty() { "" } else { ",\"authorization_token\":${quoted(token)}" }}}")
+            let chosen: Vec<str> = []
+            for o in only { chosen.push("${quoted(o)}:{\"enabled\":true}") }
+            tools.push("{\"type\":\"mcp_toolset\",\"mcp_server_name\":${quoted(name)}${if chosen.is_empty() { "" } else { ",\"default_config\":{\"enabled\":false},\"configs\":{${std.text.join(chosen, ",")}}" }}}")
+        }
+    }
+    let server_list = if servers.is_empty() { "" } else { ",\"mcp_servers\":[${std.text.join(servers, ",")}]" }
     let system = if r.system.is_empty() { "" } else { ",\"system\":${quoted(r.system)}" }
     let tool_list = if tools.is_empty() { "" } else { ",\"tools\":[${std.text.join(tools, ",")}]" }
-    let choice = match r.tool_choice {
-        .Auto => ""
-        .Never => ",\"tool_choice\":{\"type\":\"none\"}"
-        .Always => ",\"tool_choice\":{\"type\":\"any\"}"
-        .Only { tool } => ",\"tool_choice\":{\"type\":\"tool\",\"name\":${quoted(tool)}}"
-    }
+    let choice = if r.tool_choice is .Never { ",\"tool_choice\":{\"type\":\"none\"}" } else { "" }
     let output: Vec<str> = []
     if r.effort is .Some(e) { output.push("\"effort\":\"${e.name()}\"") }
     if r.answer is .Some(schema) { output.push("\"format\":{\"type\":\"json_schema\",\"schema\":$schema}") }
     let output_config = if output.is_empty() { "" } else { ",\"output_config\":{${std.text.join(output, ",")}}" }
-    "{$host_fields,\"stream\":true,\"max_tokens\":${r.max_output_tokens},\"cache_control\":{\"type\":\"ephemeral\"},\"thinking\":{\"type\":\"adaptive\"${if r.show_thoughts { ",\"display\":\"summarized\"" } else { "" }},\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}$system$tool_list${if tools.is_empty() { "" } else { choice }}${sampling_fields(r)}$output_config,\"messages\":[${std.text.join(messages, ",")}]}"
+    "{$host_fields,\"stream\":true,\"max_tokens\":${r.max_output_tokens},\"cache_control\":{\"type\":\"ephemeral\"},\"thinking\":{\"type\":\"adaptive\"${if r.show_thoughts { ",\"display\":\"summarized\"" } else { "" }},\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}$system$tool_list$server_list${if tools.is_empty() { "" } else { choice }}${sampling_fields(r)}$output_config,\"messages\":[${std.text.join(said, ",")}]}"
 }
 
+/// Without what a [[agent.Computer]] can't do.
+const COMPUTER_TOOLSET: str = r#"{"type":"computer_toolset_20260801","configs":{"zoom":{"enabled":false},"cursor_position":{"enabled":false},"left_mouse_down":{"enabled":false},"left_mouse_up":{"enabled":false}}}"#
+
 /// One content block under construction. `start` is the block as it was announced.
-struct ClaudeBlock { index: u64, kind: str, start: std.json.Value, text: str = "", signature: str = "" }
+struct ClaudeBlock { index: u64, kind: str, start: std.json.Value, text: str = "", signature: str = "", cites: Vec<agent.Link> = [] }
 
 /// `thought` is what hasn't been passed on yet.
 struct ClaudeReply { blocks: Vec<ClaudeBlock> = [], thought: str = "", text_sent: bool = false, stop: str = "", explanation: str = "", usage: agent.Usage = agent.Usage {} }
@@ -143,6 +209,7 @@ fn ClaudeReply.add(mut a: ClaudeReply, event: std.json.Value) -> (Step, str) {
                     a.blocks[at].text.push(thought)
                     a.thought.push(if paragraph { "\n\n$thought" } else { thought })
                 }
+                "citations_delta" => a.blocks[at].cites.push(claude_citation(value_at(delta, "citation")))
                 "signature_delta" => a.blocks[at].signature = text_at(delta, "signature")
                 "input_json_delta" => a.blocks[at].text.push(text_at(delta, "partial_json"))
                 _ => {}
@@ -162,6 +229,51 @@ fn ClaudeReply.add(mut a: ClaudeReply, event: std.json.Value) -> (Step, str) {
     (.More, "")
 }
 
+fn claude_citation(c: std.json.Value) -> agent.Link {
+    let quote = text_at(c, "cited_text")
+    if !text_at(c, "url").is_empty() { return agent.Link { title: text_at(c, "title"), url: text_at(c, "url") } }
+    let file = if text_at(c, "document_title").is_empty() { text_at(c, "title") } else { text_at(c, "document_title") }
+    agent.Link { title: file.clone(), file, page: number_at(c, "start_page_number"), quote }
+}
+
+fn place_in(input: std.json.Value, key: str) -> agent.Point {
+    let xy: Vec<i64> = []
+    for n in list_at(input, key) { xy.push(n.as_i64() ?? (n.as_f64() ?? 0.0).to_i64()) }
+    if xy.len() < 2 { agent.Point { x: 0, y: 0 } } else { agent.Point { x: xy[0], y: xy[1] } }
+}
+
+const PIXELS_OF_A_NOTCH: i64 = 100
+
+fn claude_action(name: str, input: std.json.Value) -> agent.Action {
+    let text = text_at(input, "text")
+    let keys: Vec<str> = if text.is_empty() { [] } else { text.split("+") }
+    let at = place_in(input, "coordinate")
+    let ms = (if input.get_view("duration") is .Some(d) { d.as_f64() ?? 1.0 } else { 1.0 }) * 1000.0
+    match name {
+        "left_click" => .Click { at, holding: keys }
+        "right_click" => .Click { at, button: "right", holding: keys }
+        "middle_click" => .Click { at, button: "middle", holding: keys }
+        "double_click" => .Click { at, times: 2, holding: keys }
+        "triple_click" => .Click { at, times: 3, holding: keys }
+        "mouse_move" => .Point { at }
+        "left_click_drag" => .Drag { path: [place_in(input, "start_coordinate"), at] }
+        "type" => .Write { text }
+        "key" => .Press { keys }
+        "hold_key" => .Press { keys, hold_ms: ms.to_u64() }
+        "wait" => .Wait { ms: ms.to_u64() }
+        "scroll" => {
+            let far = std.num.max(whole_at(input, "scroll_amount"), 1) * PIXELS_OF_A_NOTCH
+            match text_at(input, "scroll_direction") {
+                "up" => .Scroll { at, right: 0, down: 0 - far }
+                "left" => .Scroll { at, right: 0 - far, down: 0 }
+                "right" => .Scroll { at, right: far, down: 0 }
+                _ => .Scroll { at, right: 0, down: far }
+            }
+        }
+        _ => .Look
+    }
+}
+
 fn claude_error(e: std.json.Value) -> agent.ModelError {
     match text_at(e, "type") {
         "overloaded_error" | "api_error" => .Overloaded
@@ -173,12 +285,50 @@ fn claude_error(e: std.json.Value) -> agent.ModelError {
     }
 }
 
-fn claude_part(b: ClaudeBlock) -> agent.Part {
+/// A block's input: what came in pieces, or else what it was announced with.
+fn ClaudeBlock.input(b: ClaudeBlock) -> std.json.Value {
+    if b.text.is_empty() { return value_at(b.start, "input") }
+    std.json.Value.parse(b.text) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+fn claude_opaque(json: str) -> agent.Part { .Opaque { provider: CLAUDE.clone(), json: json.clone() } }
+
+/// The block as it goes back to Claude, if the conversation has to keep it in its own form.
+fn ClaudeBlock.original(b: ClaudeBlock) -> Option<str> {
     match b.kind {
-        "text" => .Text { text: b.text.clone() }
-        "tool_use" => .ToolCall { id: text_at(b.start, "id"), name: text_at(b.start, "name"), args: if b.text.is_empty() { "{}" } else { b.text.clone() } }
-        "thinking" => .Opaque { provider: CLAUDE.clone(), json: "{\"type\":\"thinking\",\"thinking\":${quoted(b.text)},\"signature\":${quoted(b.signature)}}" }
-        _ => .Opaque { provider: CLAUDE.clone(), json: b.start.encode() }
+        "text" => .None
+        "thinking" => .Some("{\"type\":\"thinking\",\"thinking\":${quoted(b.text)},\"signature\":${quoted(b.signature)}}")
+        "tool_use" => if text_at(b.start, "toolset_name").is_empty() { .None } else { .Some("$TOOLSET_CALL,\"id\":${quoted(text_at(b.start, "id"))},\"name\":${quoted(text_at(b.start, "name"))},\"input\":${b.input_text()}}") }
+        "server_tool_use" => .Some("{\"type\":\"server_tool_use\",\"id\":${quoted(text_at(b.start, "id"))},\"name\":${quoted(text_at(b.start, "name"))},\"input\":${b.input_text()}}")
+        "mcp_tool_use" => .Some("{\"type\":\"mcp_tool_use\",\"id\":${quoted(text_at(b.start, "id"))},\"name\":${quoted(text_at(b.start, "name"))},\"server_name\":${quoted(text_at(b.start, "server_name"))},\"input\":${b.input_text()}}")
+        _ => .Some(b.start.encode())
+    }
+}
+
+fn ClaudeBlock.input_text(b: ClaudeBlock) -> str {
+    let v = b.input()
+    if v.is_object() { v.encode() } else { "{}" }
+}
+
+/// What a tool that Claude's side ran came to: the call, with the result among the later blocks.
+fn used_by_claude(b: ClaudeBlock, all: Vec<ClaudeBlock>) -> Option<agent.Part> {
+    let id = text_at(b.start, "id")
+    let result = std.json.Value.Null
+    for r in all { if text_at(r.start, "tool_use_id") == id { result = r.start.clone() } }
+    let content = value_at(result, "content")
+    if b.kind == "mcp_tool_use" {
+        let texts: Vec<str> = []
+        for c in list_at(result, "content") { texts.push(text_at(c, "text")) }
+        return .Some(.Used { name: agent.remote_name(text_at(b.start, "server_name"), text_at(b.start, "name")), args: b.input_text(), output: std.text.join(texts, "\n"), failed: is_true(result, "is_error") })
+    }
+    let input = b.input()
+    let printed = "${text_at(content, "stdout")}${text_at(content, "stderr")}"
+    let failed = number_at(content, "return_code") != 0 || !text_at(content, "error_code").is_empty()
+    match text_at(b.start, "name") {
+        "code_execution" => .Some(.Code { language: "python", code: text_at(input, "code"), output: printed, failed })
+        "bash_code_execution" => .Some(.Code { language: "bash", code: text_at(input, "command"), output: printed, failed })
+        "text_editor_code_execution" => .Some(.Code { language: "text", code: "${text_at(input, "command")} ${text_at(input, "path")}\n${text_at(input, "file_text")}", output: printed, failed })
+        _ => .None
     }
 }
 
@@ -189,13 +339,33 @@ fn ClaudeReply.finish(a: ClaudeReply) -> agent.Reply fails { agent.ModelError } 
         "max_tokens" => .MaxTokens
         "model_context_window_exceeded" => fail .ContextTooLong
         "schema_enforcement_failed" => fail .Overloaded
+        "pause_turn" => .Paused
         "refusal" => fail .Refused { why: if a.explanation.is_empty() { "Claude's safety check stopped the reply" } else { a.explanation.clone() } }
         _ => .EndTurn
     }
     let parts: Vec<agent.Part> = []
+    let links: Vec<agent.Link> = []
+    let marks: Vec<agent.Mark> = []
+    let written: u64 = 0
     for b in a.blocks {
-        parts.push(claude_part(b))
-        if b.kind == "thinking" && !b.text.is_empty() { parts.push(.Thought { text: b.text.clone() }) }
+        if b.original() is .Some(json) { parts.push(claude_opaque(json)) }
+        match b.kind {
+            "text" => {
+                parts.push(.Text { text: b.text.clone() })
+                written += b.text.len()
+                for c in b.cites { note_link(mut links, mut marks, c, written) }
+            }
+            "tool_use" => {
+                let (id, name) = (text_at(b.start, "id"), text_at(b.start, "name"))
+                parts.push(if text_at(b.start, "toolset_name").is_empty() { .ToolCall { id, name, args: if b.text.is_empty() { "{}" } else { b.text.clone() } } } else { .ToolCall { id, name: agent.COMPUTER, args: std.json.encode(agent.ComputerUse { actions: [claude_action(name, b.input())] }) } })
+            }
+            "thinking" => if !b.text.is_empty() { parts.push(.Thought { text: b.text.clone() }) }
+            "server_tool_use" | "mcp_tool_use" => if used_by_claude(b, a.blocks) is .Some(p) { parts.push(p.clone()) }
+            _ => {}
+        }
+    }
+    if !links.is_empty() { parts.push(.Sources { links, marks, suggestions: "" }) } else {
+        for b in a.blocks { if b.kind == "server_tool_use" && text_at(b.start, "name") == "web_search" { parts.push(uncited_search(text_at(b.input(), "query"))) } }
     }
     agent.Reply { parts, stop, usage: a.usage }
 }

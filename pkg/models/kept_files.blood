@@ -1,0 +1,156 @@
+namespace agent.models
+
+/// Files that are kept at the model's provider, so that a long conversation doesn't send them again with
+/// every request.
+pub shareable service KeptFiles {
+    /// Sends a file, and returns what to put into the `data` of [[agent.Part]]'s `File` in place of its content.
+    fn keep(name: str, media_type: str, content: Vec<u8>) -> str fails { agent.ModelError }
+    /// For how many milliseconds the provider keeps it. `None` is until it's removed.
+    fn keeps_ms() -> Option<u64>
+    /// Deletes a file there. One that is gone already is fine.
+    fn remove(data: str) fails { agent.ModelError }
+}
+
+/// Files at OpenAI, or in Azure or Foundry in the same format. `api_url` is plain HTTP to a local proxy
+/// for `https://api.openai.com/v1`. They are deleted after `keep_hours`, between 1 and 720.
+pub layer KeptFiles.OpenAi(api_url: str, keep_hours: u64): KeptFiles needs { Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    fn keep(name: str, media_type: str, content: Vec<u8>) -> str fails { agent.ModelError } {
+        let fields: Vec<(str, str)> = [("purpose", "user_data"), ("expires_after[anchor]", "created_at"), ("expires_after[seconds]", std.text.show(hours_kept(keep_hours) * 3600))]
+        "$OPENAI:${send_file("$api_url/files", [], fields, name, media_type, content)?}"
+    }
+    fn keeps_ms() -> Option<u64> { .Some(hours_kept(keep_hours) * 3600000) }
+    fn remove(data: str) fails { agent.ModelError } { remove_file(OPENAI, "$api_url/files", [], data)? }
+}
+
+fn hours_kept(wanted: u64) -> u64 { std.num.clamp(wanted, 1, 720) }
+
+/// Files at Anthropic, which keeps them until they are removed. `api_url` is plain HTTP to a local proxy
+/// that adds the key, for `https://api.anthropic.com/v1`.
+pub layer KeptFiles.Claude(api_url: str): KeptFiles needs { Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    fn keep(name: str, media_type: str, content: Vec<u8>) -> str fails { agent.ModelError } { "$CLAUDE:${send_file("$api_url/files", [("anthropic-version", "2026-10-21")], [], name, media_type, content)?}" }
+    fn keeps_ms() -> Option<u64> { .None }
+    fn remove(data: str) fails { agent.ModelError } { remove_file(CLAUDE, "$api_url/files", [("anthropic-version", "2026-10-21")], data)? }
+}
+
+/// One request that isn't a stream, answered with JSON.
+fn ask_json(method: http.Method, url: str, headers: Vec<(str, str)>, content_type: str, body: Vec<u8>) -> std.json.Value
+    needs { Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { agent.ModelError }
+{
+    let token = Credentials.bearer() catch { CredentialsError { why } => fail .Transport { why } }
+    let request = try {
+        let r = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout { headers_ms: LONGEST_SILENCE_MS, idle_ms: LONGEST_SILENCE_MS, total_ms: LONGEST_REPLY_MS })
+        if token is .Some(t) { r = r.with_bearer(t)? }
+        for (name, value) in headers { r = r.with_header(name, value)? }
+        if content_type.is_empty() { r } else { r.with_bytes_body(body.clone()).with_header("Content-Type", content_type)? }
+    } catch { _ => fail .Auth }
+    let answer = provide { http.TlsNone } {
+        try {
+            let s = http.HttpStream.open(request, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+            defer http.HttpStream.close(move s)
+            let text = s.read_all_text()?
+            (s.is_ok(), s.status(), s.header("Retry-After"), text)
+        } catch { error => fail .Transport { why: std.text.show(error) } }
+    }
+    if !answer.0 { fail error_for(answer.1, answer.2, answer.3) }
+    std.json.Value.parse(answer.3) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+/// A form with a file in it. The boundary can't be in the file, since it's made from all of it.
+fn form_with_file(boundary: str, fields: Vec<(str, str)>, name: str, media_type: str, content: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for (key, value) in fields { out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"$key\"\r\n\r\n$value\r\n") }
+    let plain = name.replace("\"", "'").replace("\r", " ").replace("\n", " ")
+    out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$plain\"\r\nContent-Type: $media_type\r\n\r\n")
+    out.push_bytes(content)
+    out.push_str("\r\n--$boundary--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn send_file(url: str, headers: Vec<(str, str)>, fields: Vec<(str, str)>, name: str, media_type: str, content: Vec<u8>) -> str
+    needs { Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { agent.ModelError }
+{
+    let boundary = "file-${std.enc.hex_str(std.hash.blake3(content))}"
+    let answer = ask_json(.Post, url, headers, "multipart/form-data; boundary=$boundary", form_with_file(boundary, fields, name, media_type, content))?
+    let id = text_at(answer, "id")
+    if id.is_empty() { fail .Transport { why: "the provider took the file but didn't say where it is" } }
+    id
+}
+
+fn remove_file(provider: str, url: str, headers: Vec<(str, str)>, data: str) needs { Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { agent.ModelError } {
+    let id = match place_of(data) {
+        .AtProvider { provider: theirs, id } => if theirs == provider { id.clone() } else { fail .BadRequest { why: "that file isn't kept there" } }
+        _ => fail .BadRequest { why: "that file isn't kept there" }
+    }
+    let path = "$url/"
+    std.url.encode_component(mut path, id)
+    let _ = ask_json(.Delete, path, headers, "", []) catch { agent.ModelError.UnknownModel => std.json.Value.Null, e => fail e }
+}
+
+/// `until` is when it's sent again, in milliseconds.
+struct Sent { hash: str, data: str, until: Option<u64> }
+
+/// Keeps every file of more than `above_bytes` at the provider the first time it's sent, and refers to it
+/// after that. A file that can't be kept there, or isn't there any more, is sent as it is. The program has to
+/// remove the files at a provider that keeps them for ever.
+pub layer agent.Model.KeepingFiles(above_bytes: u64): agent.Model needs { agent.Model, KeptFiles, std.sys.Clock } {
+    let sent: std.sync.Shared<std.sync.Mutex<Vec<Sent>>> = std.sync.Shared.new_mutex([])
+
+    fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
+        let asked = request.clone()
+        let now = std.sys.Clock.now() / 1000000
+        let used: Vec<str> = []
+        std.sync.Shared.with_mutex(sent, { mut s => s.retain({ k => k.until is .None || (k.until ?? 0) > now }) })
+        for m in mut asked.messages {
+            for i in 0..m.parts.len() {
+                let .File { id, name, media_type, data } = m.parts[i] else { continue }
+                if data.len() / 4 * 3 <= above_bytes || !(place_of(data) is .Here) || !(is_picture(media_type) || media_type == "application/pdf") { continue }
+                let hash = std.enc.hex_str(std.hash.blake3(std.bytes.of_str(data)))
+                let known = std.sync.Shared.with_mutex(sent, { s => if s.find_index({ k => k.hash == hash }) is .Some(at) { s[at].data.clone() } else { "" } })
+                if known.is_empty() {
+                    let content: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)
+                    let .Some(bytes) = content else { continue }
+                    let kept: Option<str> = try KeptFiles.keep(name, media_type, bytes)
+                    let .Some(there) = kept else { continue }
+                    known = there
+                    // Sent again well before the provider deletes it.
+                    let until: Option<u64> = if KeptFiles.keeps_ms() is .Some(ms) { .Some(now + ms / 10 * 9) } else { .None }
+                    std.sync.Shared.with_mutex(sent, { mut s => s.push(Sent { hash: hash.clone(), data: known.clone(), until }) })
+                }
+                used.push(known.clone())
+                m.parts[i] = .File { id: id.clone(), name: name.clone(), media_type: media_type.clone(), data: known }
+            }
+        }
+        let first = try agent.Model.reply(asked)
+        match first {
+            .Ok(reply) => reply.clone()
+            .Err(e) => {
+                // One of the files may have been deleted there.
+                if used.is_empty() || e.text_sent || !(e.error is .BadRequest { .. } | .UnknownModel) { fail agent.ModelFailure { error: e.error.clone(), text_sent: e.text_sent } }
+                std.sync.Shared.with_mutex(sent, { mut s => s.retain({ k => !used.contains(k.data) }) })
+                agent.Model.reply(request)?
+            }
+        }
+    }
+}
+
+// ---- Collections of documents for file search
+
+/// Collections of documents at OpenAI that a model can search in. See [[agent.RemoteTool]].
+pub shareable service FileStores {
+    fn create(name: str) -> str fails { agent.ModelError }
+    /// Adds a file from [[KeptFiles.OpenAi]]. It can be found once [[FileStores.is_ready]] says so.
+    fn add(store: str, data: str) fails { agent.ModelError }
+    fn is_ready(store: str) -> bool fails { agent.ModelError }
+    fn remove(store: str) fails { agent.ModelError }
+}
+
+pub layer FileStores.OpenAi(api_url: str): FileStores needs { Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    fn create(name: str) -> str fails { agent.ModelError } { text_at(ask_json(.Post, "$api_url/vector_stores", [], "application/json", std.bytes.of_str("{\"name\":${quoted(name)}}"))?, "id") }
+    fn add(store: str, data: str) fails { agent.ModelError } {
+        let .AtProvider { provider, id } = place_of(data) else { fail .BadRequest { why: "keep the file at OpenAI first" } }
+        if provider != OPENAI { fail .BadRequest { why: "keep the file at OpenAI first" } }
+        let _ = ask_json(.Post, "$api_url/vector_stores/$store/files", [], "application/json", std.bytes.of_str("{\"file_id\":${quoted(id)}}"))?
+    }
+    fn is_ready(store: str) -> bool fails { agent.ModelError } { text_at(ask_json(.Get, "$api_url/vector_stores/$store", [], "", [])?, "status") == "completed" }
+    fn remove(store: str) fails { agent.ModelError } { let _ = ask_json(.Delete, "$api_url/vector_stores/$store", [], "", [])? }
+}

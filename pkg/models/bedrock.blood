@@ -1,0 +1,242 @@
+namespace agent.models
+
+const BEDROCK: str = "bedrock"
+
+/// Any model on Amazon Bedrock, in its Converse format. `url` is plain HTTP to a local proxy that handles
+/// TLS for `https://bedrock-runtime.REGION.amazonaws.com`. The model's name is its ID there, or that of an
+/// inference profile, such as `eu.anthropic.claude-sonnet-5-6`.
+///
+/// Effort is passed on to Claude and to OpenAI's open models. Other models think as they do by default.
+pub layer agent.Model.Bedrock(url: str, aws_region: str): agent.Model
+    needs { agent.Events, AwsKeys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+{
+    let outdated: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+
+    fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
+        if beyond(request, false, false, []) is .Some(error) { fail failure(error, false) }
+        let known = std.sync.Shared.with_mutex(outdated, { o => o.clone() })
+        let first = try ask_bedrock(url, aws_region, without_reasoning(request, { json => known.contains(json) }))
+        match first {
+            .Ok(reply) => reply.clone()
+            .Err(e) => {
+                if !(e.error is .BadRequest { why } && !e.text_sent && is_about_reasoning(why)) { fail agent.ModelFailure { error: e.error.clone(), text_sent: e.text_sent } }
+                // The agent's instructions or tools have changed since the model thought that.
+                std.sync.Shared.with_mutex(outdated, { mut o => for m in request.messages { for p in m.parts { if p is .Opaque { provider, json } && provider == BEDROCK { o.push(json.clone()) } } } })
+                ask_bedrock(url, aws_region, without_reasoning(request, { _ => true }))?
+            }
+        }
+    }
+}
+
+fn is_about_reasoning(why: str) -> bool { why.contains("thinking") || why.contains("reasoning") || why.contains("signature") }
+
+fn without_reasoning(r: agent.Request, is_outdated: (str) -> bool) -> agent.Request {
+    let out = r.clone()
+    for i in 0..r.messages.len() {
+        out.messages[i].parts.clear()
+        for p in r.messages[i].parts { if !(p is .Opaque { provider, json } && provider == BEDROCK && is_outdated(json)) { out.messages[i].parts.push(p.clone()) } }
+    }
+    out
+}
+
+fn ask_bedrock(url: str, aws_region: str, request: agent.Request) -> agent.Reply
+    needs { agent.Events, AwsKeys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { agent.ModelFailure }
+{
+    let so_far = BedrockReply {}
+    let outcome: Result<agent.Reply, agent.ModelError> = try {
+        let key = AwsKeys.key() catch { CredentialsError { why } => fail agent.ModelError.Transport { why } }
+        let path = "/model/"
+        std.url.encode_component(mut path, request.model)
+        path.push("/converse-stream")
+        let body = bedrock_body(request)
+        let post = signed_post(url, path, aws_headers(key, aws_region, "bedrock", "bedrock-runtime.$aws_region.amazonaws.com", path, body, (std.sys.Clock.now() / 1000000000).to_i64()), body)?
+        stream_frames(post, { kind, event =>
+            let (step, text) = so_far.add(kind, event)
+            show_thought(request.step, mut so_far.thought)
+            if !text.is_empty() { agent.Events.emit(request.step, .TextDelta { text }) }
+            step
+        })?
+        so_far.finish()?
+    }
+    match outcome { .Ok(reply) => reply.clone(), .Err(error) => fail failure(error, so_far.text_sent) }
+}
+
+fn signed_post(url: str, path: str, headers: Vec<(str, str)>, body: str) -> http.ClientRequest fails { agent.ModelError } {
+    try {
+        let request = http.ClientRequest.post("$url$path")
+        for (name, value) in headers { request = request.with_header(name, value)? }
+        request.with_json_body(body).with_timeout(http.ClientTimeout { headers_ms: LONGEST_SILENCE_MS, idle_ms: LONGEST_SILENCE_MS, total_ms: LONGEST_REPLY_MS })
+    } catch { _ => fail .Auth }
+}
+
+/// Bedrock wants plain names for documents, and different ones.
+fn document_name(name: str, number: u64) -> str {
+    let out = ""
+    for c in name.chars() {
+        let allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+        std.text.push_char(mut out, std.text.Char(if allowed { c } else { ' ' }))
+    }
+    let words: Vec<str> = []
+    for w in out.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    let plain = std.text.join(words, " ")
+    if plain.is_empty() { plain = "file" }
+    "${plain[0..std.num.min(plain.len(), LONGEST_DOCUMENT_NAME)].trim()} $number"
+}
+
+const LONGEST_DOCUMENT_NAME: u64 = 180
+
+fn bedrock_file(name: str, media_type: str, data: str, number: u64) -> str {
+    if text_file(name, media_type, data) is .Some(text) { return "{\"text\":${quoted(text)}}" }
+    if is_sound(media_type) { return "{\"text\":${quoted(unheard(name))}}" }
+    let source = match place_of(data) {
+        .Here => "{\"bytes\":\"$data\"}"
+        .AtProvider { provider, id } => if provider == "s3" { "{\"s3Location\":{\"uri\":${quoted("s3:$id")}}}" } else { return "{\"text\":${quoted(out_of_reach(name))}}" }
+        .Address { .. } => return "{\"text\":${quoted(out_of_reach(name))}}"
+    }
+    if is_picture(media_type) { "{\"image\":{\"format\":${quoted(media_type[6..media_type.len()])},\"source\":$source}}" } else { "{\"document\":{\"format\":\"pdf\",\"name\":${quoted(document_name(name, number))},\"source\":$source}}" }
+}
+
+/// Without any tools in the request, Bedrock refuses earlier calls and results, so they are `told` instead.
+fn bedrock_block(p: agent.Part, told: bool, number: u64) -> Option<str> {
+    match p {
+        .Text { text } => if text.trim().is_empty() { .None } else { .Some("{\"text\":${quoted(text)}}") }
+        .ToolCall { id, name, args } => .Some(if told { "{\"text\":${quoted("[Used $name with $args]")}}" } else { "{\"toolUse\":{\"toolUseId\":${quoted(claude_id(id))},\"name\":${quoted(name)},\"input\":${claude_input(args)}}}" })
+        .ToolResult { id, content, is_error, .. } => {
+            if told { return .Some("{\"text\":${quoted("[It answered: ${result_text(content)}]")}}") }
+            let shown = if agent.picture_in(content) is .Some((kind, data)) { "{\"image\":{\"format\":${quoted(kind[6..kind.len()])},\"source\":{\"bytes\":\"$data\"}}}" } else { "{\"text\":${quoted(if content.is_empty() { "(nothing)" } else { content.clone() })}}" }
+            .Some("{\"toolResult\":{\"toolUseId\":${quoted(claude_id(id))},\"content\":[$shown],\"status\":\"${if is_error { "error" } else { "success" }}\"}}")
+        }
+        .Opaque { provider, json } => if provider == BEDROCK { .Some(json.clone()) } else { .None }
+        .File { name, media_type, data, .. } => .Some(bedrock_file(name, media_type, data, number))
+        .Sources { .. } | .Thought { .. } | .Code { .. } | .Used { .. } => .None
+    }
+}
+
+/// Bedrock wants the user and the assistant to take turns, so messages of the same side become one.
+fn bedrock_messages(r: agent.Request, wish: str) -> str {
+    let all: Vec<(str, Vec<str>)> = []
+    let number: u64 = 0
+    for m in r.messages {
+        let role = if m.role is .assistant { "assistant" } else { "user" }
+        for p in m.parts {
+            if p is .File { .. } { number += 1 }
+            let .Some(block) = bedrock_block(p, r.tools.is_empty(), number) else { continue }
+            let last = all.len()
+            if last > 0 && all[last - 1].0 == role { all[last - 1].1.push(block.clone()) } else { all.push((role.clone(), [block.clone()])) }
+        }
+    }
+    let messages: Vec<str> = []
+    for i in 0..all.len() {
+        let blocks = all[i].1.clone()
+        // Bedrock refuses a document without any text beside it.
+        if blocks.any({ b => b.starts_with("{\"document\"") }) && !blocks.any({ b => b.starts_with("{\"text\"") }) { blocks.push("{\"text\":\"(No text came with this.)\"}") }
+        if i + 1 == all.len() && !wish.is_empty() && all[i].0 == "user" { blocks.push("{\"text\":${quoted(wish)}}") }
+        if i + 1 == all.len() && can_cache(r.model) { blocks.push(CACHE_POINT.clone()) }
+        messages.push("{\"role\":\"${all[i].0}\",\"content\":[${std.text.join(blocks, ",")}]}")
+    }
+    std.text.join(messages, ",")
+}
+
+/// Up to here, the request can be read from the cache next time.
+const CACHE_POINT: str = r#"{"cachePoint":{"type":"default"}}"#
+
+fn is_claude(model: str) -> bool { model.contains("anthropic.claude") }
+
+fn can_cache(model: str) -> bool { is_claude(model) }
+
+fn bedrock_body(asked: agent.Request) -> str {
+    let r = asked.clone()
+    // There is no way to offer tools and forbid them.
+    if r.tool_choice is .Never { r.tools.clear() }
+    let wish = if is_claude(r.model) && !r.tools.is_empty() { wish_for(r.tool_choice) } else { "" }
+    let tools: Vec<str> = []
+    for t in r.tools { tools.push("{\"toolSpec\":{\"name\":${quoted(t.name)}${if t.description.trim().is_empty() { "" } else { ",\"description\":${quoted(t.description)}" }},\"inputSchema\":{\"json\":${t.schema}}}}") }
+    let choice = if !wish.is_empty() { "" } else { match r.tool_choice {
+        .Auto | .Never => ""
+        .Always => ",\"toolChoice\":{\"any\":{}}"
+        .Only { tool } => ",\"toolChoice\":{\"tool\":{\"name\":${quoted(tool)}}}"
+    } }
+    let tool_list = if tools.is_empty() { "" } else { ",\"toolConfig\":{\"tools\":[${std.text.join(tools, ",")}]$choice}" }
+    let system = if r.system.is_empty() { "" } else { ",\"system\":[{\"text\":${quoted(r.system)}}${if can_cache(r.model) { ",$CACHE_POINT" } else { "" }}]" }
+    let more: Vec<str> = []
+    if is_claude(r.model) {
+        more.push("\"thinking\":{\"type\":\"adaptive\"${if r.show_thoughts { ",\"display\":\"summarized\"" } else { "" }}}")
+        if r.effort is .Some(e) { more.push("\"output_config\":{\"effort\":\"${e.name()}\"}") }
+    } else if r.model.contains("openai.") && r.effort is .Some(e) { more.push("\"reasoning_effort\":\"${e.name()}\"") }
+    let extra = if more.is_empty() { "" } else { ",\"additionalModelRequestFields\":{${std.text.join(more, ",")}}" }
+    let format = if r.answer is .Some(schema) { ",\"outputConfig\":{\"textFormat\":{\"type\":\"json_schema\",\"structure\":{\"jsonSchema\":{\"name\":\"answer\",\"schema\":${quoted(schema)}}}}}" } else { "" }
+    "{\"messages\":[${bedrock_messages(r, wish)}]$system,\"inferenceConfig\":{\"maxTokens\":${r.max_output_tokens}${sampling_fields(r, "topP")}}$tool_list$extra$format}"
+}
+
+/// One block under construction. A block is what its first piece says it is.
+struct BedrockBlock { index: u64, id: str = "", tool: str = "", text: str = "", thought: str = "", signature: str = "", hidden: str = "" }
+
+/// `thought` is what hasn't been passed on yet.
+struct BedrockReply { blocks: Vec<BedrockBlock> = [], thought: str = "", text_sent: bool = false, stop: str = "", usage: agent.Usage = agent.Usage {} }
+
+fn BedrockReply.block(mut a: BedrockReply, event: std.json.Value) -> u64 {
+    let index = number_at(event, "contentBlockIndex")
+    let at = a.blocks.find_index({ b => b.index == index }) ?? a.blocks.len()
+    if at == a.blocks.len() { a.blocks.push(BedrockBlock { index }) }
+    at
+}
+
+/// Takes in one event. Returns what to do next and the text it added to the answer.
+fn BedrockReply.add(mut a: BedrockReply, kind: str, event: std.json.Value) -> (Step, str) {
+    match kind {
+        "contentBlockStart" => {
+            let at = a.block(event)
+            let call = value_at(value_at(event, "start"), "toolUse")
+            a.blocks[at].id = text_at(call, "toolUseId")
+            a.blocks[at].tool = text_at(call, "name")
+        }
+        "contentBlockDelta" => {
+            let at = a.block(event)
+            let delta = value_at(event, "delta")
+            let text = text_at(delta, "text")
+            a.blocks[at].text.push(text)
+            a.blocks[at].text.push(text_at(value_at(delta, "toolUse"), "input"))
+            let reasoning = value_at(delta, "reasoningContent")
+            let thought = text_at(reasoning, "text")
+            if !thought.is_empty() && a.blocks[at].thought.is_empty() && a.blocks.any({ b => !b.thought.is_empty() }) { a.thought.push("\n\n") }
+            a.blocks[at].thought.push(thought)
+            a.thought.push(thought)
+            a.blocks[at].signature.push(text_at(reasoning, "signature"))
+            a.blocks[at].hidden.push(text_at(reasoning, "redactedContent"))
+            if !text.is_empty() { a.text_sent = true }
+            return (.More, text)
+        }
+        "messageStop" => a.stop = text_at(event, "stopReason")
+        "metadata" => {
+            let u = value_at(event, "usage")
+            let cached = number_at(u, "cacheReadInputTokens")
+            a.usage = agent.Usage { input_tokens: number_at(u, "inputTokens") + number_at(u, "cacheWriteInputTokens") + cached, output_tokens: number_at(u, "outputTokens"), cached_input_tokens: cached }
+            return (.Done, "")
+        }
+        _ => {}
+    }
+    (.More, "")
+}
+
+fn BedrockReply.finish(a: BedrockReply) -> agent.Reply fails { agent.ModelError } {
+    let stop: agent.Stop = match a.stop {
+        "" => fail .Transport { why: "the stream ended early" }
+        "tool_use" => .ToolUse
+        "max_tokens" => .MaxTokens
+        "model_context_window_exceeded" => fail .ContextTooLong
+        "guardrail_intervened" | "content_filtered" => fail .Refused { why: "Amazon's content filter stopped the reply" }
+        "refusal" => fail .Refused { why: "the model's safety check stopped the reply" }
+        reason => if reason.starts_with("malformed_") { fail .Overloaded } else { .EndTurn }
+    }
+    let parts: Vec<agent.Part> = []
+    for b in a.blocks {
+        if !b.hidden.is_empty() { parts.push(.Opaque { provider: BEDROCK.clone(), json: "{\"reasoningContent\":{\"redactedContent\":${quoted(b.hidden)}}}" }) }
+        if !b.thought.is_empty() || !b.signature.is_empty() {
+            let signature = if b.signature.is_empty() { "" } else { ",\"signature\":${quoted(b.signature)}" }
+            parts.push(.Opaque { provider: BEDROCK.clone(), json: "{\"reasoningContent\":{\"reasoningText\":{\"text\":${quoted(b.thought)}$signature}}}" })
+            if !b.thought.is_empty() { parts.push(.Thought { text: b.thought.clone() }) }
+        }
+        if !b.tool.is_empty() { parts.push(.ToolCall { id: b.id.clone(), name: b.tool.clone(), args: if b.text.is_empty() { "{}" } else { b.text.clone() } }) } else if !b.text.is_empty() { parts.push(.Text { text: b.text.clone() }) }
+    }
+    agent.Reply { parts, stop, usage: a.usage }
+}

@@ -32,9 +32,19 @@ fn push_field(mut form: str, name: str, value: str) {
 }
 
 fn trade(app: EntraApp) -> EntraToken needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { CredentialsError } {
-    try {
+    let identity = try {
         let ask = http.ClientRequest.get("${app.identity_url}?audience=api%3A%2F%2FAzureADTokenExchange").with_header("Metadata-Flavor", "Google")?
-        let identity = fetch_text(ask, "the metadata server")?
+        fetch_text(ask, "the metadata server")?
+    } catch {
+        CredentialsError { why } => fail CredentialsError { why }
+        _ => fail CredentialsError { why: "the metadata server's answer was not a token" }
+    }
+    trade_for(app, identity)?
+}
+
+/// Trades a token of an identity that the Entra app trusts for one of its own.
+fn trade_for(app: EntraApp, identity: str) -> EntraToken needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { CredentialsError } {
+    try {
         let form = "grant_type=client_credentials&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer"
         push_field(mut form, "client_id", app.client)
         push_field(mut form, "scope", app.scope)
@@ -44,5 +54,60 @@ fn trade(app: EntraApp) -> EntraToken needs { std.sys.Net, std.sys.Poll, std.sys
     } catch {
         CredentialsError { why } => fail CredentialsError { why }
         _ => fail CredentialsError { why: "Microsoft Entra's answer was not a token" }
+    }
+}
+
+/// How a program that runs in Azure proves who it is, from the variables that Azure sets for it: `endpoint` and
+/// `header` are `IDENTITY_ENDPOINT` and `IDENTITY_HEADER`, or `MSI_ENDPOINT` and `MSI_SECRET` with `is_older`.
+/// With `token_file`, the program is trusted by `app` for a token that is kept in that file. With none of
+/// them, it asks the machine it runs on. `client` picks one of several identities.
+pub struct AzureIdentity { endpoint: str = "", header: str = "", is_older: bool = false, token_file: str = "", app: EntraApp = EntraApp { login_url: "", tenant: "", client: "" }, client: str = "", resource: str = "https://ai.azure.com", machine_url: str = "http://169.254.169.254/metadata/identity/oauth2/token" }
+
+/// Services differ in whether the times are numbers or text, and in which of them they give.
+struct AzureToken { token: str, until_ms: u64 }
+
+fn number_of(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    if found.as_u64() is .Some(n) { return .Some(n) }
+    let n: Option<u64> = try std.num.parse_u64(found.as_str() ?? "")
+    n
+}
+
+fn AzureIdentity.ask(who: AzureIdentity) -> AzureToken needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, http.HostLookup } fails { CredentialsError } {
+    let now = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    if !who.token_file.is_empty() {
+        let identity = std.sys.Fs.read_text(who.token_file) catch { _ => fail CredentialsError { why: "the identity's token in ${who.token_file} can't be read" } }
+        let fresh = trade_for(who.app, identity)?
+        return AzureToken { token: fresh.access_token.clone(), until_ms: now + fresh.expires_in * 1000 }
+    }
+    let version = if who.endpoint.is_empty() { "2018-02-01" } else if who.is_older { "2017-09-01" } else { "2019-08-01" }
+    let url = "${if who.endpoint.is_empty() { who.machine_url } else { who.endpoint }}?api-version=$version"
+    push_field(mut url, "resource", who.resource)
+    if !who.client.is_empty() { push_field(mut url, if who.is_older { "clientid" } else { "client_id" }, who.client) }
+    let answer = try {
+        let request = http.ClientRequest.get(url)
+        if who.endpoint.is_empty() { request = request.with_header("Metadata", "true")? } else { request = request.with_header(if who.is_older { "secret" } else { "X-IDENTITY-HEADER" }, who.header)? }
+        std.json.Value.parse(fetch_text(request, "Azure's identity service")?)?
+    } catch {
+        CredentialsError { why } => fail CredentialsError { why }
+        _ => fail CredentialsError { why: "the answer of Azure's identity service was not a token" }
+    }
+    let token = if answer.get_view("access_token") is .Some(t) { t.as_str() ?? "" } else { "" }
+    if token.is_empty() { fail CredentialsError { why: "the answer of Azure's identity service was not a token" } }
+    AzureToken { token, until_ms: if number_of(answer, "expires_on") is .Some(at) { at * 1000 } else { now + (number_of(answer, "expires_in") ?? 0) * 1000 } }
+}
+
+/// Signs in as the managed identity of the program, without any secret of its own. The token is kept until
+/// shortly before it expires.
+pub layer Credentials.Azure(who: AzureIdentity): Credentials needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, http.HostLookup } {
+    let kept: std.sync.Shared<std.sync.Mutex<Kept>> = std.sync.Shared.new_mutex(Kept { token: "", until_ms: 0 })
+
+    fn bearer() -> Option<str> fails { CredentialsError } {
+        let now = (std.sys.Clock.wall().ns / 1000000).to_u64()
+        let known = std.sync.Shared.with_mutex(kept, { k => if k.until_ms > now + RENEW_BEFORE_MS { k.token.clone() } else { "" } })
+        if !known.is_empty() { return .Some(known) }
+        let fresh = who.ask()?
+        std.sync.Shared.with_mutex(kept, { mut k => k.token = fresh.token.clone(); k.until_ms = fresh.until_ms })
+        .Some(fresh.token.clone())
     }
 }

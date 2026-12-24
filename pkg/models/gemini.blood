@@ -10,6 +10,7 @@ pub layer agent.Model.Gemini(models_url: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
+        if beyond(request, true, true, ["files", "pictures"]) is .Some(error) { fail failure(error, false) }
         let so_far = GeminiReply {}
         let outcome: Result<agent.Reply, agent.ModelError> = try {
             stream(Call { url: "$models_url/${request.model}:streamGenerateContent?alt=sse", body: gemini_body(request) }, { chunk =>
@@ -52,9 +53,15 @@ fn gemini_parts(r: agent.Request, m: agent.Message) -> str {
         match p {
             .Text { text } => if !text.is_empty() { parts.push("{\"text\":${quoted(text)}}") }
             .ToolCall { name, args, .. } => parts.push("{\"functionCall\":{\"name\":${quoted(name)},\"args\":${gemini_args(args)}},\"thoughtSignature\":\"$NOT_SIGNED\"}")
-            .ToolResult { id, content, is_error } => parts.push("{\"functionResponse\":{\"name\":${quoted(tool_called(r.messages, id))},\"response\":{\"${if is_error { "error" } else { "output" }}\":${quoted(content)}}}}")
-            .File { name, media_type, data, .. } => parts.push(if text_file(name, media_type, data) is .Some(text) { "{\"text\":${quoted(text)}}" } else { "{\"inlineData\":{\"mimeType\":${quoted(media_type)},\"data\":\"$data\"}}" })
-            .Opaque { .. } | .Sources { .. } | .Thought { .. } | .Code { .. } => {}
+            .ToolResult { id, content, is_error, .. } => {
+                let (shown, picture) = if agent.picture_in(content) is .Some((kind, data)) { ("A picture", ",\"parts\":[{\"inlineData\":{\"mimeType\":${quoted(kind)},\"data\":\"$data\"}}]") } else { (content.clone(), "") }
+                parts.push("{\"functionResponse\":{\"name\":${quoted(tool_called(r.messages, id))},\"response\":{\"${if is_error { "error" } else { "output" }}\":${quoted(shown)}}$picture}}")
+            }
+            .File { name, media_type, data, .. } => parts.push(if text_file(name, media_type, data) is .Some(text) { "{\"text\":${quoted(text)}}" }
+                else if place_of(data) is .Address { url } { "{\"fileData\":{\"mimeType\":${quoted(media_type)},\"fileUri\":${quoted(url)}}}" }
+                else if place_of(data) is .AtProvider { .. } { "{\"text\":${quoted(out_of_reach(name))}}" }
+                else { "{\"inlineData\":{\"mimeType\":${quoted(media_type)},\"data\":\"$data\"}}" })
+            .Opaque { .. } | .Sources { .. } | .Thought { .. } | .Code { .. } | .Used { .. } => {}
         }
     }
     std.text.join(parts, ",")
@@ -72,6 +79,11 @@ fn gemini_body(r: agent.Request) -> str {
     if !functions.is_empty() { tools.push("{\"functionDeclarations\":[${std.text.join(functions, ",")}]}") }
     if r.web_search { tools.push("{\"enterpriseWebSearch\":{}}") }
     if r.run_code { tools.push("{\"codeExecution\":{}}") }
+    let draws = false
+    for t in r.remote {
+        if t is .FileSearch { stores, most_results } { tools.push(gemini_search(stores, most_results)) }
+        if t is .DrawPictures { .. } { draws = true }
+    }
     let system = if r.system.is_empty() { "" } else { ",\"systemInstruction\":{\"parts\":[{\"text\":${quoted(r.system)}}]}" }
     let tool_list = if tools.is_empty() { "" } else { ",\"tools\":[${std.text.join(tools, ",")}]" }
     let choice = match r.tool_choice {
@@ -84,8 +96,22 @@ fn gemini_body(r: agent.Request) -> str {
     if r.effort is .Some(e) { thinking.push("\"thinkingLevel\":\"${e.name()}\"") }
     if r.show_thoughts { thinking.push("\"includeThoughts\":true") }
     let effort = if thinking.is_empty() { "" } else { ",\"thinkingConfig\":{${std.text.join(thinking, ",")}}" }
+    let kinds = if draws { ",\"responseModalities\":[\"TEXT\",\"IMAGE\"]" } else { "" }
     let format = if r.answer is .Some(schema) { ",\"responseMimeType\":\"application/json\",\"responseJsonSchema\":$schema" } else { "" }
-    "{\"contents\":[${std.text.join(contents, ",")}]$system$tool_list${if functions.is_empty() { "" } else { choice }},\"generationConfig\":{\"maxOutputTokens\":${r.max_output_tokens}${sampling_fields(r, "topP")}$effort$format}}"
+    "{\"contents\":[${std.text.join(contents, ",")}]$system$tool_list${if functions.is_empty() { "" } else { choice }},\"generationConfig\":{\"maxOutputTokens\":${r.max_output_tokens}${sampling_fields(r, "topP")}$effort$kinds$format}}"
+}
+
+/// Google has three places for documents, whose names tell which one it is: RAG Engine, Agent Search and
+/// the Gemini API's own file search.
+fn gemini_search(stores: Vec<str>, most_results: u64) -> str {
+    let limit = if most_results == 0 { "" } else { ",\"similarityTopK\":$most_results" }
+    if stores.any({ s => s.contains("/ragCorpora/") }) {
+        let all: Vec<str> = []
+        for s in stores { all.push("{\"ragCorpus\":${quoted(s)}}") }
+        return "{\"retrieval\":{\"vertexRagStore\":{\"ragResources\":[${std.text.join(all, ",")}]${if most_results == 0 { "" } else { ",\"ragRetrievalConfig\":{\"topK\":$most_results}" }}}}}"
+    }
+    if stores.len() > 0 && stores[0].contains("/dataStores/") { return "{\"retrieval\":{\"vertexAiSearch\":{\"datastore\":${quoted(stores[0])}${if most_results == 0 { "" } else { ",\"maxResults\":$most_results" }}}}}" }
+    "{\"fileSearch\":{\"fileSearchStoreNames\":${strings(stores)}${if limit.is_empty() { "" } else { ",\"topK\":$most_results" }}}}"
 }
 
 /// A piece of the reply. `other` is a part that isn't plain text, exactly as it came. Text that is
@@ -148,8 +174,14 @@ fn Grounds.add(mut a: Grounds, g: std.json.Value, written: str) {
     let .Some(chunks) = all_chunks else { return }
     let pages: Vec<agent.Link> = []
     for i in 0..chunks.len() {
-        let page = if chunks.at_view(i) is .Some(c) && c.get_view("web") is .Some(web) { web.to_owned() } else { std.json.Value.Null }
-        pages.push(agent.Link { title: text_at(page, "title"), url: text_at(page, "uri") })
+        let chunk = if chunks.at_view(i) is .Some(c) { c.to_owned() } else { std.json.Value.Null }
+        let page = value_at(chunk, "web")
+        let kept = value_at(chunk, "retrievedContext")
+        pages.push(if kept.is_null() { agent.Link { title: text_at(page, "title"), url: text_at(page, "uri") } } else {
+            let place = text_at(kept, "uri")
+            let title = if text_at(kept, "title").is_empty() { place.clone() } else { text_at(kept, "title") }
+            agent.Link { title: title.clone(), url: if place.starts_with("https://") { place } else { "" }, file: title, page: number_at(value_at(value_at(kept, "ragChunk"), "pageSpan"), "firstPage"), quote: text_at(kept, "text") }
+        })
     }
     let .Some(supports) = all_supports else { return }
     let from: u64 = 0
@@ -164,7 +196,7 @@ fn Grounds.add(mut a: Grounds, g: std.json.Value, written: str) {
         let .Some(used) = support.get_view("groundingChunkIndices") else { continue }
         for k in 0..used.len() {
             let page = if used.at_view(k) is .Some(n) { n.as_u64() ?? pages.len() } else { pages.len() }
-            if page < pages.len() && !pages[page].url.is_empty() { note_page(mut a.links, mut a.marks, pages[page].title, pages[page].url, end) }
+            if page < pages.len() && !(pages[page].url.is_empty() && pages[page].file.is_empty()) { note_link(mut a.links, mut a.marks, pages[page], end) }
         }
     }
 }
@@ -232,6 +264,8 @@ fn GeminiReply.finish(a: GeminiReply, calls_before: u64) -> agent.Reply fails { 
     for p in parts { whole.push(p.clone()) }
     let grounds = Grounds {}
     for g in a.grounding { grounds.add(g, a.written) }
-    if !grounds.links.is_empty() || !grounds.suggestions.is_empty() { whole.push(.Sources { links: grounds.links.clone(), marks: grounds.marks.clone(), suggestions: grounds.suggestions.clone() }) }
+    if !grounds.links.is_empty() || !grounds.suggestions.is_empty() { whole.push(.Sources { links: grounds.links.clone(), marks: grounds.marks.clone(), suggestions: grounds.suggestions.clone() }) } else {
+        for g in a.grounding { for key in ["webSearchQueries", "retrievalQueries"] { for query in texts_at(g, key) { whole.push(uncited_search(query)) } } }
+    }
     agent.Reply { parts: whole, stop, usage: a.usage }
 }

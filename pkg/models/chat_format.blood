@@ -49,6 +49,8 @@ fn chat_content(m: agent.Message) -> str {
         if p is .Text { text } { parts.push("{\"type\":\"text\",\"text\":${quoted(text)}}") }
         if p is .File { name, media_type, data, .. } {
             parts.push(if text_file(name, media_type, data) is .Some(text) { "{\"type\":\"text\",\"text\":${quoted(text)}}" }
+                else if place_of(data) is .Address { url } { if is_picture(media_type) { "{\"type\":\"image_url\",\"image_url\":{\"url\":${quoted(url)}}}" } else { "{\"type\":\"text\",\"text\":${quoted(out_of_reach(name))}}" } }
+                else if place_of(data) is .AtProvider { provider, id } { if provider == OPENAI && !is_picture(media_type) { "{\"type\":\"file\",\"file\":{\"file_id\":${quoted(id)}}}" } else { "{\"type\":\"text\",\"text\":${quoted(out_of_reach(name))}}" } }
                 else if is_picture(media_type) { "{\"type\":\"image_url\",\"image_url\":{\"url\":\"${data_url(media_type, data)}\"}}" }
                 else if is_sound(media_type) { sound(name, media_type, data) }
                 else { "{\"type\":\"file\",\"file\":{\"filename\":${quoted(name)},\"file_data\":\"${data_url(media_type, data)}\"}}" })
@@ -63,8 +65,8 @@ fn push_message(mut out: Vec<str>, m: agent.Message) {
         .assistant => out.push(assistant_message(m)),
         .tool => {
             for p in m.parts {
-                if p is .ToolResult { id, content, is_error } {
-                    let shown = if is_error { "Error: $content" } else { content.clone() }
+                if p is .ToolResult { id, content, is_error, .. } {
+                    let shown = if is_error { "Error: $content" } else { result_text(content) }
                     out.push("{\"role\":\"tool\",\"tool_call_id\":${quoted(id)},\"content\":${quoted(shown)}}")
                 }
             }
@@ -83,18 +85,24 @@ fn choice_field(r: agent.Request, only: (str) -> str) -> str {
     }
 }
 
-fn chat_body(r: agent.Request) -> str {
-    let messages: Vec<str> = []
-    if !r.system.is_empty() { messages.push("{\"role\":\"system\",\"content\":${quoted(r.system)}}") }
-    for m in r.messages { push_message(mut messages, m) }
+fn chat_tools(r: agent.Request) -> str {
     let tools: Vec<str> = []
     for t in r.tools {
         tools.push("{\"type\":\"function\",\"function\":{\"name\":${quoted(t.name)},\"description\":${quoted(t.description)},\"parameters\":${t.schema}}}")
     }
-    let tool_list = if tools.is_empty() { "" } else { ",\"tools\":[${std.text.join(tools, ",")}]" }
+    if tools.is_empty() { "" } else { ",\"tools\":[${std.text.join(tools, ",")}]" }
+}
+
+fn chat_format(r: agent.Request) -> str {
+    if r.answer is .Some(schema) { ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"answer\",\"strict\":true,\"schema\":$schema}}" } else { "" }
+}
+
+fn chat_body(r: agent.Request) -> str {
+    let messages: Vec<str> = []
+    if !r.system.is_empty() { messages.push("{\"role\":\"system\",\"content\":${quoted(r.system)}}") }
+    for m in r.messages { push_message(mut messages, m) }
     let effort = if r.effort is .Some(e) { ",\"reasoning_effort\":\"${e.name()}\"" } else { "" }
-    let format = if r.answer is .Some(schema) { ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"answer\",\"strict\":true,\"schema\":$schema}}" } else { "" }
-    "{\"model\":${quoted(r.model)},\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":${r.max_output_tokens},\"messages\":[${std.text.join(messages, ",")}]$tool_list${choice_field(r, { t => "{\"type\":\"function\",\"function\":{\"name\":${quoted(t)}}}" })}${sampling_fields(r)}$effort$format}"
+    "{\"model\":${quoted(r.model)},\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":${r.max_output_tokens},\"messages\":[${std.text.join(messages, ",")}]${chat_tools(r)}${choice_field(r, { t => "{\"type\":\"function\",\"function\":{\"name\":${quoted(t)}}}" })}${sampling_fields(r)}$effort${chat_format(r)}}"
 }
 
 struct PartialCall { index: u64, id: str, name: str, args: str, extra: Option<str> }
@@ -116,6 +124,8 @@ fn ChatReply.add_call(mut a: ChatReply, call: std.json.Value) {
     if call.get_view("function") is .Some(f) {
         c.name.push(text_at(f, "name"))
         c.args.push(text_at(f, "arguments"))
+        let whole = value_at(f.to_owned(), "arguments")
+        if whole.is_object() { c.args = whole.encode() }
     }
     if extra_of(call) is .Some(extra) { c.extra = .Some(extra.clone()) }
     a.calls[at] = c
@@ -144,6 +154,11 @@ fn ChatReply.add(mut a: ChatReply, chunk: std.json.Value) -> str {
                 a.thoughts.push(thought)
             }
             let text = text_at(delta, "content")
+            // Mistral sends a list where there is more than text.
+            for piece in list_at(delta.to_owned(), "content") {
+                text.push(text_at(piece, "text"))
+                if a.show_thoughts { for t in list_at(piece, "thinking") { a.thought.push(text_at(t, "text")); a.thoughts.push(text_at(t, "text")) } }
+            }
             a.text.push(text)
             return text
         }
@@ -159,7 +174,7 @@ fn ChatReply.finish(a: ChatReply) -> agent.Reply fails { agent.ModelError } {
     let stop: agent.Stop = match a.finish {
         .None => fail .Transport { why: "the stream ended early" }
         .Some(reason) => match reason {
-            "length" => .MaxTokens
+            "length" | "model_length" => .MaxTokens
             "content_filter" => fail .Refused { why: "the provider's content filter stopped the reply" }
             _ => if a.calls.is_empty() { .EndTurn } else { .ToolUse }
         }

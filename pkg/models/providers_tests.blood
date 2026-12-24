@@ -1,0 +1,187 @@
+namespace agent.models_tests
+
+fn asking(move parts: Vec<agent.Part>, move remote: Vec<agent.RemoteTool>) -> agent.Request { agent.Request { model: "m", system: "", messages: [agent.Message { role: .user, parts }], tools: [], max_output_tokens: 100, remote } }
+
+fn after(move parts: Vec<agent.Part>, move results: Vec<agent.Part>) -> agent.Request {
+    let r = asking(move [.Text { text: "Hi" }], move [])
+    r.messages.push(agent.Message { role: .assistant, parts })
+    r.messages.push(agent.Message { role: .tool, parts: results })
+    r
+}
+
+fn found(v: std.json.Value, path: str) -> std.json.Value {
+    let at = v.clone()
+    for key in path.split(".") {
+        let index: Option<u64> = try std.num.parse_u64(key)
+        let next = if index is .Some(i) { if at.at_view(i) is .Some(x) { x.to_owned() } else { std.json.Value.Null } } else { if at.get_view(key) is .Some(x) { x.to_owned() } else { std.json.Value.Null } }
+        at = next
+    }
+    at
+}
+
+const PICTURE: str = "data:image/png;base64,AAAA"
+
+test "requests to Amazon are signed as its own library does it" {
+    // The signature is what botocore 1.45 makes of the same request.
+    let key = agent.models.AwsKey { id: "AKIDEXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY" }
+    let headers = agent.models.aws_headers(key, "us-east-1", "bedrock", "bedrock-runtime.us-east-1.amazonaws.com", "/model/a%3A0/converse-stream", "{}", 1440938160)
+    assert headers[0].1 == "20150830T123600Z"
+    assert headers[2].1.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/bedrock/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=")
+    assert headers[2].1.ends_with("Signature=ce58d824b51e2b4327adb2785e9272d711ec8c42ab80c49792d120fa461ef779")
+}
+
+fn framed(body: str) -> Vec<u8> {
+    let head = std.bytes.Bytes.new()
+    for (name, value) in [(":event-type", "messageStop"), (":message-type", "event")] {
+        head.push_byte(name.len().to_u8())
+        head.push_str(name)
+        head.push_byte(7)
+        head.push_u16_be(value.len().to_u16())
+        head.push_str(value)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((16 + head.len() + body.len()).to_u32())
+    out.push_u32_be(head.len().to_u32())
+    out.push_u32_be(0)
+    out.push_bytes(head.view_of())
+    out.push_str(body)
+    out.push_u32_be(std.hash.crc32(out.view_of()))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "Amazon's messages are read whole, wherever they're cut" {
+    let whole = framed(r#"{"stopReason":"end_turn"}"#)
+    let waiting: Vec<u8> = []
+    for i in 0..whole.len() - 1 {
+        waiting.push(whole[i])
+        assert agent.models.next_frame(mut waiting)?.is_none()
+    }
+    waiting.push(whole[whole.len() - 1])
+    for b in whole { waiting.push(b) }
+    let .Some(f) = agent.models.next_frame(mut waiting)? else { assert false; return }
+    assert f.kind == "messageStop" && !f.is_error && found(f.body, "stopReason").as_str() == .Some("end_turn")
+    assert waiting.len() == whole.len()
+    waiting[40] = 0
+    let damaged = try agent.models.next_frame(mut waiting)
+    assert damaged is .Err(e) && e is .Transport { .. }
+    let nonsense: Vec<u8> = [255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert (try agent.models.next_frame(mut nonsense)).is_err()
+}
+
+test "Bedrock gets turns, documents and pictures as it wants them" {
+    let r = after(move [.ToolCall { id: "a.b", name: "look", args: "{}" }], move [.ToolResult { id: "a.b", content: PICTURE, is_error: false }])
+    r.messages[0].parts.push(.File { id: "1", name: "år/1.pdf", media_type: "application/pdf", data: "AAAA" })
+    r.messages.push(agent.Message.user("Go on"))
+    let told = std.json.Value.parse(agent.models.bedrock_body(r))?
+    assert found(told, "messages.1.content.0.text").as_str() == .Some("[Used look with {}]") && found(told, "toolConfig").is_null()
+    r.tools = [agent.ToolSpec { name: "look", description: "Looks", schema: "{}" }]
+    let v = std.json.Value.parse(agent.models.bedrock_body(r))?
+    assert found(v, "messages").len() == 3 && found(v, "messages.2.content").len() == 2
+    assert found(v, "messages.0.content.1.document.name").as_str() == .Some("r 1 pdf 1")
+    assert found(v, "messages.2.content.0.toolResult.toolUseId").as_str() == .Some("a_b") && found(v, "messages.2.content.0.toolResult.content.0.image.format").as_str() == .Some("png")
+}
+
+test "Bedrock takes documents without text, tools without a description and long names" {
+    let r = asking(move [.File { id: "1", name: "${std.text.repeat("long ", 60)}.pdf", media_type: "application/pdf", data: "AAAA" }], move [])
+    r.tools = [agent.ToolSpec { name: "look", description: "", schema: "{}" }]
+    let v = std.json.Value.parse(agent.models.bedrock_body(r))?
+    assert found(v, "messages.0.content").len() == 2 && !(found(v, "messages.0.content.1.text").as_str() ?? "").is_empty()
+    let name = found(v, "messages.0.content.0.document.name").as_str() ?? ""
+    assert name.len() <= 200 && name.ends_with(" 1") && found(v, "toolConfig.tools.0.toolSpec.name").as_str() == .Some("look") && found(v, "toolConfig.tools.0.toolSpec.description").is_null()
+    assert agent.models.document_name("…", 3) == "file 3"
+    r.tool_choice = .Never
+    assert found(std.json.Value.parse(agent.models.bedrock_body(r))?, "toolConfig").is_null()
+}
+
+test "Claude is asked to use a tool, since it can't be made to" {
+    let r = asking(move [.Text { text: "Hi" }], move [])
+    r.tools = [agent.ToolSpec { name: "look", description: "Looks", schema: "{}" }]
+    r.tool_choice = .Only { tool: "look" }
+    let direct = std.json.Value.parse(agent.models.claude_body(r, "\"model\":\"m\""))?
+    assert found(direct, "tool_choice").is_null() && found(direct, "messages.0.content.1.text").as_str() == .Some("Use the tool look before you answer.")
+    r.model = "eu.anthropic.claude-sonnet-5-6"
+    let bedrock = std.json.Value.parse(agent.models.bedrock_body(r))?
+    assert found(bedrock, "toolConfig.toolChoice").is_null() && (found(bedrock, "messages.0.content.1.text").as_str() ?? "").contains("the tool look")
+    r.model = "eu.amazon.nova-pro"
+    assert found(std.json.Value.parse(agent.models.bedrock_body(r))?, "toolConfig.toolChoice.tool.name").as_str() == .Some("look")
+}
+
+test "a search that the answer doesn't cite is still known" {
+    let search = agent.Part.Used { name: "web_search", args: r#"{"query":"rain"}"#, output: "", failed: false }
+    let c = agent.models.ClaudeReply {}
+    let o = agent.models.ResponseReply {}
+    let g = agent.models.GeminiReply {}
+    for event in [r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}}"#, r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"rain\"}"}}"#, r#"{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[]}}"#, r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#] { let _ = c.add(std.json.Value.parse(event)?) }
+    for event in [r#"{"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"rain"}}}"#, r#"{"type":"response.completed","response":{"status":"completed"}}"#] { let _ = o.add(std.json.Value.parse(event)?) }
+    let _ = g.add(std.json.Value.parse(r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Yes"}]},"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["rain"]}}]}"#)?)
+    for reply in [c.finish()?, o.finish()?, g.finish(0)?] { assert reply.parts.contains(search) }
+}
+
+shareable service Shelf { fn kept() -> u64; fn keep_one() -> u64 }
+layer Shelf.Live: Shelf {
+    let n: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+    fn kept() -> u64 { std.sync.Shared.with_mutex(n, { g => g + 0 }) }
+    fn keep_one() -> u64 { std.sync.Shared.with_mutex(n, { mut g => g = g + 1; g + 0 }) }
+}
+layer agent.models.KeptFiles.Counted(ms: Option<u64>): agent.models.KeptFiles needs { Shelf } {
+    fn keep(name: str, media_type: str, content: Vec<u8>) -> str fails { agent.ModelError } { "openai:file-${Shelf.keep_one()}" }
+    fn keeps_ms() -> Option<u64> { ms }
+    fn remove(data: str) fails { agent.ModelError } {}
+}
+/// A provider that has lost the file `lost`.
+layer agent.Model.Looking(lost: str): agent.Model {
+    fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
+        let .File { data, .. } = request.messages[0].parts[0] else { return agent.Reply { parts: [], stop: .EndTurn } }
+        if data == lost { fail agent.ModelFailure { error: .BadRequest { why: "No such file" }, text_sent: false } }
+        agent.Reply { parts: [.Text { text: data.clone() }], stop: .EndTurn }
+    }
+}
+
+fn shown(r: agent.Reply) -> str { agent.Message { role: .assistant, parts: r.parts.clone() }.text() }
+
+test "a file is sent again before the provider forgets it, or once it has" {
+    let r = asking(move [.File { id: "1", name: "a.png", media_type: "image/png", data: "AAAAAAAA" }], move [])
+    provide { std.sys.Host, Shelf.Live, agent.models.KeptFiles.Counted(.None), agent.Model.Looking(""), agent.Model.KeepingFiles(1) } {
+        for _ in 0..3 { assert shown(agent.Model.reply(r)?) == "openai:file-1" }
+    }
+    provide { std.sys.Host, Shelf.Live, agent.models.KeptFiles.Counted(.Some(0)), agent.Model.Looking(""), agent.Model.KeepingFiles(1) } {
+        assert shown(agent.Model.reply(r)?) == "openai:file-1" && shown(agent.Model.reply(r)?) == "openai:file-2"
+    }
+    provide { std.sys.Host, Shelf.Live, agent.models.KeptFiles.Counted(.None), agent.Model.Looking("openai:file-1"), agent.Model.KeepingFiles(1) } {
+        assert shown(agent.Model.reply(r)?) == "AAAAAAAA" && shown(agent.Model.reply(r)?) == "openai:file-2"
+    }
+}
+
+test "Mistral gets IDs of nine letters and digits" {
+    let r = after(move [.ToolCall { id: "call_123456", name: "look", args: "{}" }], move [.ToolResult { id: "call_123456", content: PICTURE, is_error: false }])
+    let v = std.json.Value.parse(agent.models.mistral_body(r))?
+    let id = found(v, "messages.1.tool_calls.0.id").as_str() ?? ""
+    assert id.len() == 9 && found(v, "messages.2.tool_call_id").as_str() == .Some(id) && found(v, "messages.2.name").as_str() == .Some("look")
+    assert (found(v, "messages.2.content").as_str() ?? "").contains("can't be shown")
+    assert agent.models.mistral_id("Ab3dEf6hI") == "Ab3dEf6hI"
+}
+
+test "each provider only gets the files that are kept with it" {
+    let kept: agent.Part = .File { id: "1", name: "a.pdf", media_type: "application/pdf", data: "openai:file-1" }
+    let claude = std.json.Value.parse(agent.models.claude_body(asking(move [kept.clone()], move []), "\"model\":\"m\""))?
+    assert (found(claude, "messages.0.content.0.text").as_str() ?? "").contains("can't read it")
+    let openai = std.json.Value.parse(agent.models.responses_body(asking(move [kept.clone()], move [])))?
+    assert found(openai, "input.0.content.0.file_id").as_str() == .Some("file-1")
+    let gemini = std.json.Value.parse(agent.models.gemini_body(asking(move [.File { id: "1", name: "a.pdf", media_type: "application/pdf", data: "gs://b/a.pdf" }], move [])))?
+    assert found(gemini, "contents.0.parts.0.fileData.fileUri").as_str() == .Some("gs://b/a.pdf")
+}
+
+test "Gemini searches in the kind of place that the name says, and its sources are kept" {
+    let rag = std.json.Value.parse(agent.models.gemini_search(["projects/p/locations/l/ragCorpora/1"], 3))?
+    assert found(rag, "retrieval.vertexRagStore.ragResources.0.ragCorpus").as_str() == .Some("projects/p/locations/l/ragCorpora/1") && found(rag, "retrieval.vertexRagStore.ragRetrievalConfig.topK").as_i64() == .Some(3)
+    let engine = std.json.Value.parse(agent.models.gemini_search(["projects/p/locations/eu/collections/c/dataStores/d"], 0))?
+    assert found(engine, "retrieval.vertexAiSearch").encode() == r#"{"datastore":"projects/p/locations/eu/collections/c/dataStores/d"}"#
+    let own = std.json.Value.parse(agent.models.gemini_search(["fileSearchStores/a"], 2))?
+    assert found(own, "fileSearch").encode() == r#"{"fileSearchStoreNames":["fileSearchStores/a"],"topK":2}"#
+
+    let a = agent.models.GeminiReply {}
+    let _ = a.add(std.json.Value.parse(r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Open 9 to 5"}]},"finishReason":"STOP","groundingMetadata":{"groundingChunks":[{"retrievedContext":{"uri":"gs://b/hours.pdf","title":"hours.pdf","text":"We open at 9","ragChunk":{"text":"We open at 9","pageSpan":{"firstPage":2,"lastPage":2}}}}],"groundingSupports":[{"segment":{"endIndex":11},"groundingChunkIndices":[0]}]}}]}"#)?)
+    let reply = a.finish(0)?
+    let sources = reply.parts.filter({ p => p is .Sources { .. } })
+    assert sources.len() == 1 && sources[0] is .Sources { links, marks, .. } && links == [agent.Link { title: "hours.pdf", file: "hours.pdf", page: 2, quote: "We open at 9" }] && marks.len() == 1
+}

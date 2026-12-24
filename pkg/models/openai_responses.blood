@@ -8,18 +8,26 @@ pub layer agent.Model.OpenAiResponses(url: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
-        let so_far = ResponseReply {}
-        let outcome: Result<agent.Reply, agent.ModelError> = try {
-            stream(Call { url: url.clone(), body: responses_body(request) }, { event =>
-                let (step, text) = so_far.add(event)
-                show_thought(request.step, mut so_far.thought)
-                if !text.is_empty() { agent.Events.emit(request.step, .TextDelta { text }) }
-                step
-            })?
-            so_far.finish()?
-        }
-        match outcome { .Ok(reply) => reply.clone(), .Err(error) => fail failure(error, so_far.text_sent) }
+        ask_responses(request, Call { url: url.clone(), body: responses_body(request) })?
     }
+}
+
+fn ask_responses(request: agent.Request, call: Call) -> agent.Reply
+    needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+    fails { agent.ModelFailure }
+{
+    if beyond(request, true, true, ["files", "pictures", "mcp"]) is .Some(error) { fail failure(error, false) }
+    let so_far = ResponseReply {}
+    let outcome: Result<agent.Reply, agent.ModelError> = try {
+        stream(call, { event =>
+            let (step, text) = so_far.add(event)
+            show_thought(request.step, mut so_far.thought)
+            if !text.is_empty() { agent.Events.emit(request.step, .TextDelta { text }) }
+            step
+        })?
+        so_far.finish()?
+    }
+    match outcome { .Ok(reply) => reply.clone(), .Err(error) => fail failure(error, so_far.text_sent) }
 }
 
 /// The reply's own output items, if this provider wrote the message. They go back exactly as they
@@ -29,38 +37,79 @@ fn original_items(m: agent.Message) -> Option<str> {
     .None
 }
 
-fn push_input(mut out: Vec<str>, m: agent.Message) {
-    if original_items(m) is .Some(items) { out.push(items.clone()); return }
+/// The start of the IDs of calls that OpenAI wants to have approved, to make them itself.
+const APPROVAL_ID: str = "mcpr_"
+
+/// A picture for when there is none, since the format has no other way to say that something went wrong.
+const NO_SCREEN: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+
+fn push_result(mut out: Vec<str>, id: str, content: str, is_error: bool, uses: Vec<agent.Part>) {
+    if id.starts_with(APPROVAL_ID) {
+        out.push("{\"type\":\"mcp_approval_response\",\"approval_request_id\":${quoted(id)},\"approve\":${!is_error}}")
+        return
+    }
+    for u in uses {
+        if u is .ToolCall { id: its, args, .. } && its == id {
+            let known = std.json.decode<agent.ComputerUse>(args) catch { std.json.Bad { .. } => agent.ComputerUse { actions: [] } }
+            let checks = if known.doubts.is_empty() { "" } else { ",\"acknowledged_safety_checks\":${std.json.encode(known.doubts)}" }
+            out.push("{\"type\":\"computer_call_output\",\"call_id\":${quoted(id)},\"output\":{\"type\":\"computer_screenshot\",\"image_url\":${quoted(if is_error { NO_SCREEN.clone() } else { content.clone() })}}$checks}")
+            if is_error { out.push("{\"role\":\"user\",\"content\":${quoted("[Note from the application: that wasn't done. $content]")}}") }
+            return
+        }
+    }
+    let shown = if is_error { quoted("Error: $content") } else if agent.picture_in(content).is_some() { "[{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":${quoted(content)}}]" } else { quoted(content) }
+    out.push("{\"type\":\"function_call_output\",\"call_id\":${quoted(id)},\"output\":$shown}")
+}
+
+const NOTE_ON_DRAWING: str = r#"{"role":"developer","content":"[Note from the application: you drew a picture here, and the user was shown it.]"}"#
+
+fn openai_file(name: str, media_type: str, data: str) -> str {
+    if text_file(name, media_type, data) is .Some(text) { "{\"type\":\"input_text\",\"text\":${quoted(text)}}" }
+    else if place_of(data) is .Address { url } { if is_picture(media_type) { "{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":${quoted(url)}}" } else { "{\"type\":\"input_file\",\"file_url\":${quoted(url)}}" } }
+    else if place_of(data) is .AtProvider { provider, id } { if provider != OPENAI { "{\"type\":\"input_text\",\"text\":${quoted(out_of_reach(name))}}" } else if is_picture(media_type) { "{\"type\":\"input_image\",\"detail\":\"auto\",\"file_id\":${quoted(id)}}" } else { "{\"type\":\"input_file\",\"file_id\":${quoted(id)}}" } }
+    else if is_picture(media_type) { "{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":\"${data_url(media_type, data)}\"}" }
+    else if is_sound(media_type) { "{\"type\":\"input_text\",\"text\":${quoted(unheard(name))}}" }
+    else { "{\"type\":\"input_file\",\"filename\":${quoted(name)},\"file_data\":\"${data_url(media_type, data)}\"}" }
+}
+
+/// `uses` are the calls so far of a computer in the provider's own form.
+fn push_input(mut out: Vec<str>, m: agent.Message, mut uses: Vec<agent.Part>) {
+    if original_items(m) is .Some(items) {
+        for p in m.parts { if p is .ToolCall { name, .. } && name == agent.COMPUTER { uses.push(p.clone()) } }
+        out.push(items.clone())
+        return
+    }
     let role = if m.role is .assistant { "assistant" } else { "user" }
     for p in m.parts {
         match p {
             .Text { text } => if !text.is_empty() { out.push("{\"role\":\"$role\",\"content\":${quoted(text)}}") }
             .ToolCall { id, name, args } => out.push("{\"type\":\"function_call\",\"call_id\":${quoted(id)},\"name\":${quoted(name)},\"arguments\":${quoted(args)}}")
-            .ToolResult { id, content, is_error } => {
-                let shown = if is_error { "Error: $content" } else { content.clone() }
-                out.push("{\"type\":\"function_call_output\",\"call_id\":${quoted(id)},\"output\":${quoted(shown)}}")
-            }
-            .File { name, media_type, data, .. } => {
-                let item = if text_file(name, media_type, data) is .Some(text) { "{\"type\":\"input_text\",\"text\":${quoted(text)}}" }
-                    else if is_picture(media_type) { "{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":\"${data_url(media_type, data)}\"}" }
-                    else if is_sound(media_type) { "{\"type\":\"input_text\",\"text\":${quoted(unheard(name))}}" }
-                    else { "{\"type\":\"input_file\",\"filename\":${quoted(name)},\"file_data\":\"${data_url(media_type, data)}\"}" }
-                out.push("{\"role\":\"user\",\"content\":[$item]}")
-            }
-            .Opaque { .. } | .Sources { .. } | .Thought { .. } | .Code { .. } => {}
+            .ToolResult { id, content, is_error, .. } => push_result(mut out, id, content, is_error, uses)
+            .File { name, media_type, data, .. } => out.push("{\"role\":\"user\",\"content\":[${openai_file(name, media_type, data)}]}")
+            .Opaque { .. } | .Sources { .. } | .Thought { .. } | .Code { .. } | .Used { .. } => {}
         }
     }
 }
 
-fn responses_body(r: agent.Request) -> str {
+fn responses_input(r: agent.Request) -> str {
     let input: Vec<str> = []
-    for m in r.messages { push_input(mut input, m) }
+    let uses: Vec<agent.Part> = []
+    for m in r.messages { push_input(mut input, m, mut uses) }
+    std.text.join(input, ",")
+}
+
+fn responses_body(r: agent.Request) -> str {
     let tools: Vec<str> = []
     for t in r.tools {
-        tools.push("{\"type\":\"function\",\"name\":${quoted(t.name)},\"description\":${quoted(t.description)},\"parameters\":${t.schema},\"strict\":false}")
+        tools.push(if is_computer(t) { "{\"type\":\"computer\"}" } else { "{\"type\":\"function\",\"name\":${quoted(t.name)},\"description\":${quoted(t.description)},\"parameters\":${t.schema},\"strict\":false}" })
     }
     if r.web_search { tools.push("{\"type\":\"web_search\"}") }
     if r.run_code { tools.push("{\"type\":\"code_interpreter\",\"container\":{\"type\":\"auto\"}}") }
+    let more = if r.run_code { ",\"code_interpreter_call.outputs\"" } else { "" }
+    for t in r.remote {
+        tools.push(openai_tool(t))
+        if t is .FileSearch { .. } { more.push(",\"file_search_call.results\"") }
+    }
     let system = if r.system.is_empty() { "" } else { ",\"instructions\":${quoted(r.system)}" }
     let tool_list = if tools.is_empty() { "" } else { ",\"tools\":[${std.text.join(tools, ",")}]" }
     let reasoning: Vec<str> = []
@@ -68,11 +117,26 @@ fn responses_body(r: agent.Request) -> str {
     if r.show_thoughts { reasoning.push("\"summary\":\"auto\"") }
     let effort = if reasoning.is_empty() { "" } else { ",\"reasoning\":{${std.text.join(reasoning, ",")}}" }
     let format = if r.answer is .Some(schema) { ",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"answer\",\"strict\":true,\"schema\":$schema}}" } else { "" }
-    "{\"model\":${quoted(r.model)},\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"${if r.run_code { ",\"code_interpreter_call.outputs\"" } else { "" }}],\"max_output_tokens\":${r.max_output_tokens}$system$tool_list${choice_field(r, { t => "{\"type\":\"function\",\"name\":${quoted(t)}}" })}${sampling_fields(r)}$effort$format,\"input\":[${std.text.join(input, ",")}]}"
+    "{\"model\":${quoted(r.model)},\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"$more],\"max_output_tokens\":${r.max_output_tokens}$system$tool_list${choice_field(r, { t => "{\"type\":\"function\",\"name\":${quoted(t)}}" })}${sampling_fields(r)}$effort$format,\"input\":[${responses_input(r)}]}"
 }
 
-/// `thought` is what hasn't been passed on yet.
-struct ResponseReply { items: Vec<str> = [], thought: str = "", links: Vec<agent.Link> = [], marks: Vec<agent.Mark> = [], parts: Vec<agent.Part> = [], text_sent: bool = false, refusal: str = "", status: str = "", cut_by: str = "", usage: agent.Usage = agent.Usage {} }
+fn openai_tool(t: agent.RemoteTool) -> str {
+    match t {
+        .FileSearch { stores, most_results } => "{\"type\":\"file_search\",\"vector_store_ids\":${strings(stores)}${if most_results == 0 { "" } else { ",\"max_num_results\":$most_results" }}}"
+        .DrawPictures { size } => "{\"type\":\"image_generation\"${if size.is_empty() { "" } else { ",\"size\":${quoted(size)}" }}}"
+        .Mcp { name, url, token, only, approval } => {
+            let asks = match approval {
+                .EachCall => "\"always\""
+                .NoCall => "\"never\""
+                .AllBut { tools } => "{\"never\":{\"tool_names\":${strings(tools)}}}"
+            }
+            "{\"type\":\"mcp\",\"server_label\":${quoted(name)},\"server_url\":${quoted(url)}${if token.is_empty() { "" } else { ",\"authorization\":${quoted(token)}" }}${if only.is_empty() { "" } else { ",\"allowed_tools\":${strings(only)}" }},\"require_approval\":$asks}"
+        }
+    }
+}
+
+/// `thought` is what hasn't been passed on yet, and `passages` what a search found in each file, by its ID.
+struct ResponseReply { passages: Vec<(str, str)> = [], searches: Vec<str> = [], items: Vec<str> = [], thought: str = "", links: Vec<agent.Link> = [], marks: Vec<agent.Mark> = [], parts: Vec<agent.Part> = [], text_sent: bool = false, refusal: str = "", status: str = "", cut_by: str = "", usage: agent.Usage = agent.Usage {} }
 
 /// Takes in one event. Returns what to do next and the text it added to the answer.
 fn ResponseReply.add(mut a: ResponseReply, event: std.json.Value) -> (Step, str) {
@@ -100,8 +164,40 @@ fn ResponseReply.add(mut a: ResponseReply, event: std.json.Value) -> (Step, str)
 }
 
 fn ResponseReply.keep(mut a: ResponseReply, item: std.json.Value) {
-    a.items.push(item.encode())
+    // The conversation keeps the picture itself, and shows it to the model with the next question.
+    a.items.push(if text_at(item, "type") == "image_generation_call" { NOTE_ON_DRAWING.clone() } else { item.encode() })
     match text_at(item, "type") {
+        "web_search_call" => {
+            let action = value_at(item, "action")
+            let queries = texts_at(action, "queries")
+            a.searches.push(if queries.is_empty() { "${text_at(action, "query")}${text_at(action, "url")}" } else { std.text.join(queries, ", ") })
+        }
+        "file_search_call" => {
+            let found: Vec<str> = []
+            for r in list_at(item, "results") {
+                found.push("${text_at(r, "filename")}: ${text_at(r, "text")}")
+                a.passages.push((text_at(r, "file_id"), text_at(r, "text")))
+            }
+            a.parts.push(.Used { name: "file_search", args: value_at(item, "queries").encode(), output: std.text.join(found, "\n\n"), failed: text_at(item, "status") == "failed" })
+        }
+        "image_generation_call" => if !text_at(item, "result").is_empty() {
+            let format = if text_at(item, "output_format").is_empty() { "png" } else { text_at(item, "output_format") }
+            a.parts.push(.File { id: "", name: "picture.$format", media_type: "image/$format", data: text_at(item, "result") })
+        }
+        "mcp_call" => {
+            let error = value_at(item, "error")
+            a.parts.push(.Used { name: agent.remote_name(text_at(item, "server_label"), text_at(item, "name")), args: text_at(item, "arguments"), output: if error.is_null() { text_at(item, "output") } else if error is .Str { value } { value.clone() } else { error.encode() }, failed: !error.is_null() })
+        }
+        "mcp_approval_request" => a.parts.push(.ToolCall { id: text_at(item, "id"), name: agent.remote_name(text_at(item, "server_label"), text_at(item, "name")), args: text_at(item, "arguments") })
+        "computer_call" => {
+            let actions: Vec<agent.Action> = []
+            for act in list_at(item, "actions") { actions.push(openai_action(act)) }
+            let one = value_at(item, "action")
+            if actions.is_empty() && !one.is_null() { actions.push(openai_action(one)) }
+            let doubts: Vec<agent.Doubt> = []
+            for d in list_at(item, "pending_safety_checks") { doubts.push(agent.Doubt { id: text_at(d, "id"), code: text_at(d, "code"), message: text_at(d, "message") }) }
+            a.parts.push(.ToolCall { id: text_at(item, "call_id"), name: agent.COMPUTER, args: std.json.encode(agent.ComputerUse { actions, doubts }) })
+        }
         "reasoning" => {
             let thoughts: Vec<str> = []
             for s in list_at(item, "summary") { thoughts.push(text_at(s, "text")) }
@@ -137,6 +233,12 @@ fn ResponseReply.cite(mut a: ResponseReply, piece: std.json.Value) {
     for i in 0..notes.len() {
         let .Some(found) = notes.at_view(i) else { continue }
         let note = found.to_owned()
+        if text_at(note, "type") == "file_citation" {
+            let file = text_at(note, "filename")
+            let quote = ""
+            for (id, passage) in a.passages { if quote.is_empty() && id == text_at(note, "file_id") { quote = passage.clone() } }
+            note_link(mut a.links, mut a.marks, agent.Link { title: file.clone(), file, quote }, before + bytes_in(text, number_at(note, "index")))
+        }
         if text_at(note, "type") == "url_citation" { note_page(mut a.links, mut a.marks, text_at(note, "title"), text_at(note, "url"), before + bytes_in(text, number_at(note, "end_index"))) }
     }
 }
@@ -163,6 +265,32 @@ fn ResponseReply.close(mut a: ResponseReply, response: std.json.Value) {
     }
 }
 
+fn point_at(v: std.json.Value) -> agent.Point { agent.Point { x: whole_at(v, "x"), y: whole_at(v, "y") } }
+
+fn texts_at(v: std.json.Value, key: str) -> Vec<str> {
+    let all: Vec<str> = []
+    for t in list_at(v, key) { if t is .Str { value } { all.push(value.clone()) } }
+    all
+}
+
+fn openai_action(a: std.json.Value) -> agent.Action {
+    match text_at(a, "type") {
+        "click" => .Click { at: point_at(a), button: match text_at(a, "button") { "" => "left", "wheel" => "middle", b => b.clone() }, holding: texts_at(a, "keys") }
+        "double_click" => .Click { at: point_at(a), times: 2, holding: texts_at(a, "keys") }
+        "drag" => {
+            let path: Vec<agent.Point> = []
+            for p in list_at(a, "path") { path.push(point_at(p)) }
+            .Drag { path }
+        }
+        "keypress" => .Press { keys: texts_at(a, "keys") }
+        "move" => .Point { at: point_at(a) }
+        "scroll" => .Scroll { at: point_at(a), right: whole_at(a, "scroll_x"), down: whole_at(a, "scroll_y") }
+        "type" => .Write { text: text_at(a, "text") }
+        "wait" => .Wait { ms: 1000 }
+        _ => .Look
+    }
+}
+
 fn openai_error(e: std.json.Value) -> agent.ModelError {
     match text_at(e, "code") {
         "rate_limit_exceeded" => .RateLimited { retry_after_ms: .None }
@@ -184,6 +312,8 @@ fn ResponseReply.finish(a: ResponseReply) -> agent.Reply fails { agent.ModelErro
     let parts: Vec<agent.Part> = []
     if !a.items.is_empty() { parts.push(.Opaque { provider: OPENAI.clone(), json: std.text.join(a.items, ",") }) }
     for p in a.parts { parts.push(p.clone()) }
-    if !a.links.is_empty() { parts.push(.Sources { links: a.links.clone(), marks: a.marks.clone(), suggestions: "" }) }
+    if !a.links.is_empty() { parts.push(.Sources { links: a.links.clone(), marks: a.marks.clone(), suggestions: "" }) } else {
+        for query in a.searches { parts.push(uncited_search(query)) }
+    }
     agent.Reply { parts, stop, usage: a.usage }
 }

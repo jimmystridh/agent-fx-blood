@@ -1,0 +1,60 @@
+namespace agent.models
+
+/// Mistral's own API. `url` is plain HTTP to a local proxy that handles TLS and adds the key for
+/// `https://api.mistral.ai/v1/chat/completions`.
+pub layer agent.Model.Mistral(url: str): agent.Model
+    needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+{
+    fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
+        if beyond(request, false, false, []) is .Some(error) { fail failure(error, false) }
+        ask_chat(request, Call { url: url.clone(), body: mistral_body(request) })?
+    }
+}
+
+const MISTRAL_ID_LENGTH: u64 = 9
+
+/// Mistral only takes call IDs of nine letters and digits.
+fn mistral_id(id: str) -> str {
+    let fits = id.len() == MISTRAL_ID_LENGTH
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { fits = false }
+    }
+    if fits { id.clone() } else { sha256_hex(id)[0..MISTRAL_ID_LENGTH].clone() }
+}
+
+fn mistral_file(name: str, media_type: str, data: str) -> str {
+    if text_file(name, media_type, data) is .Some(text) { return "{\"type\":\"text\",\"text\":${quoted(text)}}" }
+    let address = match place_of(data) {
+        .Here => data_url(media_type, data)
+        .Address { url } => url.clone()
+        .AtProvider { .. } => return "{\"type\":\"text\",\"text\":${quoted(out_of_reach(name))}}"
+    }
+    if is_picture(media_type) { return "{\"type\":\"image_url\",\"image_url\":${quoted(address)}}" }
+    if is_sound(media_type) { return if place_of(data) is .Here { "{\"type\":\"input_audio\",\"input_audio\":\"$data\"}" } else { "{\"type\":\"input_audio\",\"input_audio\":${quoted(address)}}" } }
+    "{\"type\":\"document_url\",\"document_name\":${quoted(name)},\"document_url\":${quoted(address)}}"
+}
+
+fn push_mistral(mut out: Vec<str>, m: agent.Message, all: [agent.Message]) {
+    let shown: Vec<str> = []
+    let calls: Vec<str> = []
+    for p in m.parts {
+        if p is .ToolResult { id, content, is_error, .. } {
+            out.push("{\"role\":\"tool\",\"tool_call_id\":\"${mistral_id(id)}\",\"name\":${quoted(tool_called(all, id))},\"content\":${quoted(if is_error { "Error: $content" } else { result_text(content) })}}")
+        }
+        if p is .ToolCall { id, name, args } { calls.push("{\"id\":\"${mistral_id(id)}\",\"type\":\"function\",\"function\":{\"name\":${quoted(name)},\"arguments\":${quoted(args)}}}") }
+        if p is .Text { text } { shown.push("{\"type\":\"text\",\"text\":${quoted(text)}}") }
+        if p is .File { name, media_type, data, .. } { shown.push(mistral_file(name, media_type, data)) }
+    }
+    if m.role is .user { out.push("{\"role\":\"user\",\"content\":[${std.text.join(shown, ",")}]}") }
+    if m.role is .assistant { out.push("{\"role\":\"assistant\",\"content\":${quoted(m.text())}${if calls.is_empty() { "" } else { ",\"tool_calls\":[${std.text.join(calls, ",")}]" }}}") }
+}
+
+fn mistral_body(r: agent.Request) -> str {
+    let messages: Vec<str> = []
+    if !r.system.is_empty() { messages.push("{\"role\":\"system\",\"content\":${quoted(r.system)}}") }
+    for m in r.messages { push_mistral(mut messages, m, r.messages) }
+    let effort = if r.effort is .Some(e) { ",\"reasoning_effort\":\"${e.name()}\"" } else { "" }
+    let choice = choice_field(r, { t => "{\"type\":\"function\",\"function\":{\"name\":${quoted(t)}}}" })
+    "{\"model\":${quoted(r.model)},\"stream\":true,\"max_tokens\":${r.max_output_tokens},\"messages\":[${std.text.join(messages, ",")}]${chat_tools(r)}$choice$effort${sampling_fields(r)}${chat_format(r)}}"
+}

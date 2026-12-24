@@ -1,0 +1,187 @@
+namespace agent.models
+
+pub struct AwsKey { id: str, secret: str, session: str = "" }
+
+/// Supplies the key that requests to Amazon are signed with.
+pub shareable service AwsKeys { fn key() -> AwsKey fails { CredentialsError } }
+
+pub layer AwsKeys.Fixed(key: AwsKey): AwsKeys { fn key() -> AwsKey fails { CredentialsError } { key.clone() } }
+
+/// Where to trade a Google identity for a short-lived key. `role` is the ARN of a role that trusts this
+/// Google service account, and `sts_url` is plain HTTP to a local proxy for `https://sts.REGION.amazonaws.com`.
+pub struct AwsRole { role: str, sts_url: str, audience: str = "sts.amazonaws.com", identity_url: str = "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/identity" }
+
+struct KeptKey { key: AwsKey, until_s: u64 }
+
+/// Signs in to Amazon without a stored secret. The key is kept until shortly before it expires.
+pub layer AwsKeys.FromGoogle(role: AwsRole): AwsKeys needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let kept: std.sync.Shared<std.sync.Mutex<KeptKey>> = std.sync.Shared.new_mutex(KeptKey { key: AwsKey { id: "", secret: "" }, until_s: 0 })
+
+    fn key() -> AwsKey fails { CredentialsError } {
+        let now = std.sys.Clock.now() / 1000000000
+        let known = std.sync.Shared.with_mutex(kept, { k => if k.until_s > now + RENEW_BEFORE_MS / 1000 { Option<AwsKey>.Some(k.key.clone()) } else { Option<AwsKey>.None } })
+        if known is .Some(k) { return k.clone() }
+        let fresh = assume(role)?
+        std.sync.Shared.with_mutex(kept, { mut k => k.key = fresh.key.clone(); k.until_s = fresh.until_s })
+        fresh.key.clone()
+    }
+}
+
+fn assume(role: AwsRole) -> KeptKey needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { CredentialsError } {
+    let form = "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleSessionName=agents"
+    let answer = try {
+        let address = "${role.identity_url}?format=full"
+        std.url.push_query(mut address, "audience", role.audience)
+        let identity = fetch_text(http.ClientRequest.get(address).with_header("Metadata-Flavor", "Google")?, "the metadata server")?
+        push_field(mut form, "RoleArn", role.role)
+        push_field(mut form, "WebIdentityToken", identity.trim())
+        let sent = http.ClientRequest.post("${role.sts_url}/").with_text_body(form).with_header("Content-Type", "application/x-www-form-urlencoded")?.with_header("Accept", "application/json")?
+        std.json.Value.parse(fetch_text(sent, "Amazon's sign-in")?)?
+    } catch {
+        CredentialsError { why } => fail CredentialsError { why }
+        _ => fail CredentialsError { why: "Amazon's sign-in answered with something else than a key" }
+    }
+    let found = value_at(value_at(value_at(answer, "AssumeRoleWithWebIdentityResponse"), "AssumeRoleWithWebIdentityResult"), "Credentials")
+    let key = AwsKey { id: text_at(found, "AccessKeyId"), secret: text_at(found, "SecretAccessKey"), session: text_at(found, "SessionToken") }
+    if key.id.is_empty() || key.secret.is_empty() { fail CredentialsError { why: "Amazon's sign-in answered without a key" } }
+    KeptKey { key, until_s: whole_at(found, "Expiration").to_u64() }
+}
+
+fn hmac(key: [u8], data: str) -> Vec<u8> {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(std.bytes.of_str(data))
+    let out = m.finish()
+    out.to_vec()
+}
+
+fn sha256_hex(data: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(data))) }
+
+/// `path` as Amazon's signatures want it: encoded once for the address and once more to be signed.
+fn signed_path(path: str) -> str {
+    let out = ""
+    for segment in path.split("/") {
+        out.push("/")
+        std.url.encode_component(mut out, segment)
+    }
+    out[1..out.len()].clone()
+}
+
+/// The headers that sign a request without a query. `now_s` is the time in seconds since 1970, and `host`
+/// what Amazon sees as the request's host, whatever proxy is in between.
+fn aws_headers(key: AwsKey, place: str, service: str, host: str, path: str, body: str, now_s: i64) -> Vec<(str, str)> {
+    let when = aws_time(now_s)
+    let day = when[0..8].clone()
+    let body_hash = sha256_hex(body)
+    let (token_line, token_name) = if key.session.is_empty() { ("", "") } else { ("x-amz-security-token:${key.session}\n", ";x-amz-security-token") }
+    let names = "host;x-amz-content-sha256;x-amz-date$token_name"
+    let canonical = "POST\n${signed_path(path)}\n\nhost:$host\nx-amz-content-sha256:$body_hash\nx-amz-date:$when\n$token_line\n$names\n$body_hash"
+    let scope = "$day/$place/$service/aws4_request"
+    let step = hmac(std.bytes.of_str("AWS4${key.secret}"), day)
+    step = hmac(step, place)
+    step = hmac(step, service)
+    step = hmac(step, "aws4_request")
+    let signature = std.enc.hex_str(hmac(step, "AWS4-HMAC-SHA256\n$when\n$scope\n${sha256_hex(canonical)}"))
+    let headers: Vec<(str, str)> = [("X-Amz-Date", when), ("X-Amz-Content-Sha256", body_hash), ("Authorization", "AWS4-HMAC-SHA256 Credential=${key.id}/$scope, SignedHeaders=$names, Signature=$signature")]
+    if !key.session.is_empty() { headers.push(("X-Amz-Security-Token", key.session.clone())) }
+    headers
+}
+
+/// Like `20150830T123600Z`.
+fn aws_time(now_s: i64) -> str {
+    let date = std.time.format_date(std.time.civil_from_days(now_s / 86400)).replace("-", "")
+    let s = now_s % 86400
+    let two = std.text.show(100 + s / 3600)
+    let minutes = std.text.show(100 + s / 60 % 60)
+    let seconds = std.text.show(100 + s % 60)
+    "${date}T${two[1..3]}${minutes[1..3]}${seconds[1..3]}Z"
+}
+
+// ---- Event streams
+
+/// One message of Amazon's binary event streams.
+struct Frame { kind: str, is_error: bool, body: std.json.Value }
+
+const FRAME_START: u64 = 12
+const FRAME_END: u64 = 4
+const LARGEST_FRAME: u64 = 24000000
+
+fn number_in(bytes: [u8], at: u64, size: u64) -> u64 {
+    let n: u64 = 0
+    for i in at..at + size { n = n * 256 + bytes[i].to_u64() }
+    n
+}
+
+/// Takes the first message off `bytes`, if all of it is there.
+fn next_frame(mut bytes: Vec<u8>) -> Option<Frame> fails { agent.ModelError } {
+    if bytes.len() < FRAME_START { return .None }
+    let size = number_in(bytes, 0, 4)
+    let headers = number_in(bytes, 4, 4)
+    if size > LARGEST_FRAME || headers > size || size < FRAME_START + FRAME_END + headers { fail .Transport { why: "the provider sent a message that makes no sense" } }
+    if bytes.len() < size { return .None }
+    if std.hash.crc32(bytes[0..size - FRAME_END]).to_u64() != number_in(bytes, size - FRAME_END, 4) { fail .Transport { why: "a part of the answer was damaged on the way" } }
+    let (kind, is_error) = kind_in(bytes[FRAME_START..FRAME_START + headers])
+    let text = std.text.from_utf8_lossy(bytes[FRAME_START + headers..size - FRAME_END])
+    let body = if text.is_empty() { std.json.Value.Null } else { std.json.Value.parse(text) catch { std.json.Bad { .. } => fail .Transport { why: "the provider sent something that isn't JSON" } } }
+    bytes = bytes[size..bytes.len()].to_vec()
+    .Some(Frame { kind, is_error, body })
+}
+
+/// The type of a message and whether it's an error, from its headers. Only texts matter here.
+fn kind_in(headers: [u8]) -> (str, bool) {
+    let kind = ""
+    let is_error = false
+    let at: u64 = 0
+    while at + 1 < headers.len {
+        let name_end = at + 1 + headers[at].to_u64()
+        if name_end + 3 > headers.len || headers[name_end] != 7 { break }
+        let end = name_end + 3 + number_in(headers, name_end + 1, 2)
+        if end > headers.len { break }
+        let name = std.text.from_utf8_lossy(headers[at + 1..name_end])
+        let value = std.text.from_utf8_lossy(headers[name_end + 3..end])
+        if name == ":event-type" || name == ":exception-type" { kind = value.clone() }
+        if name == ":error-code" { kind = value.clone() }
+        if name == ":message-type" && value != "event" { is_error = true }
+        at = end
+    }
+    (kind, is_error)
+}
+
+/// Sends the request and passes each message of the event stream to `take` until it is done.
+fn stream_frames(request: http.ClientRequest, take: (str, std.json.Value) -> Step) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { agent.ModelError } {
+    let failure: Option<agent.ModelError> = .None
+    provide { http.TlsNone } {
+        try {
+            let s = http.HttpStream.open(request, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+            defer http.HttpStream.close(move s)
+            if s.is_ok() {
+                let waiting: Vec<u8> = []
+                let is_over = false
+                while !is_over && s.next_chunk()? is .Some(chunk) {
+                    for b in chunk { waiting.push(b) }
+                    while !is_over {
+                        let read: Result<Option<Frame>, agent.ModelError> = try next_frame(mut waiting)
+                        if read is .Err(error) { failure = .Some(error.clone()); is_over = true; break }
+                        let .Ok(.Some(f)) = read else { break }
+                        let step = if f.is_error { Step.Failed { error: aws_error(f.kind, text_at(f.body, "message")) } } else { take(f.kind, f.body) }
+                        if step is .More { continue }
+                        is_over = true
+                        if step is .Failed { error } { failure = .Some(error.clone()) }
+                    }
+                }
+            } else {
+                let body = s.read_all_text()?
+                failure = .Some(error_for(s.status(), s.header("Retry-After"), body))
+            }
+        } catch { error => fail .Transport { why: std.text.show(error) } }
+    }
+    if failure is .Some(error) { fail error.clone() }
+}
+
+fn aws_error(kind: str, message: str) -> agent.ModelError {
+    match std.text.ascii_lower_str(kind) {
+        "throttlingexception" => .RateLimited { retry_after_ms: .None }
+        "internalserverexception" | "serviceunavailableexception" | "modelstreamerrorexception" => .Overloaded
+        "modeltimeoutexception" => .Timeout
+        _ => rejected(shortened(message))
+    }
+}

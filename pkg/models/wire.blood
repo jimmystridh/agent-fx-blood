@@ -63,11 +63,36 @@ fn stream(call: Call, take: (std.json.Value) -> Step)
 /// A text file as part of the message. Pictures and PDFs have forms of their own in every API.
 fn text_file(name: str, media_type: str, data: str) -> Option<str> {
     if data.is_empty() { return .Some("[The file $name is no longer available.]") }
+    if !(place_of(data) is .Here) { return .None }
     if !media_type.starts_with("text/") && media_type != "application/json" { return .None }
     let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)
     let text = if bytes is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
     .Some("<file name=${quoted(name)}>\n$text\n</file>")
 }
+
+/// Where the content of a file is. See [[agent.Part]].
+@derive(std.Eq, std.Show)
+enum Place { Here, Address { url: str }, AtProvider { provider: str, id: str } }
+
+const LONGEST_SCHEME: u64 = 12
+
+fn place_of(data: str) -> Place {
+    for i in 0..std.num.min(data.len(), LONGEST_SCHEME) {
+        if data.byte(i) != ':' { continue }
+        let scheme = data[0..i]
+        if scheme == "https" || scheme == "http" || scheme == "gs" { return .Address { url: data.clone() } }
+        return .AtProvider { provider: scheme.clone(), id: data[i + 1..data.len()].clone() }
+    }
+    .Here
+}
+
+/// Tells a model about a file that is kept somewhere else than it can look.
+fn out_of_reach(name: str) -> str { "[The file $name is kept where this model can't read it. Tell the user so.]" }
+
+const UNSEEN_PICTURE: str = "[A picture, which this model can't be shown]"
+
+/// A tool's result as text, for formats without pictures in results.
+fn result_text(content: str) -> str { if agent.picture_in(content).is_some() { UNSEEN_PICTURE.clone() } else { content.clone() } }
 
 fn data_url(media_type: str, data: str) -> str { "data:$media_type;base64,$data" }
 
@@ -85,15 +110,48 @@ fn is_sound(media_type: str) -> bool { media_type.starts_with("audio/") }
 fn is_picture(media_type: str) -> bool { media_type.starts_with("image/") }
 
 /// Notes that the text up to `end` relies on a page, which is listed once however often it's cited.
-fn note_page(mut links: Vec<agent.Link>, mut marks: Vec<agent.Mark>, title: str, url: str, end: u64) {
-    let at = links.find_index({ l => l.url == url }) ?? links.len()
-    if at == links.len() { links.push(agent.Link { title: title.clone(), url: url.clone() }) }
+fn note_page(mut links: Vec<agent.Link>, mut marks: Vec<agent.Mark>, title: str, url: str, end: u64) { note_link(mut links, mut marks, agent.Link { title: title.clone(), url: url.clone() }, end) }
+
+fn note_link(mut links: Vec<agent.Link>, mut marks: Vec<agent.Mark>, link: agent.Link, end: u64) {
+    let at = links.find_index({ l => l.url == link.url && l.file == link.file && l.page == link.page && l.quote == link.quote }) ?? links.len()
+    if at == links.len() { links.push(link.clone()) }
     if !marks.any({ m => m.end == end && m.link == at }) { marks.push(agent.Mark { end, link: at }) }
 }
 
 const NO_WEB_SEARCH: str = "this model can't search the web here"
 const NO_CODE: str = "this model can't run code here"
 
+/// What a request asks for that a provider can't do, if anything. `offers` are the kinds that it can.
+fn beyond(r: agent.Request, web_search: bool, run_code: bool, offers: [str]) -> Option<agent.ModelError> {
+    if r.web_search && !web_search { return .Some(.BadRequest { why: NO_WEB_SEARCH }) }
+    if r.run_code && !run_code { return .Some(.BadRequest { why: NO_CODE }) }
+    for t in r.remote {
+        let (kind, what) = match t {
+            .FileSearch { .. } => ("files", "search files at its provider")
+            .DrawPictures { .. } => ("pictures", "draw pictures")
+            .Mcp { .. } => ("mcp", "use MCP servers by itself")
+        }
+        let offered = false
+        for o in offers { if o == kind { offered = true } }
+        if !offered { return .Some(.BadRequest { why: "this model can't $what here" }) }
+    }
+    .None
+}
+
+/// A search that the reply gives no source for. The model has read what it found all the same.
+fn uncited_search(query: str) -> agent.Part { .Used { name: "web_search", args: "{\"query\":${quoted(query)}}", output: "", failed: false } }
+
+fn strings(all: Vec<str>) -> str {
+    let quotes: Vec<str> = []
+    for a in all { quotes.push(quoted(a)) }
+    "[${std.text.join(quotes, ",")}]"
+}
+
+fn value_at(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(found) { found.to_owned() } else { std.json.Value.Null } }
+
+fn whole_at(v: std.json.Value, key: str) -> i64 { if v.get_view(key) is .Some(found) { found.as_i64() ?? (found.as_f64() ?? 0.0).to_i64() } else { 0 } }
+
+fn is_computer(t: agent.ToolSpec) -> bool { t.name == agent.COMPUTER }
 /// Passes on what has been thought since the last time.
 fn show_thought(step: str, mut thought: str) needs { agent.Events } {
     if !thought.is_empty() { agent.Events.emit(step, .ThoughtDelta { text: std.mem.replace(mut thought, "") }) }
@@ -116,7 +174,7 @@ fn error_message(body: str) -> str {
     let parsed = try std.json.Value.parse(body)
     let found = if parsed is .Ok(v) {
         let error: Option<std.json.Value> = if v.is_array() { (try v.at(0)).ok() } else { .Some(v.clone()) }
-        if error is .Some(e) && e.get_view("error") is .Some(inner) { text_at(inner.to_owned(), "message") } else { "" }
+        if error is .Some(e) && e.get_view("error") is .Some(inner) { text_at(inner.to_owned(), "message") } else if error is .Some(e) { text_at(e, "message") } else { "" }
     } else { "" }
     shortened(if found.is_empty() { body.trim().clone() } else { found })
 }
