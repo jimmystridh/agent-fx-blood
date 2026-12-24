@@ -82,6 +82,19 @@ http://127.0.0.1:{$EGRESS_PORT:8081} {
 			flush_interval -1
 		}
 	}
+	# Telegram, used only when the server is given TELEGRAM_URL. The bot's token stays in here.
+	handle_path /telegram/api/* {
+		rewrite * /bot{$TELEGRAM_TOKEN}{uri}
+		reverse_proxy https://api.telegram.org {
+			header_up Host {upstream_hostport}
+		}
+	}
+	handle_path /telegram/file/* {
+		rewrite * /file/bot{$TELEGRAM_TOKEN}{uri}
+		reverse_proxy https://api.telegram.org {
+			header_up Host {upstream_hostport}
+		}
+	}
 	# Traces, used only when the server is given TRACES_URL.
 	handle /traces/google {
 		rewrite * /v1/traces

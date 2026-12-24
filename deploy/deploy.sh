@@ -17,5 +17,6 @@ gcloud auth print-access-token | docker login -u oauth2accesstoken --password-st
 docker push --quiet "$images/server:$version"
 docker push --quiet "$images/gateway:$version"
 
-sed -e "s/:VERSION/:$version/" -e "s/PROJECT_ID/$PROJECT_ID/g" -e "s/PROJECT_NUMBER/$PROJECT_NUMBER/g" -e "s/REGION/$REGION/g" deploy/service.yaml > "$DOCKER_CONFIG/service.yaml"
+if [ -n "${TELEGRAM_USERS:-}" ]; then telegram="s|#telegram ||; s|TELEGRAM_PEOPLE|$TELEGRAM_USERS|"; else telegram="/#telegram /d"; fi
+sed -e "$telegram" -e "s/:VERSION/:$version/" -e "s/PROJECT_ID/$PROJECT_ID/g" -e "s/PROJECT_NUMBER/$PROJECT_NUMBER/g" -e "s/REGION/$REGION/g" deploy/service.yaml > "$DOCKER_CONFIG/service.yaml"
 gcloud run services replace "$DOCKER_CONFIG/service.yaml" --project "$PROJECT_ID" --region "$REGION" --quiet

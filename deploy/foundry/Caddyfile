@@ -1,0 +1,55 @@
+# Stands between the hosted agent and the network, in both directions. See deploy/Caddyfile.
+{
+	admin off
+	auto_https off
+	persist_config off
+	log {
+		level ERROR
+	}
+	# The platform stops the whole container at once, and answers in progress still need this.
+	shutdown_delay 6s
+	grace_period 2s
+}
+
+# In: the platform's own headers go on to the agent server. It accepts 32 headers of 8 KB in total.
+http://:{$PORT:8088} {
+	request_body {
+		max_size 15MB
+	}
+	reverse_proxy 127.0.0.1:{$SERVER_PORT:8090} {
+		flush_interval -1
+		header_up -Cookie
+		header_up -Authorization
+		header_up -X-Client-*
+		header_up -X-Forwarded-*
+		header_up -Forwarded
+		header_up -X-Ms-*
+		header_up -X-Envoy-*
+		header_up -Traceparent
+		header_up -Tracestate
+		header_up -Baggage
+		header_up -Via
+		header_up -Sec-*
+		header_up -Accept-*
+		header_up -User-Agent
+		header_up -Referer
+		header_up -Origin
+	}
+}
+
+# Out: TLS to the project and to Microsoft's sign-in, and to nothing else.
+http://127.0.0.1:{$EGRESS_PORT:8081} {
+	handle_path /project/* {
+		rewrite * {$PROJECT_PATH}{uri}
+		reverse_proxy {$PROJECT_ORIGIN} {
+			header_up Host {upstream_hostport}
+			flush_interval -1
+		}
+	}
+	handle_path /entra/* {
+		reverse_proxy https://login.microsoftonline.com {
+			header_up Host {upstream_hostport}
+		}
+	}
+	respond 404
+}

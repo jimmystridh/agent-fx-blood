@@ -83,6 +83,24 @@ fn sign(history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome 
     }
 }
 
+/// Where to go.
+@derive(std.Json, agent.Schema)
+struct Trip {
+    /// The city
+    to: str
+    nights: u64
+    with_breakfast: Option<bool>
+}
+
+/// Has a person fill in a form.
+fn trip(history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome needs { agent.Model, agent.Toolbox, agent.Events, std.tasks.Tasks } fails { agent.RunError } {
+    provide { agent.Steps.Of(progress) } {
+        let answer = agent.ask_person<Trip>("where", "Where do you want to go?")?
+        let plan = if answer.value is .Some(t) { "${t.nights} nights in ${t.to}" } else { "stay at home" }
+        agent.resume(agent.Config { model: "mock", system: plan }, history, progress)?
+    }
+}
+
 /// Asks two at the same time and has the outcome checked until the checker says it's good.
 fn drawn() -> agent.Graph {
     let g = agent.Graph.side_by_side("begin", ["left", "right"], "check")
@@ -123,7 +141,18 @@ layer agent.Model.Artist: agent.Model needs { agent.Events } {
     }
 }
 
-const PROVIDERS: Vec<str> = ["claude", "claude-direct", "responses", "azure"]
+const PROVIDERS: Vec<str> = ["claude", "claude-direct", "responses", "azure", "bedrock", "mistral", "foundry", "foundry-agent", "foundry-hosted", "azure-service", "azure-machine", "azure-cluster", "openai-tools", "claude-tools", "kept"]
+
+/// Says what was done to it, and shows a red dot.
+layer agent.Computer.Pretended: agent.Computer {
+    fn act(action: agent.Action) fails { agent.ToolError } { if action is .Write { text } && text == "break" { fail agent.ToolError { why: "the computer is broken" } } }
+    fn look() -> agent.Screen fails { agent.ToolError } { agent.Screen { media_type: "image/png", data: std.enc.base64_decode_vec(std.bytes.of_str(RED_DOT), .Standard) catch { std.Malformed { .. } => fail agent.ToolError { why: "the screen is broken" } } } }
+}
+
+fn remote_tools(asks: bool) -> Vec<agent.RemoteTool> {
+    let shared: agent.RemoteTool = .Mcp { name: "wiki", url: "https://example.com/mcp", token: "secret", only: ["search"], approval: if asks { .EachCall } else { .NoCall } }
+    if asks { [.FileSearch { stores: ["vs_1"], most_results: 3 }, .DrawPictures { size: "1024x1024" }, shared] } else { [shared] }
+}
 
 @derive(std.Json, agent.Schema, std.Copy)
 struct Count { count: u64 }
@@ -140,17 +169,42 @@ fn talk(config: agent.Config, history: Vec<agent.Message>, progress: agent.Progr
 }
 
 /// The same agent on every model provider, against stand-ins under `PROVIDERS_URL`.
-fn on_provider(name: str, url: str, history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome
-    needs { agent.Toolbox, agent.Events, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.RunError }
+fn on_provider(name: str, url: str, token_file: str, history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome
+    needs { agent.Toolbox, agent.Events, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, http.HostLookup } fails { agent.RunError }
 {
     let config = agent.Config { model: "test-model", system: "Be \"brief\".", effort: .Some(.low) }
     match name {
         "claude" => provide { agent.models.Credentials.Fixed("google-token"), agent.Model.ClaudeOnGoogle("$url/google/publishers/anthropic/models") } { talk(config, history, progress)? }
         "claude-direct" => provide { agent.models.Credentials.AddedByProxy, agent.Model.Claude("$url/anthropic/v1/messages") } { talk(config, history, progress)? }
         "responses" => provide { agent.models.Credentials.AddedByProxy, agent.Model.OpenAiResponses("$url/openai/v1/responses") } { talk(config, history, progress)? }
+        "bedrock" => {
+            let role = agent.models.AwsRole { role: "arn:aws:iam::1:role/agents", sts_url: "$url/sts", identity_url: "$url/metadata/identity" }
+            provide { agent.models.AwsKeys.FromGoogle(role), agent.Model.Bedrock("$url/aws", "eu-north-1") } { talk(agent.Config { model: "eu.anthropic.claude-sonnet-5-6", system: "Be \"brief\".", effort: .Some(.low) }, history, progress)? }
+        }
+        "azure-service" => provide { agent.models.Credentials.Azure(agent.models.AzureIdentity { endpoint: "$url/identity", header: "only-here" }), agent.Model.Foundry("$url/project") } { talk(config, history, progress)? }
+        "azure-machine" => provide { agent.models.Credentials.Azure(agent.models.AzureIdentity { client: "client-2", machine_url: "$url/identity" }), agent.Model.Foundry("$url/project") } { talk(config, history, progress)? }
+        "azure-cluster" => {
+            let who = agent.models.AzureIdentity { token_file: token_file.clone(), app: agent.models.EntraApp { login_url: "$url/entra", tenant: "tenant-1", client: "client-1" } }
+            provide { agent.models.Credentials.Azure(who), agent.Model.Foundry("$url/project") } { talk(config, history, progress)? }
+        }
+        "mistral" => provide { agent.models.Credentials.AddedByProxy, agent.Model.Mistral("$url/mistral/v1/chat/completions") } { talk(config, history, progress)? }
+        "openai-tools" => provide { agent.models.Credentials.AddedByProxy, agent.Model.OpenAiResponses("$url/openai/v1/responses"), agent.Computer.Pretended, agent.Toolbox.OfComputer(false) } {
+            talk(agent.Config { model: "test-model", remote: remote_tools(true), run_code: true }, history, progress)?
+        }
+        "claude-tools" => provide { agent.models.Credentials.AddedByProxy, agent.Model.Claude("$url/anthropic/v1/messages"), agent.Computer.Pretended, agent.Toolbox.OfComputer(false) } {
+            talk(agent.Config { model: "test-model", remote: remote_tools(false), run_code: true, web_search: true, cites_files: true }, history, progress)?
+        }
+        "kept" => provide { agent.models.Credentials.AddedByProxy, agent.models.KeptFiles.OpenAi("$url/openai/v1", 24), agent.Model.OpenAiResponses("$url/openai/v1/responses"), agent.Model.KeepingFiles(10) } { talk(config, history, progress)? }
         _ => {
             let app = agent.models.EntraApp { login_url: "$url/entra", tenant: "tenant-1", client: "client-1", identity_url: "$url/metadata/identity" }
-            provide { agent.models.Credentials.Entra(app), agent.Model.OpenAiResponses("$url/azure/openai/v1/responses") } { talk(config, history, progress)? }
+            provide { agent.models.Credentials.Entra(app) } {
+                match name {
+                    "foundry" => provide { agent.Model.Foundry("$url/project") } { talk(config, history, progress)? }
+                    "foundry-agent" => provide { agent.Model.FoundryAgent("$url/project", "helper", "2") } { talk(config, history, progress)? }
+                    "foundry-hosted" => provide { agent.Model.FoundryHostedAgent("$url/project", "helper") } { talk(config, history, progress)? }
+                    _ => provide { agent.Model.OpenAiResponses("$url/azure/openai/v1/responses") } { talk(config, history, progress)? }
+                }
+            }
         }
     }
 }
@@ -164,10 +218,21 @@ fn Tried.server(t: Tried) -> agent.mcp.Server {
     agent.mcp.Server { name: "tried", reach, only: t.only.clone(), cache_folder: t.cache_folder.clone(), start_ms: t.start_ms, call_ms: t.call_ms, with_prompts: t.with_prompts, with_resources: t.with_resources, approval: if t.asks_first { .UnlessReadOnly } else { .Never } }
 }
 
-layer TestAgents(providers_url: str, tried: str): agent.server.Agents
+/// Runs the workflow in the file `FLOW_FILE`, whose agents all answer like "trouble".
+///
+/// `code` is how to run Claude Code, in the folder `CLAUDE_FOLDER`.
+struct Filed { flow: Option<agent.files.Flow> = .None, reach: Vec<agent.reach.Allowed> = [], code: Option<agent.claude_code.Code> = .None, token_file: str = "" }
+
+layer agent.files.FlowAgents.Mock: agent.files.FlowAgents needs { agent.Model, agent.Toolbox, agent.Events, agent.Steps, std.tasks.Tasks } {
+    fn answer(step: str, name: str, said: Vec<agent.Message>, given: Vec<(str, str)>) -> str fails { agent.RunError } {
+        agent.ask_after(step, agent.Config { model: "mock", system: agent.files.with_given(name, given) }, said.slice(0, said.len() - 1), said[said.len() - 1].text())?.trim()
+    }
+}
+
+layer TestAgents(providers_url: str, tried: str, filed: Filed): agent.server.Agents
     needs { agent.Model, agent.Events, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, http.HostLookup }
 {
-    fn list() -> Vec<agent.server.AgentInfo> { [agent.server.AgentInfo { name: "trouble", about: "Uses tools that go wrong" }, agent.server.AgentInfo { name: "artist", about: "Thinks aloud and draws" }, agent.server.AgentInfo { name: "flow", about: "Plans, looks things up and sums up" }, agent.server.AgentInfo { name: "graph", about: "Goes in a circle once" }, agent.server.AgentInfo { name: "brief", about: "Shortens what was said before" }, agent.server.AgentInfo { name: "sign", about: "Waits for a signature" }] }
+    fn list() -> Vec<agent.server.AgentInfo> { [agent.server.AgentInfo { name: "trouble", about: "Uses tools that go wrong" }, agent.server.AgentInfo { name: "artist", about: "Thinks aloud and draws" }, agent.server.AgentInfo { name: "flow", about: "Plans, looks things up and sums up" }, agent.server.AgentInfo { name: "graph", about: "Goes in a circle once" }, agent.server.AgentInfo { name: "brief", about: "Shortens what was said before" }, agent.server.AgentInfo { name: "sign", about: "Waits for a signature" }, agent.server.AgentInfo { name: "careful", about: "Doesn't trust what it reads" }, agent.server.AgentInfo { name: "trip", about: "Asks where to go" }] }
     fn run(name: str, caller: agent.server.Caller, history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome fails { agent.RunError } {
         if name == "mcp" {
             let server = std.json.decode<Tried>(tried) catch { std.json.Bad { .. } => fail .UnknownAgent { name: "mcp without MCP_SERVER" } }
@@ -176,10 +241,14 @@ layer TestAgents(providers_url: str, tried: str): agent.server.Agents
         if name == "artist" { return provide { agent.Toolbox.Empty, agent.Model.Artist } { agent.resume(agent.Config { model: "mock" }, history, progress)? } }
         if name == agent.server.READER { return provide { agent.Toolbox.Empty } { agent.resume(agent.Config { model: "mock", system: "read" }, history, progress)? } }
         provide { Trouble.Live(caller), agent.server.Memory.OnServer, agent.server.Documents.OnServer, agent.Toolbox.Empty, Trouble.Tools, agent.server.Memory.Tools, agent.server.Documents.Tools, agent.Toolbox.Brought(caller) } {
-            if PROVIDERS.contains(name) { return on_provider(name, providers_url, history, progress)? }
+            if PROVIDERS.contains(name) { return on_provider(name, providers_url, filed.token_file, history, progress)? }
             if name == "flow" { return flow(history, progress)? }
             if name == "sign" { return sign(history, progress)? }
+            if name == "trip" { return trip(history, progress)? }
+            if name == "careful" { return agent.resume(agent.Config { model: "mock", guard: .Some(agent.Guard {}), keeps_todos: true, asks_user: true, until: .TodosDone { most_rounds: 2 } }, history, progress)? }
             if name == "graph" { return graph(history, progress)? }
+            if name == "coder" && filed.code is .Some(code) { return agent.claude_code.resume(code, history, progress)? }
+            if name == "filed" && filed.flow is .Some(f) { return provide { agent.Steps.Of(progress), agent.files.Outside.At(filed.reach), agent.files.FlowAgents.Mock } { agent.files.run_flow(f, history, progress)? } }
             if name == "brief" { return agent.resume(agent.Config { model: "mock", shorten_above: 60 }, history, progress)? }
             if name != "trouble" { fail .UnknownAgent { name: name.clone() } }
             agent.resume(caller.fit(agent.Config { model: "mock", system: caller.introduction() }), history, progress)?
@@ -204,7 +273,17 @@ pub fn main() -> u8 {
         let url = std.sys.Env.var("MODEL_URL") ?? ""
         let providers_url = std.sys.Env.var("PROVIDERS_URL") ?? ""
         let tried = std.sys.Env.var("MCP_SERVER") ?? ""
-        provide { http.DnsLookup, agent.Events.ToServer, agent.models.Credentials.Fixed("test"), agent.Model.OpenAiChat(url), agent.Model.Retry(agent.RetryPolicy {}), TestAgents(providers_url, tried), Guarded } {
+        let filed = Filed { reach: agent.reach.allowed_in(std.sys.Env.var("FLOW_REACH") ?? "") ?? [], token_file: std.sys.Env.var("TOKEN_FILE") ?? "" }
+        if std.sys.Env.var("FLOW_FILE") is .Some(path) {
+            let text = std.sys.Fs.read_text(path) ?? ""
+            let read = try agent.files.parse_flow(text, path)
+            match read {
+                .Ok(f) => filed.flow = .Some(f.clone())
+                .Err(e) => { std.sys.Stdio.eprintln("can't start: $path: ${e.why}"); return 1 }
+            }
+        }
+        if std.sys.Env.var("CLAUDE_FOLDER") is .Some(folder) { filed.code = .Some(agent.claude_code.Code { folder, program: std.sys.Env.var("CLAUDE_PROGRAM") ?? "claude", model: "claude-opus-5-6", system: "You are a test.", tools: .Some(["Bash", "Read", "AskUserQuestion"]), env: agent.claude_code.usual_env([]) }) }
+        provide { http.DnsLookup, agent.Events.ToServer, agent.models.Credentials.Fixed("test"), agent.Model.OpenAiChat(url), agent.Model.Retry(agent.RetryPolicy {}), TestAgents(providers_url, tried, filed), Guarded } {
             agent.server.run_app()
         }
     }

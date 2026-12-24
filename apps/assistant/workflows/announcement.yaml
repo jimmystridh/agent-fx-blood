@@ -1,0 +1,38 @@
+# Asks who an announcement is for, writes it and has it proofread.
+kind: Workflow
+name: Announcement
+description: Asks who it's for, then writes and proofreads an announcement
+trigger:
+  kind: OnConversationStart
+  id: announcement
+  actions:
+
+    - kind: Question
+      id: ask_readers
+      variable: Local.Readers
+      prompt: Who is the announcement for?
+      choices: [The whole company, My department, My team, Customers]
+      autoSend: false
+
+    - kind: Question
+      id: ask_length
+      variable: Local.Length
+      prompt: How long should it be?
+      choices: [{value: at most two sentences, label: Two sentences}, {value: one short paragraph, label: A paragraph}, {value: at most half a page, label: Half a page}]
+      allowFreeText: false
+      defaultValue: one short paragraph
+      autoSend: false
+
+    - kind: InvokeAzureAgent
+      id: write
+      agent: {name: Writer}
+      conversationId: =System.ConversationId
+      input:
+        messages: =UserMessage("Write an announcement about this. Its readers are " & Local.Readers & ", and it should be " & Local.Length & ".")
+      output: {response: Local.Draft, autoSend: false}
+
+    - kind: InvokeAzureAgent
+      id: proofread
+      agent: {name: Proofreader}
+      input:
+        messages: =UserMessage(Local.Draft)

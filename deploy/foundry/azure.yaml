@@ -1,0 +1,47 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/Azure/azure-dev/main/schemas/v1.0/azure.yaml.json
+
+requiredVersions:
+  azd: '>=1.36.0'
+  extensions:
+    azure.ai.agents: '>=1.0.0-beta.20'
+    azure.ai.projects: '>=1.0.0-beta.14'
+name: blood-agent
+services:
+  ai-project:
+    host: azure.ai.project
+    deployments:
+      - name: gpt-4.1-mini
+        model:
+          format: OpenAI
+          name: gpt-4.1-mini
+          version: '2025-04-14'
+        sku:
+          name: GlobalStandard
+          capacity: 10
+  blood-agent:
+    host: azure.ai.agent
+    project: ../..
+    language: docker
+    docker:
+      path: deploy/foundry/Dockerfile
+      context: .
+      platform: linux/amd64
+      remoteBuild: true
+    uses:
+      - ai-project
+    kind: hosted
+    name: blood-agent
+    description: A dice player written in Blood.
+    protocols:
+      - protocol: responses
+        version: 2.0.0
+      - protocol: invocations
+        version: 2.0.0
+    env:
+      MODEL_DEPLOYMENT_NAME: gpt-4.1-mini
+    container:
+      resources:
+        cpu: '0.5'
+        memory: 1Gi
+infra:
+  provider: microsoft.foundry

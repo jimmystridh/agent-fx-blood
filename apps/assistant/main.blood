@@ -49,6 +49,9 @@ fn config(provider: str, model: str, instructions: str = INSTRUCTIONS) -> agent.
 /// Who asks, and what an agent has to work with.
 struct Desk { caller: agent.server.Caller, at: Providers, tools: ToolServers, local_token: str, history: Vec<agent.Message>, shelf: Shelf }
 
+/// What an agent from a file has to do: answer the user, or do one step of a workflow in a conversation of its own.
+enum Work { Whole { progress: agent.Progress }, Step { name: str, said: Vec<agent.Message> } }
+
 /// Nobody can search documents that aren't there.
 fn Desk.unusable_document_tools(d: Desk) -> Vec<str> { if d.caller.documents.is_empty() { agent.server.DOCUMENT_TOOLS } else { [] } }
 
@@ -122,8 +125,8 @@ fn claude(d: Desk, models: Vec<str>, progress: agent.Progress, colleagues: Vec<a
 }
 
 /// An agent that is described in a file. It gets only the tools that its file names.
-fn described(file: agent.files.AgentFile, d: Desk, progress: agent.Progress) -> agent.Outcome
-    needs { agent.Events, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup } fails { agent.RunError }
+fn described(file: agent.files.AgentFile, d: Desk, work: Work) -> agent.Outcome
+    needs { agent.Events, agent.Steps, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup } fails { agent.RunError }
 {
     let config = d.caller.fit(file.config)
     config.provider = "gcp.vertex_ai"
@@ -148,10 +151,53 @@ fn described(file: agent.files.AgentFile, d: Desk, progress: agent.Progress) -> 
         agent.Toolbox.Brought(d.caller),
     } {
         if is_claude {
-            provide { agent.Model.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}) } { agent.resume(config, d.history, progress)? }
+            provide { agent.Model.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}) } { work.done(config, d.history)? }
         } else {
-            provide { agent.Model.Gemini(d.at.gemini_url()), agent.Model.Retry(agent.RetryPolicy {}) } { agent.resume(config, d.history, progress)? }
+            provide { agent.Model.Gemini(d.at.gemini_url()), agent.Model.Retry(agent.RetryPolicy {}) } { work.done(config, d.history)? }
         }
+    }
+}
+
+fn Work.done(w: Work, config: agent.Config, history: Vec<agent.Message>) -> agent.Outcome needs { agent.Model, agent.Toolbox, agent.Events, agent.Steps, std.tasks.Tasks } fails { agent.RunError } {
+    match w {
+        .Whole { progress } => agent.resume(config, history, progress)?
+        .Step { name, said } => {
+            let text = agent.ask_after(name, config, said.slice(0, said.len() - 1), said[said.len() - 1].text())?
+            agent.Outcome { text, stop: .EndTurn, added: [], usage: agent.Usage {}, turns: 0 }
+        }
+    }
+}
+
+/// The agents in the files, for workflows in files.
+layer agent.files.FlowAgents.OnShelf(d: Desk): agent.files.FlowAgents
+    needs { agent.Events, agent.Steps, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup }
+{
+    fn answer(step: str, name: str, said: Vec<agent.Message>, given: Vec<(str, str)>) -> str fails { agent.RunError } {
+        let .Some(at) = d.shelf.agents.find_index({ a => a.name == name }) else { fail .UnknownAgent { name: name.clone() } }
+        let file = d.shelf.agents[at].clone()
+        file.config.system = agent.files.with_given(file.config.system, given)
+        described(file, d, .Step { name: step.clone(), said: said.clone() })?.text
+    }
+}
+
+/// A workflow that is described in a file. Besides the agents in files it can use the assistant's own tools,
+/// and only the addresses that this program allows.
+fn workflow(flow: agent.files.Flow, d: Desk, progress: agent.Progress) -> agent.Outcome
+    needs { agent.Events, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup } fails { agent.RunError }
+{
+    provide {
+        agent.Steps.Of(progress),
+        Calendar.Live,
+        agent.server.Memory.OnServer,
+        agent.server.Documents.OnServer,
+        agent.Toolbox.Empty,
+        Calendar.Tools,
+        agent.server.Memory.Tools,
+        agent.server.Documents.Tools,
+        agent.files.Outside.At(d.shelf.reach),
+        agent.files.FlowAgents.OnShelf(d),
+    } {
+        agent.files.run_flow(flow, d.history, progress)?
     }
 }
 
@@ -162,13 +208,16 @@ fn Desk.server_of(d: Desk, file: agent.files.AgentFile, i: u64) -> agent.mcp.Ser
     if i < file.servers.len() { d.tools.server(file.servers[i].name, file.servers[i].url, file.servers[i].only, 50000, file.servers[i].approval) } else { d.tools.server("none", "") }
 }
 
-/// What is kept in files: the folders are named by `AGENTS_DIR` and `SKILLS_DIR`.
-struct Shelf { agents: Vec<agent.files.AgentFile> = [], skills: Vec<agent.files.Skill> = [] }
+/// What is kept in files: the folders are named by `AGENTS_DIR`, `SKILLS_DIR` and `WORKFLOWS_DIR`. Workflows
+/// reach only the addresses in `WORKFLOWS_REACH`.
+struct Shelf { agents: Vec<agent.files.AgentFile> = [], skills: Vec<agent.files.Skill> = [], flows: Vec<agent.files.Flow> = [], reach: Vec<agent.reach.Allowed> = [] }
 
 fn Shelf.read() -> Shelf needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { agent.files.BadFile } {
     let agents = setting("AGENTS_DIR")
     let skills = setting("SKILLS_DIR")
-    let shelf = Shelf { agents: if agents.is_empty() { [] } else { agent.files.agents_in(agents)? }, skills: if skills.is_empty() { [] } else { agent.files.skills_in(skills)? } }
+    let flows = setting("WORKFLOWS_DIR")
+    let .Some(reach) = agent.reach.allowed_in(setting("WORKFLOWS_REACH")) else { fail agent.files.BadFile { path: "WORKFLOWS_REACH", why: "it has to be a list such as https://api.example.com=http://127.0.0.1:9000" } }
+    let shelf = Shelf { agents: if agents.is_empty() { [] } else { agent.files.agents_in(agents)? }, skills: if skills.is_empty() { [] } else { agent.files.skills_in(skills)? }, flows: if flows.is_empty() { [] } else { agent.files.flows_in(flows)? }, reach }
     for a in shelf.agents {
         if !PROVIDERS.contains(a.provider) { fail agent.files.BadFile { path: a.name.clone(), why: "the model's provider has to be Google or Anthropic" } }
         if a.servers.len() > MOST_SERVERS { fail agent.files.BadFile { path: a.name.clone(), why: "it has more than $MOST_SERVERS MCP servers" } }
@@ -176,6 +225,10 @@ fn Shelf.read() -> Shelf needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails 
         if !a.api.is_empty() { fail agent.files.BadFile { path: a.name.clone(), why: "the model's apiType can't be chosen" } }
         if a.provider == "Anthropic" && (a.config.web_search || a.config.run_code) { fail agent.files.BadFile { path: a.name.clone(), why: "Claude can't use web_search or code_interpreter on Google Cloud" } }
         provide { Calendar.Live, agent.server.Server.Absent, agent.server.Memory.OnServer, agent.server.Documents.OnServer, agent.Toolbox.Empty, Calendar.Tools, agent.server.Memory.Tools, agent.server.Documents.Tools, agent.Toolbox.Skills(shelf.skills) } { a.check_tools()? }
+    }
+    for f in shelf.flows {
+        if f.name.is_empty() || BUILT_IN.contains(f.name) || shelf.agents.any({ a => a.name == f.name }) { fail agent.files.BadFile { path: f.name.clone(), why: "a workflow needs a name that no agent has" } }
+        for name in f.agents() { if !shelf.agents.any({ a => a.name == name }) { fail agent.files.BadFile { path: f.name.clone(), why: "there is no agent called $name in the files" } } }
     }
     shelf
 }
@@ -210,6 +263,7 @@ layer Colleagues(at: Providers, tools: ToolServers, local_token: str, shelf: She
             all.push(agent.server.AgentInfo { name: "Project team", about: "A manager plans the work for a researcher, an analyst and a critic. Takes several minutes." })
             all.push(agent.server.AgentInfo { name: "Research", about: "Splits a question up, looks it up and writes a summary. Takes a few minutes." })
             for a in shelf.agents { all.push(agent.server.AgentInfo { name: a.name.clone(), about: a.about.clone() }) }
+            for f in shelf.flows { all.push(agent.server.AgentInfo { name: f.name.clone(), about: f.about.clone() }) }
         }
         if !at.openai.is_empty() { all.push(agent.server.AgentInfo { name: "GPT" }) }
         if !at.azure.is_empty() { all.push(agent.server.AgentInfo { name: "GPT on Azure" }) }
@@ -229,7 +283,8 @@ layer Colleagues(at: Providers, tools: ToolServers, local_token: str, shelf: She
             "GPT" => provide { agent.models.Credentials.AddedByProxy, agent.Model.OpenAiResponses(at.openai), agent.Toolbox.Empty } { answer(config("openai", at.openai_model), d, progress)? }
             "GPT on Azure" => provide { agent.models.Credentials.Entra(at.entra), agent.Model.OpenAiResponses(at.azure), agent.Toolbox.Empty } { answer(config("azure.ai.openai", at.azure_model), d, progress)? }
             _ => {
-                for a in shelf.agents { if a.name == name { return described(a, d, progress)? } }
+                for a in shelf.agents { if a.name == name { return provide { agent.Steps.Of(progress) } { described(a, d, .Whole { progress: progress.clone() })? } } }
+                for f in shelf.flows { if f.name == name { return workflow(f, d, progress)? } }
                 fail .UnknownAgent { name: name.clone() }
             }
         }

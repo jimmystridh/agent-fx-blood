@@ -23,6 +23,7 @@ FROM debian:trixie-slim AS server
 COPY --from=build /out/server /usr/local/bin/server
 COPY apps/assistant/agents /srv/agents
 COPY apps/assistant/skills /srv/skills
+COPY apps/assistant/workflows /srv/workflows
 # Without these, the C library keeps the memory of every file that was sent, and a few rounds of big
 # ones end the server.
 ENV MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=262144 MALLOC_TRIM_THRESHOLD_=262144

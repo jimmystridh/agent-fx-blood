@@ -1,4 +1,5 @@
-# Deployed by deploy/deploy.sh, which fills in the words in capitals from deploy/settings.env.
+# Deployed by deploy/deploy.sh, which fills in the words in capitals from deploy/settings.env, and
+# takes in the lines that begin with #telegram if TELEGRAM_USERS is set there.
 apiVersion: serving.knative.dev/v1
 kind: Service
 metadata:
@@ -25,6 +26,8 @@ spec:
         image: REGION-docker.pkg.dev/PROJECT_ID/blood-agents/gateway:VERSION
         ports:
         - containerPort: 8080
+        #telegram env:
+        #telegram - {name: TELEGRAM_TOKEN, valueFrom: {secretKeyRef: {name: blood-agents-telegram, key: latest}}}
         resources:
           limits: {cpu: '0.2', memory: 256Mi}
         startupProbe:
@@ -44,7 +47,10 @@ spec:
         - {name: SONNET_MODELS, value: 'claude-sonnet-5-6,claude-sonnet-5-5'}
         - {name: AGENTS_DIR, value: /srv/agents}
         - {name: SKILLS_DIR, value: /srv/skills}
+        - {name: WORKFLOWS_DIR, value: /srv/workflows}
         - {name: DOCS_MCP_URL, value: 'http://127.0.0.1:8081/mcp/learn'}
+        #telegram - {name: TELEGRAM_URL, value: 'http://127.0.0.1:8081/telegram'}
+        #telegram - {name: TELEGRAM_USERS, value: 'TELEGRAM_PEOPLE'}
         - {name: DATABASE_USER, value: blood-agents@PROJECT_ID.iam}
         - {name: DATABASE_NAME, value: agents}
         # The database allows 25 connections, shared by up to three instances and their successors.
