@@ -167,7 +167,12 @@ fn Teller.tell_once(mut t: Teller) -> i64 needs { Store, Webhooks, Log, std.sys.
         due.push(Notice { push: p.clone(), body: t.all[i].shown.clone(), seq: t.all[i].at, is_last: t.all[i].state == "over", told })
     }
     let some = for_now(move due)
-    if !some.is_empty() && t.has_the_job()? { for (i, got) in told_together(some) { some[i].settle(got)? } }
+    if !some.is_empty() && t.has_the_job()? {
+        let failure: Option<sql.Error> = .None
+        // One that can't be saved is told again. The others mustn't be, or they'd keep their places before those that wait.
+        for (i, got) in told_together(some) { let saved: Result<(), sql.Error> = try some[i].settle(got); if saved is .Err(e) { failure = .Some(e) } }
+        if failure is .Some(e) { fail e }
+    }
     if t.all.any({ w => w.state != "waiting" }) { LOOK_EVERY_MS } else { LOOK_FOR_WORK_EVERY_MS }
 }
 
