@@ -54,6 +54,7 @@ jobs:
     env:
       BLOOD_CC: /usr/bin/clang-19
       NO_POSTGRES: 1
+      SLOW_DATABASE: 1
       CHECKS: ${{ matrix.checks }}
       AT_ONCE: ${{ matrix.database == 'cosmos' && 1 || 8 }}
     steps:

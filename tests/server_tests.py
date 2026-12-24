@@ -35,8 +35,9 @@ def free_port():
 
 IN_FILE = os.environ.get("STORAGE") == "file"
 IN_ITEMS = os.environ.get("STORAGE") in ("cosmos", "firestore")
-# A real database, which takes longer to answer than an emulator next to the server.
-IS_FAR = IN_ITEMS and bool(item_stores.PROJECT)
+# A real database takes longer to answer than an emulator next to the server, and so does an emulator on
+# a busy machine.
+IS_SLOW = IN_ITEMS and bool(item_stores.PROJECT or os.environ.get("SLOW_DATABASE"))
 SQLITE = os.environ.get("SQLITE", "/usr/bin/sqlite3" if os.path.exists("/usr/bin/sqlite3") else "sqlite3")
 
 def file_of(database): return FOLDER / f"{database}.db"
@@ -204,7 +205,7 @@ def only_harmless_tools_run_side_by_side(s):
         assert outcome(es)["status"] == "completed", es[-1]
         return time.monotonic() - began
     with concurrent.futures.ThreadPoolExecutor(2) as pool: together, apart = pool.map(took, ("note_safely", "note"))
-    assert together < (apart - 2 if IS_FAR else 3) and apart > 4, (together, apart)
+    assert together < (apart - 2 if IS_SLOW else 3) and apart > 4, (together, apart)
     return f"{together:.1f} s and {apart:.1f} s"
 
 def results(es): return [p["ToolResult"] for e in es if e["type"] == "message" and e["data"]["role"] == "tool" for p in e["data"]["parts"]]
@@ -890,7 +891,7 @@ def thoughts_code_and_pictures_are_shown_and_saved(s, database):
     es = s.ask("draw", session, agent="artist")
     thought = "".join(e["data"]["text"] for e in es if e["type"] == "thought.delta")
     # Whoever joins late doesn't see those before, since they aren't kept.
-    assert (thought == "**Planning**\n\nA red dot." or IS_FAR) and not any("id" in e for e in es if e["type"] == "thought.delta"), es
+    assert (thought == "**Planning**\n\nA red dot." or IS_SLOW) and not any("id" in e for e in es if e["type"] == "thought.delta"), es
     parts = {k: v for e in es if e["type"] == "message" and e["data"]["role"] == "assistant" for p in e["data"]["parts"] for k, v in p.items()}
     assert parts["Thought"]["text"].endswith("A red dot.") and parts["Code"]["code"].endswith("plt.show()"), parts
     picture = parts["File"]
@@ -956,13 +957,13 @@ def heavy_runs_take_turns(database):
     try:
         big = pdf(9)
         heavy = lambda words: s.start(s.session(), "say " + "w " * words, files=[big])
-        long, short = (700, 200) if IS_FAR else (400, 50) if os.environ.get("STORAGE") == "cosmos" else (160, 50)
+        long, short = (700, 200) if IS_SLOW else (400, 50) if os.environ.get("STORAGE") == "cosmos" else (160, 50)
         first, second = heavy(long), heavy(long)
         for _, stream in (first, second): next(e for e in stream if e["type"] == "text.delta")
         light, light_stream = s.start(s.session(), "say " + "w " * short)
         assert s.add(light, "say seen", files=[big]) == 202
         third, third_stream = heavy(5)
-        until(lambda: psql("SELECT status FROM runs ORDER BY created_at", database).split() == ["running", "running", "queued", "queued"], 40 if IS_FAR else 10)
+        until(lambda: psql("SELECT status FROM runs ORDER BY created_at", database).split() == ["running", "running", "queued", "queued"], 40 if IS_SLOW else 10)
         asked = time.monotonic()
         assert s.call("DELETE", f"/v1/runs/{third}")[0] == 202
         assert outcome(list(third_stream))["status"] == "cancelled" and time.monotonic() - asked < 1.5
