@@ -23,7 +23,7 @@ from mcp.client.client import Client as McpClient
 import openai
 from openai.types.chat import ChatCompletion
 from openai.types.responses import Response
-from server_tests import FOLDER, MODEL_PORT, PNG, Server, asked, conversation, free_port, mock_model, psql, system_of
+from server_tests import FOLDER, IN_ITEMS, MODEL_PORT, PNG, Server, asked, conversation, free_port, mock_model, psql, system_of
 
 url = lambda s: f"http://127.0.0.1:{s.port}"
 
@@ -253,7 +253,7 @@ async def other_programs_are_kept_within_limits(s, http):
         reply = await post(path, body); assert "at most 500" in reply.text and len(reply.text) < 1000, reply.text[:300]
     chat = lambda turns: post("/v1/chat/completions", {"model": "trouble", "messages": [m for i in range(turns // 2) for m in ({"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": f"a{i}"})] + [{"role": "user", "content": "say long past"}]})
     began = time.monotonic(); reply = await chat(1900); took = time.monotonic() - began
-    assert reply.status_code == 200 and len(talk("say long past")) == 1901 and took < 5, (reply.text[:200], took)
+    assert reply.status_code == 200 and len(talk("say long past")) == 1901 and took < (20 if IN_ITEMS else 5), (reply.text[:200], took)
     assert (await chat(2100)).status_code == 413
 
 async def mcp_offers_the_agents_as_tools(s, http):

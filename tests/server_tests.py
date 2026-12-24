@@ -931,7 +931,8 @@ def pdf(megabytes): return sent("big.pdf", "application/pdf", b"%PDF-1.7\n" + os
 def files_without_an_answer_take_no_room(s, database):
     session = s.session()
     assert outcome(s.ask("status 400", session, files=[pdf(9)]))["status"] == "failed"
-    run, stream = s.start(session, "say " + "w " * 60)
+    # The answer has to go on for as long as it takes to keep the file, which is long in an emulator.
+    run, stream = s.start(session, "say " + "w " * (900 if IN_ITEMS else 60))
     next(e for e in stream if e["type"] == "text.delta")
     assert s.add(run, "say never", files=[pdf(9)]) == 202
     s.call("DELETE", f"/v1/runs/{run}"); list(stream)
@@ -1168,7 +1169,7 @@ NEEDS_POSTGRES = [a_lost_database_connection_does_not_stop_a_run, starting_leave
 NEEDS_NO_ITEMS = [a_server_waits_for_a_file_that_is_taken]
 
 def main():
-    wanted = sys.argv[2:]
+    wanted = sys.argv[2:] or os.environ.get("CHECKS", "").split()
     unknown = set(wanted) - {t.__name__ for t in OWN + SHARED}
     if unknown: sys.exit(f"no such test: {', '.join(sorted(unknown))}")
     # SHARD=2/3 is the second third of the checks.

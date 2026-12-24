@@ -5,7 +5,7 @@
 #
 # With names, such as `server-on-firestore trace`, it only runs those suites. `NAME-on-STORAGE` keeps
 # conversations somewhere else than in Postgres: in a `file`, or in the emulator of `firestore` or
-# `cosmos` at FIRESTORE_URL or COSMOS_URL.
+# `cosmos` at FIRESTORE_URL or COSMOS_URL. CHECKS="NAME NAME" picks checks from the server's suite.
 set -eu
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)

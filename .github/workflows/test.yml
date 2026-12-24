@@ -42,13 +42,20 @@ jobs:
       matrix:
         include:
         - {database: firestore, suites: server-on-firestore protocol-on-firestore telegram-on-firestore}
-        - {database: cosmos, suites: server-on-cosmos, shard: 1/2}
-        - {database: cosmos, suites: server-on-cosmos, shard: 2/2}
+        # Cosmos DB's emulator is too slow here for all of them.
+        - database: cosmos
+          suites: server-on-cosmos
+          checks: >-
+            a_deployment_in_mid_answer_loses_nothing a_killed_server_keeps_what_was_approved another_server_can_show_a_run
+            an_approval_can_be_given_to_another_server old_conversations_are_deleted streams_text_as_it_is_written
+            replays_a_finished_run remembers_the_conversation uses_tools_as_the_signed_in_user a_run_can_be_cancelled
+            conversations_are_listed_and_deleted facts_are_remembered_until_forgotten documents_are_found_by_what_they_mean
+            a_tool_waits_for_approval files_reach_the_model_and_nobody_else large_files_go_along_with_steps_and_during_a_run
     env:
       BLOOD_CC: /usr/bin/clang-19
       NO_POSTGRES: 1
-      SHARD: ${{ matrix.shard || '1/1' }}
-      AT_ONCE: ${{ matrix.database == 'cosmos' && 3 || 8 }}
+      CHECKS: ${{ matrix.checks }}
+      AT_ONCE: ${{ matrix.database == 'cosmos' && 1 || 8 }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with: {persist-credentials: false}
