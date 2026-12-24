@@ -150,7 +150,7 @@ The Agent Framework columns give the stage of each feature, read from its source
 | Purview policies | preview | preview | ❌ | |
 | Labels against prompt injection (FIDES) | experimental | – | ✅ | `Config.guard`: hidden results, and a person decides once the model has read what a stranger may have written |
 | Sandboxed code and shell tools | preview | preview | ✅ | macOS's Seatbelt, bubblewrap or a container for each command. No network. The assistant doesn't use them. |
-| CodeAct: the model writes code that calls several tools at once | preview | preview | ❌ | |
+| CodeAct: the model writes code that calls several tools at once | preview | preview | ✅ | `Config.programs`, in a part of Python and without a sandbox to install. Tools that need approval are left out. |
 | Claude Code as an agent | preview | – | ✅ | With approvals, and your own tools next to its own. The real program was tested with a stand-in for its model. |
 | GitHub Copilot and Copilot Studio as agents | mixed | preview | ❌ |  |
 

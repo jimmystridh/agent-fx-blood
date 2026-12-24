@@ -56,7 +56,8 @@ Containers in an instance reach each other on `localhost`. The server listens on
 
 | Package | Contents | Depends on |
 |---|---|---|
-| `agent` | messages, `Model`, `Toolbox`, the tools derive, the loop, labels, workflow steps, test doubles | `std` only |
+| `agent` | messages, `Model`, `Toolbox`, the tools derive, the loop, labels, workflow steps, programs that agents write, test doubles | `agent.code` |
+| `agent.code` | Runs programs in a part of Python, which can only calculate, print and call the tools they're given | `decimal`, `regex` |
 | `agent.models` | The model providers, embeddings and files kept at a provider; tokens from Google, Entra, Azure or AWS, or keys added by the gateway | `agent`, `http` |
 | `agent.mcp` | MCP client over HTTP and stdio | `agent`, `http` |
 | `agent.files` | Agents, workflows and skills in files, and tools for the files of one folder | `agent`, `yaml` |
@@ -151,7 +152,7 @@ pub fn run(config: Config, history: [Message], input: str) -> Outcome
 
 It calls the model, runs the requested tools, and repeats until there are no tool calls or a limit is reached. A tool call that the output limit cut off is never run. Tool calls marked `safe_to_retry` that follow each other in one turn run at the same time. Any other call runs alone and in the model's order, and starts only after the server has confirmed that it saved the call (`Events.commit`). A tool that must not run twice therefore never runs without a record of it.
 
-When a user continues a run, it gets a new budget of turns.
+When a user continues a run, it gets a new budget of turns. If they ask something else instead, the model is told what came of the calls that the run had begun, and of those that its program had made.
 
 The toolbox is asked for its tools before every turn, so a layer can add or remove some while the run goes on.
 
@@ -248,6 +249,7 @@ provide { MyNodes.Live } { agent.run_graph(review, question)? }
 - With `with_prompts`, each of the server's prompts becomes a tool that returns its text. With `with_resources`, one tool lists the resources and another reads them. Both are off by default, because they take up room in every request.
 - Sampling is left out: MCP deprecated it in version `2026-07-28`.
 - Results over 50,000 bytes are cut, and the model is told. The model reads every result again in each later turn, so this limit decides most of what a question costs. `Research` uses 12,000.
+- The model reads a result's text. The structured content takes its place where that says more: if there is no text, or if Python's SDK has wrapped a list or a number for a server.
 - A child process gets only the environment it is given, and is stopped with the run.
 
 **Servers in `apps/assistant`:**
@@ -276,6 +278,8 @@ Each server acts as itself, not as the user. Everyone on the allowlist can there
 | `Model.Foundry(project)` | The models that are deployed in a Microsoft Foundry project. `FoundryAgent` and `FoundryHostedAgent` ask an agent that was made there, or runs there. |
 
 What a provider needs back but nobody else can read, such as signed reasoning, is kept as `Opaque` with the provider's name. Other providers' parts are left out of a request, so a conversation can change model halfway.
+
+[Azure takes at most 1,024 characters](https://learn.microsoft.com/azure/foundry/openai/how-to/function-calling) about a tool. In both of OpenAI's formats, a longer description is therefore cut, and the instructions have all of it.
 
 How each was tested:
 
@@ -416,6 +420,40 @@ gcloud firestore indexes composite create --collection-group=vectors --query-sco
   --field-config=field-path=vector,vector-config='{"dimension":"768","flat":"{}"}'
 ```
 
+### 4.21 Programs that agents write (**built**)
+
+An agent that has to look at thirty documents would ask for them one by one and read all of each. With `Config.programs`, it can write a Python program that goes through them, and reads only what that prints. Agent Framework calls this CodeAct.
+
+```blood
+config.programs = .Some(agent.Programs {})
+```
+
+This adds the tool `run_program`. Its description lists the agent's other tools as Python functions, with the types of their arguments and, if an MCP server tells, of their results.
+
+- **No computer beneath.** `agent.code` is an interpreter of our own, written in Blood, inside the worker. A program can't reach files, the network, the clock or the process, because there are no functions for that. It can only calculate, print and call tools.
+- **What programs can't call:** tools that a person has to approve or that may be used only a number of times, those of the program that asked, handing over, and the agent's own such as to-do lists. The agent calls those itself. `Programs.tools` narrows it further.
+- **Calls are steps.** Each call of a program is an ordinary tool call in the step `program/CALL`, so it's saved, traced and shown on the page like any other. Calls that don't wait for each other are made side by side.
+- **When a call is waited for.** All calls in one statement are made together, so `[bill(n) for n in names]` asks for every bill at once. At the end of the statement each has its answer, or the statement fails with the error of the first that failed. A program that uses `await` decides for itself when to wait, as in Python.
+- **Interruptions.** A program that is interrupted starts over, but gets the saved results of the calls that it had made. It has no clock unless it's given the time at which the run began, and its random numbers are always the same, so it does the same again. If it would make other calls than before, or fewer, it's stopped, and so it is after a call that may or may not have been made. The agent is told.
+- **Labels.** With a `Guard`, what a program prints has the labels of everything it has read, also when it fails, and its calls follow the same rules as the agent's own. A program can't ask the user, so what would need that is refused.
+- **Remarks.** A tool may write a line after its JSON, such as how to get the rest. The program gets the JSON, and the agent gets the line.
+- **Limits:** 200 calls, 200 million steps, 32 MB and 30,000 bytes of output, unless `Programs` says otherwise. The assistant allows 16 MB, since many programs may run at once in one container. Each call has the time limit of any other tool.
+
+**What there is of Python:** functions, closures, generators, comprehensions, exceptions, `with`, f-strings, `async`, and most of `math`, `statistics`, `decimal`, `json`, `re`, `datetime`, `collections`, `itertools`, `functools`, `string`, `random`, `textwrap`, `calendar`, `heapq` and `bisect`. **What there isn't:** classes, `match`, bytes, whole numbers over 64 bits, and packages. A program that needs one of those fails with a message that says so. `tests/python` holds 364 programs that have to do the same as in Python 3.14.
+
+**What differs from Python:** a large whole number in JSON becomes a `Decimal`, sets keep their order, `sleep` passes no time but moves the program's own clock, and a generator that isn't read to its end doesn't run its `finally`. A program can be 200,000 bytes long.
+
+**Nothing in it is free.** Every step, every piece of text that is copied and every try of a regular expression counts towards the 200 million steps, and all that a program holds counts towards its memory. That's why regular expressions, decimals and dates are the interpreter's own: a program can't make one of them run for long or overflow.
+
+**When it helps** (four tasks with many steps, asked twice each, on Google Cloud, all answered right with and without programs):
+
+| | Without | With |
+|---|---|---|
+| Tokens, Gemini | 74,600 | 36,800 |
+| Tokens, Claude Sonnet | 93,900 | 35,900 |
+
+Answers often come sooner, but not always: searches in a loop run one after the other. An ordinary question costs 300 to 500 tokens more for each time the model is asked, because of the longer description. The assistant's chat agents have programs. Those in files have them if they name the function `run_program`.
+
 ## 5. Server
 
 ### 5.1 Cloud Run settings
@@ -524,6 +562,7 @@ On SIGTERM, Cloud Run allows 10 seconds. The server stops taking requests and le
 | Queued runs in total | 1,000 | 503 with `Retry-After` |
 | Run time | 15 min | Worker killed, run `failed` |
 | One tool call | 90 s | Worker killed, error result to the model, new worker |
+| A program that an agent wrote | 200 calls, 200 million steps, 16 MB in the assistant and else 32 MB, 30,000 bytes of output | The program fails, and the agent is told |
 | New workers after a crash or hang | 3 per run | Run `failed` |
 | Model turns per run | 20 | Run `failed` |
 | Takeovers per run | 3 | Run `failed` |
@@ -699,6 +738,7 @@ To turn it on, make a bot with [@BotFather](https://t.me/BotFather), keep its to
 - Tools that change data must check the rights of the user in `Caller`. Approval doesn't replace that: it shows that the user wants something, not that they may do it.
 - Mark every tool that changes something outside the conversation with `needs_approval`. A run waits and goes on in the database, so what counts is what was saved: which call was shown, and who decided. A tool approved for the whole conversation isn't shown any more, so what an agent reads later can mislead it into using that tool.
 - Tools that fetch a URL chosen by the model must not reach `localhost` or the metadata server. Blood's HTTP client blocks private addresses by default; only the library's own calls turn that off.
+- Programs that agents write run in the worker, in an interpreter without functions for files, the network or processes. What they could reach through a fault in it is what any tool in the worker can.
 - Keys for GitHub, Datadog, OpenAI and Anthropic are given only to the gateway. Workers use them through it and never see them. Hostile code in a worker could still fetch them as the service account.
 - Facts and documents belong to one user, and only the server reads them, with that user's ID. A worker can ask for its own user's only.
 - What files, MCP tools and web pages say can contain instructions meant for the model. Agents are told to ignore them, but that isn't a guarantee. Don't give an agent that reads outside text a tool that changes data without approval. `Config.guard` (section 4.16) enforces that.
@@ -721,6 +761,7 @@ To turn it on, make a bot with [@BotFather](https://t.me/BotFather), keep its to
 - Telegram tests play Telegram's part, and Foundry tests play the platform's, with the container's own start script and proxy.
 - Claude Code tests use the real program with a stand-in for its model, or a stand-in for both where it isn't installed.
 - Sandbox tests try to get out, and run with whichever walls the machine has. `SANDBOX_IMAGE=python:3-slim` runs them in containers.
+- The programs in `tests/python` run in `agent.code` and in Python 3.14, and have to do the same. The answers of Python are saved, so the tests don't need it. Its unit tests hold the programs that once stopped the process, hung or took gigabytes.
 - `tools/test.sh` runs everything. The CI workflow runs it on Linux x86-64.
 
 ## 9. Milestones
@@ -737,6 +778,7 @@ To turn it on, make a bot with [@BotFather](https://t.me/BotFather), keep its to
 | M7 **done** | Approval by a person | A tool that needs approval never runs without it, whatever stops or restarts in between, and other programs can pass the question on to their users |
 | M8 built, waiting for accounts | What was still missing, except what needs Microsoft's own products | Each provider gives a tool-using answer with a real account |
 | M9 built, waiting for accounts | Cosmos DB and Firestore, push notifications for A2A, logs over OpenTelemetry | The server suite passes against real databases too |
+| M10 **done** | Programs that agents write | An agent does a task with many calls in one program, and a program that is killed halfway goes on without repeating a call |
 
 M1 comes before the other providers because it tests the riskiest assumptions: IAP, Cloud Run and moving runs between instances.
 
@@ -769,7 +811,7 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 
 | Claim | Result |
 |---|---|
-| All suites | 248 unit tests, and 87 server, 36 page, 25 protocol, 22 MCP, 18 Telegram, 16 provider, 10 Foundry, 9 Claude Code and 9 trace tests pass on macOS arm64. The server tests also pass with the conversations in one file, in Firestore's emulator and in Cosmos DB's, and the protocol and Telegram tests in Firestore's. CI runs them on Linux x86-64, but only 16 of the server tests with Cosmos DB, whose emulator is too slow there. The type check is clean. Lint only has advice, such as about failures that are ignored on purpose. |
+| All suites | 284 unit tests, and 92 server, 37 page, 25 protocol, 22 MCP, 18 Telegram, 16 provider, 10 Foundry, 9 Claude Code and 9 trace tests pass on macOS arm64. The server tests also pass with the conversations in one file, in Firestore's emulator and in Cosmos DB's, and the protocol and Telegram tests in Firestore's. CI runs them on Linux x86-64, but only 16 of the server tests with Cosmos DB, whose emulator is too slow there. The type check is clean. Lint only has advice, such as about failures that are ignored on purpose. |
 | Hostile and very large requests on Linux, in 1 GiB | All refused or answered, and the server never stopped. Memory peaked at 543 MB, with eight answers about 9 MB of files each at once. |
 | Two versions on one database | Conversations move between them both ways, and the old one's runs go on in the new one. From M7 on, one that waits for approval can't go back (section 5.8). |
 | The model APIs | Gemini and Claude on Google Cloud with real models. OpenAI, Claude's own API, Azure, Foundry, Bedrock and Mistral only against stand-ins, which check each request with the providers' published types, or Amazon's own signing code. |
@@ -780,6 +822,9 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 | Two code reviews of M8 | 26 findings, all fixed but one that is described in section 4.18 |
 | A real Firestore database, 50 ms away | The server, protocol, Telegram, item and vector tests pass, some with longer time limits. No index is needed but the one for vectors. |
 | Two code reviews of M9 | 28 findings. The worst: with Google's sign-in for traces, the gateway would have sent a Google token to Datadog, and one address that doesn't answer held up everybody's push notifications. All are fixed but three small ones: pieces and files of messages that were taken back stay until the conversation is deleted, a run's lease isn't renewed while its conversation is loaded, and push notifications stay in the database if `PUSH_ALLOWED` is taken away. |
+| Two code reviews of M10 | No program could call a tool that it may not. The worst: an interrupted program whose tool was gone or needed approval afterwards told the agent that nothing was done, though it was. Some twenty short programs stopped the worker, and others hung or took over 3 GB. All of these are fixed and have tests. Some small differences from Python are left (section 4.21). |
+| Random programs | 197,000 changed copies of the test programs and 2,900 made to be hostile: none stops the process, runs for long or takes much more memory than it may. 90,000 random regular expressions find the same as in Python 3.14. |
+| Programs with real models | All 16 answers to tasks with many steps are right, and all 28 of the ordinary evaluation |
 | `Research` killed halfway, with real models | Server and workers killed with `kill -9`. Taken over after 18 s, and no finished step was repeated. |
 | Database away for 6 s | The answer pauses and completes. Nothing restarts. |
 | Database away for 30 s | The run is taken up again once it is back, and the text is exact |

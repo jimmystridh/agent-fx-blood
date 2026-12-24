@@ -5,6 +5,7 @@ Run AI agents on a server, in [Blood](https://github.com/anomalyco/blood).
 - **Tools are ordinary services.** A derive turns a Blood service into tools, with their JSON Schema.
 - **Many models, one interface.** Gemini, Claude, OpenAI, Azure, Microsoft Foundry, Amazon Bedrock, Mistral, and anything that speaks Chat Completions, such as Ollama. A conversation can change model halfway, and another model can step in when one fails.
 - **Files, web search and code.** Images, PDFs, recordings and text go to the model. Gemini's answers link to the pages they came from, and it can calculate and draw charts with Python.
+- **Programs instead of many calls.** An agent can write a short Python program that calls its tools and reads only what that prints. In [four tasks with many steps](SPEC.md#421-programs-that-agents-write-built), that halved the tokens. The programs run in an interpreter of our own that can do nothing else.
 - **MCP servers** over HTTP or as child processes, with their tools, prompts and resources.
 - **Approval by a person.** An agent asks before it uses a tool that changes something, and a workflow can ask before it goes on, also with a form to fill in. The answer can come days later.
 - **Protection against hidden instructions.** Results that a stranger may have written can be kept from the model, and a person decides once it has read them.
@@ -58,6 +59,7 @@ If the server stops in the middle, another one goes on from the last finished st
 | | |
 |---|---|
 | `pkg/agent` | Messages, tools, the loop and workflows. No network access. |
+| `pkg/code` | An interpreter for a part of Python, for the programs that agents write |
 | `pkg/models` | The model providers |
 | `pkg/mcp` | The MCP client |
 | `pkg/server` | The server and its chat page |
