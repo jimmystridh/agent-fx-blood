@@ -61,6 +61,7 @@ fn answer(config: agent.Config, d: Desk, progress: agent.Progress, colleagues: V
 {
     let personal = d.caller.fit(config)
     personal.system.push(d.caller.introduction())
+    personal.programs = .Some(agent.Programs { most_bytes: 16000000 })
     provide {
         agent.Model.Retry(agent.RetryPolicy {}),
         Calendar.Live,
@@ -99,11 +100,6 @@ fn claude_config(models: Vec<str>, instructions: str = INSTRUCTIONS) -> agent.Co
     c
 }
 
-const CALCULATING: str = "Work out what you are asked by running code, never in your head. Answer with the result, and with how you got it if that isn't obvious, in as few words as you can and as plain text without Markdown."
-
-/// Claude can't run code on Google Cloud, so Gemini does it when Claude asks.
-fn calculator(d: Desk) -> agent.Config { agent.Config { model: d.at.gemini.clone(), provider: "gcp.vertex_ai", system: CALCULATING.clone(), effort: .Some(.low), run_code: true } }
-
 fn gemini(d: Desk, progress: agent.Progress, colleagues: Vec<agent.Colleague> = []) -> agent.Outcome
     needs { agent.Events, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup } fails { agent.RunError }
 {
@@ -115,13 +111,10 @@ fn claude(d: Desk, models: Vec<str>, progress: agent.Progress, colleagues: Vec<a
 {
     provide {
         agent.models.Credentials.Google(d.local_token),
-        agent.Model.Gemini(d.at.gemini_url()),
-        agent.Model.Retry(agent.RetryPolicy {}),
+        agent.Model.ClaudeOnGoogle(d.at.claude_url()),
+        agent.Model.Fallback(models.slice(1, models.len())),
         agent.Toolbox.Empty,
-        agent.Toolbox.Agent("calculate", "Runs Python for you: sums, statistics, dates, unit conversions and anything else that has to be exact. Give it all the numbers.", calculator(d)),
-    } {
-        provide { agent.Model.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Fallback(models.slice(1, models.len())) } { answer(claude_config(models), d, progress, colleagues)? }
-    }
+    } { answer(claude_config(models), d, progress, colleagues)? }
 }
 
 /// The model that an agent from a file uses, and those that stand in for it. One that the file names has no stand-in.
