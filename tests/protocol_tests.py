@@ -260,7 +260,7 @@ async def mcp_offers_the_agents_as_tools(s, http):
     for mode in ("auto", "legacy"):
         async with McpClient(f"{url(s)}/mcp", mode=mode) as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert list(tools) == ["ask_trouble", "ask_artist", "ask_flow", "ask_graph", "ask_brief", "ask_sign", "ask_careful", "ask_trip"] and tools["ask_trouble"].input_schema["required"] == ["question"]
+            assert list(tools) == ["ask_trouble", "ask_artist", "ask_flow", "ask_graph", "ask_brief", "ask_sign", "ask_careful", "ask_trip", "ask_programmer"] and tools["ask_trouble"].input_schema["required"] == ["question"]
             heard = []
             async def progress(done, total, what): heard.append(what)
             one = await client.call_tool("ask_trouble", {"question": 'tools [["whoami", {}]]'}, progress_callback=progress)
@@ -440,6 +440,8 @@ async def ag_ui_runs_stop_for_approval(s, http):
         return events
     interrupts = lambda events: events[-1].get("outcome", {}).get("interrupts", [])
     kinds = lambda events: [e["type"] for e in events]
+    code = "print(whoami(), whoami())"; events = await go(str(uuid.uuid4()), user("tools " + json.dumps([["run_program", {"code": code}]])), agent="programmer")
+    assert "STEP_STARTED" not in kinds(events) and [e["toolCallName"] for e in events if e["type"] == "TOOL_CALL_START"] == ["run_program"], events
     thread = str(uuid.uuid4()); [one, two], order = ordered("a", "b"); order = order.replace("tools [", 'tools {"say": "Shall I?", "calls": [') + "}"
     events = await go(thread, user(order)); asks = interrupts(events)
     assert [a["reason"] for a in asks] == ["tool_call"] * 2 and [a["toolCallId"] for a in asks] == [e["toolCallId"] for e in events if e["type"] == "TOOL_CALL_START"] and not one.exists(), events

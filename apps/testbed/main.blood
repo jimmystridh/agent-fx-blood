@@ -232,7 +232,7 @@ layer agent.files.FlowAgents.Mock: agent.files.FlowAgents needs { agent.Model, a
 layer TestAgents(providers_url: str, tried: str, filed: Filed): agent.server.Agents
     needs { agent.Model, agent.Events, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, http.HostLookup }
 {
-    fn list() -> Vec<agent.server.AgentInfo> { [agent.server.AgentInfo { name: "trouble", about: "Uses tools that go wrong" }, agent.server.AgentInfo { name: "artist", about: "Thinks aloud and draws" }, agent.server.AgentInfo { name: "flow", about: "Plans, looks things up and sums up" }, agent.server.AgentInfo { name: "graph", about: "Goes in a circle once" }, agent.server.AgentInfo { name: "brief", about: "Shortens what was said before" }, agent.server.AgentInfo { name: "sign", about: "Waits for a signature" }, agent.server.AgentInfo { name: "careful", about: "Doesn't trust what it reads" }, agent.server.AgentInfo { name: "trip", about: "Asks where to go" }] }
+    fn list() -> Vec<agent.server.AgentInfo> { [agent.server.AgentInfo { name: "trouble", about: "Uses tools that go wrong" }, agent.server.AgentInfo { name: "artist", about: "Thinks aloud and draws" }, agent.server.AgentInfo { name: "flow", about: "Plans, looks things up and sums up" }, agent.server.AgentInfo { name: "graph", about: "Goes in a circle once" }, agent.server.AgentInfo { name: "brief", about: "Shortens what was said before" }, agent.server.AgentInfo { name: "sign", about: "Waits for a signature" }, agent.server.AgentInfo { name: "careful", about: "Doesn't trust what it reads" }, agent.server.AgentInfo { name: "trip", about: "Asks where to go" }, agent.server.AgentInfo { name: "programmer", about: "Writes programs that call its tools" }] }
     fn run(name: str, caller: agent.server.Caller, history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome fails { agent.RunError } {
         if name == "mcp" {
             let server = std.json.decode<Tried>(tried) catch { std.json.Bad { .. } => fail .UnknownAgent { name: "mcp without MCP_SERVER" } }
@@ -247,6 +247,7 @@ layer TestAgents(providers_url: str, tried: str, filed: Filed): agent.server.Age
             if name == "trip" { return trip(history, progress)? }
             if name == "careful" { return agent.resume(agent.Config { model: "mock", guard: .Some(agent.Guard {}), keeps_todos: true, asks_user: true, until: .TodosDone { most_rounds: 2 } }, history, progress)? }
             if name == "graph" { return graph(history, progress)? }
+            if name == "programmer" { return agent.resume(agent.Config { model: "mock", programs: .Some(agent.Programs {}) }, history, progress)? }
             if name == "coder" && filed.code is .Some(code) { return agent.claude_code.resume(code, history, progress)? }
             if name == "filed" && filed.flow is .Some(f) { return provide { agent.Steps.Of(progress), agent.files.Outside.At(filed.reach), agent.files.FlowAgents.Mock } { agent.files.run_flow(f, history, progress)? } }
             if name == "brief" { return agent.resume(agent.Config { model: "mock", shorten_above: 60 }, history, progress)? }

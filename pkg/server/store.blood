@@ -234,8 +234,8 @@ struct ShortenedBody { summary: str, kept: u64 }
 /// Messages of every run in the session but `except`, oldest first, or a summary with the latest of
 /// them if the conversation was shortened.
 ///
-/// Runs that stopped in the middle of a tool call lose that last request. One that was completed left
-/// the call to the program that asked. Files that never got an answer are left out, since one that no model can read
+/// A run that stopped before all of its last calls were done tells how far they got, or loses them if none had
+/// begun. One that was completed left them to the program that asked. Files that never got an answer are left out, since one that no model can read
 /// would otherwise break every later question.
 fn history(session: str, except: str) -> Vec<agent.Message> needs { Store } fails { sql.Error } {
     let rows = Store.saved_messages(session, except)?
@@ -249,9 +249,29 @@ fn history(session: str, except: str) -> Vec<agent.Message> needs { Store } fail
         let m = body_as<agent.Message>(rows[i].body)?
         if !rows[i].answered { m = without_files(m) }
         let ends_run = i + 1 == rows.len() || rows[i + 1].run != rows[i].run
-        if !(ends_run && m.role is .assistant && calls_tools(m) && !rows[i].completed) { messages.push(move m) }
+        let is_unfinished = ends_run && m.role is .assistant && calls_tools(m) && !rows[i].completed
+        if !is_unfinished { messages.push(move m); continue }
+        let events = Store.events_after(rows[i].run, 0)?
+        let so_far = progress(events)?
+        if so_far.started.is_empty() && so_far.results.is_empty() { continue }
+        let results = so_far.results_so_far(m, calls_of_programs(events)?)
+        messages.push(move m)
+        messages.push(results)
     }
     messages
+}
+
+/// The IDs of the calls that the programs in the last message made, with what they called.
+fn calls_of_programs(events: Vec<Saved>) -> Vec<(str, str)> fails { sql.Error } {
+    let all: Vec<(str, str)> = []
+    for e in events {
+        if e.kind == "message" { all.clear() }
+        if e.kind != "step.tool.started" { continue }
+        let b = body_as<StepBody>(e.body)?
+        if agent.program_in(b.step) != .Some("") { continue }
+        if b.data is .Some(data) { let a = body_as<ToolStart>(data.encode())?; all.push((a.id.clone(), "${a.name}(${a.args})")) }
+    }
+    all
 }
 
 fn without_files(m: agent.Message) -> agent.Message {
@@ -295,8 +315,14 @@ fn progress(events: Vec<Saved>) -> agent.Progress fails { sql.Error } {
             for s in mut steps { forgive(mut s) }
             continue
         }
-        if !e.kind.starts_with("step.") { take_in(mut own, e.kind, e.body)?; continue }
+        // Some models use the same IDs again, so the programs of an earlier message have to be gone.
+        if !e.kind.starts_with("step.") {
+            if e.kind == "message" { steps.retain({ s => agent.program_in(s.step) != .Some("") }) }
+            take_in(mut own, e.kind, e.body)?
+            continue
+        }
         let b = body_as<StepBody>(e.body)?
+        if e.kind == "step.message" { steps.retain({ s => agent.program_in(s.step) != .Some(b.step.clone()) }) }
         let at = steps.find_index({ s => s.step == b.step }) ?? steps.len()
         if at == steps.len() { steps.push(agent.StepProgress { step: b.step.clone() }) }
         match e.kind {

@@ -132,7 +132,10 @@ fn RunTrace.add(mut t: RunTrace, id: otel.SpanId, parent: otel.SpanId, name: str
     })
 }
 
-fn RunTrace.agent_in(t: RunTrace, step: str) -> otel.Attribute { otel.Attribute.str("gen_ai.agent.name", if step.is_empty() { t.agent } else { step }) }
+fn RunTrace.agent_in(t: RunTrace, step: str) -> otel.Attribute {
+    let of = agent.program_in(step) ?? step
+    otel.Attribute.str("gen_ai.agent.name", if of.is_empty() { t.agent } else { of })
+}
 
 fn usage_attributes(u: agent.Usage) -> Vec<otel.Attribute> {
     let all = [otel.Attribute.int("gen_ai.usage.input_tokens", u.input_tokens.to_i64()), otel.Attribute.int("gen_ai.usage.output_tokens", u.output_tokens.to_i64())]
@@ -268,7 +271,7 @@ fn RunTrace.end_step(mut t: RunTrace, at: u64, problem: str, now: u64) {
     let b = t.branches[at].clone()
     if b.step.is_empty() { return }
     t.branches.retain({ other => other.step != b.step })
-    if b.model.is_empty() { t.add(b.span, t.root, "step ${b.step}", .Internal, b.began, now, [], problem); return }
+    if b.model.is_empty() { t.add(b.span, t.root, if agent.program_in(b.step) is .Some(_) { "run_program" } else { "step ${b.step}" }, .Internal, b.began, now, [], problem); return }
     let attributes = usage_attributes(b.usage)
     attributes.push(otel.Attribute.str("gen_ai.operation.name", "invoke_agent"))
     attributes.push(t.agent_in(b.step))

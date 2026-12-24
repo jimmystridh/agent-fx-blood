@@ -200,6 +200,7 @@ fn Listener.tool_finished(l: Listener, t: ToolEnd) -> str {
 
 /// A run that was taken over begins its unfinished steps again, but clients hear of each once.
 fn Listener.step_started(mut l: Listener, step: str) -> str {
+    if agent.program_in(step) is .Some(_) { return "" }
     if l.steps.contains(step) { return "" }
     l.steps.push(step.clone())
     match l.style {

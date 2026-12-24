@@ -175,7 +175,10 @@ fn RunLog.record(mut log: RunLog, step: str, event: agent.Event, at: u64) -> boo
         // What a tool's own agent does is over once the tool call is.
         .ModelAsked { .. } => { if !step.is_empty() || log.open.is_empty() { log.approvals.saw(step, event, true, now_ms()) }; return true }
         .ToolStarted { id, name, .. } => log.open.push(OpenCall { step: step.clone(), id: id.clone(), name: name.clone(), since: now_ms() })
-        .ToolFinished { id, .. } => log.open.retain({ c => !(c.id == id && c.step == step) })
+        .ToolFinished { id, .. } => {
+            log.open.retain({ c => !(c.id == id && c.step == step) })
+            for c in mut log.open { if step == agent.program_step(c.step, c.id) { c.since = now_ms() } }
+        }
         _ => {}
     }
     log.approvals.saw(step, event, log.open.any({ c => c.step == step }), now_ms())
@@ -262,7 +265,7 @@ fn follow(mut child: std.sys.PipeChild, mut log: RunLog, desk: Desk) -> Ending
         if log.open.is_empty() && log.approvals.is_idle(now) && log.wait_for_answers()? { return .Waiting }
         if now - log.began > desk.limits.run_ms && log.approvals.has_open() && log.wait_for_answers()? { return .Waiting }
         if now - log.began > desk.limits.run_ms { return .Failed { why: "The run took too long." } }
-        for c in log.open { if now - c.since > desk.limits.tool_ms { return .Stuck { why: c.id.clone() } } }
+        for c in log.at_work() { if now - c.since > desk.limits.tool_ms { return .Stuck { why: c.id.clone() } } }
         if desk.handle.is_stopping() {
             if give_back_at is .Some(at) { if now >= at { return .GivenBack } } else { give_back_at = .Some(now + desk.limits.grace_ms) }
         }
@@ -400,11 +403,13 @@ fn job_for(run: str, claimed: Claim, lease_until: u64) -> str needs { Store, std
     } })?
 }
 
+/// The open calls that do something themselves. A program that an agent wrote only waits while a tool works for it.
+fn RunLog.at_work(log: RunLog) -> Vec<OpenCall> { log.open.filter({ c => !log.open.any({ other => other.step == agent.program_step(c.step, c.id) }) }) }
+
 /// After a worker died in the middle of tool calls, answers them with an error, so that a new worker
 /// can go on from there. False if another instance has the run now.
 fn RunLog.repair(mut log: RunLog, ending: Ending) -> bool needs { Store, Hub, Log, std.sys.Clock, std.sys.Random } fails { sql.Error } {
-    let blamed = log.open.clone()
-    for c in blamed {
+    for c in log.at_work() {
         if ending is .Stuck { why: id } && c.id != id { continue }
         let (what, problem) = if ending is .Stuck { .. } { ("The tool took too long and was stopped.", "timeout") } else { ("The tool crashed.", "crashed") }
         log.trace.end_tool(c.step, c.id, problem, "", wall_ns())

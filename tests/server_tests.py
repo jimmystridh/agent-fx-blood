@@ -550,6 +550,83 @@ def a_killed_workflow_repeats_nothing_that_finished(database):
         assert sum(mark in json.dumps(r) and "response_format" in r for r in mock_model.requests) == 1
     finally: first.kill(); second.kill()
 
+def program(*lines): return "tools " + json.dumps([["run_program", {"code": "\n".join(lines)}]])
+def called(es): return [e["data"]["data"]["name"] for e in es if e["type"] == "step.tool.started"]
+def came_of(es): return [(r["content"], r["is_error"]) for r in results(es)]
+
+def a_program_calls_tools(s):
+    note = FOLDER / f"{uuid.uuid4()}"; session = s.session()
+    run, stream = s.start(session, program("# Write three lines", "who = whoami()", f"said = [note_safely('{note}', f'line {{i}}', 0) for i in range(3)]", "print(who.split()[1], said)", "try:", "    send('x', 'y')", "except ToolError as e:", "    print(e)"), agent="programmer"); es = list(stream)
+    assert outcome(es)["status"] == "completed" and text(es) == "done", es[-1]
+    [(said, failed)] = came_of(es)
+    assert said.startswith("ada@example.com ['noted', 'noted', 'noted']\nThe user has to approve send") and not failed, said
+    steps = [e for e in es if e["type"].startswith("step.")]; name = steps[0]["data"]["step"]
+    assert name.startswith("program/call_") and called(es) == ["whoami"] + ["note_safely"] * 3 and kinds(steps)[0] == "step.started" and kinds(steps)[-1] == "step.finished", steps
+    offered = next(t["function"] for r in mock_model.requests if str(note) in json.dumps(r) for t in r["tools"] if t["function"]["name"] == "run_program")
+    assert "Your instructions say more about this tool." in offered["description"], offered
+    about = next(system_of(r["messages"]) for r in mock_model.requests if str(note) in json.dumps(r)).split("About the tool run_program:")[1]
+    assert "note_safely(path: str, line: str, wait_ms: int)" in about and "send(" not in about, about
+    [past] = s.call("GET", f"/v1/sessions/{session}/runs")[1]["runs"]
+    assert past["id"] == run and kinds(past["events"]).count("step.tool.finished") == 4, past
+
+def a_tool_that_crashes_in_a_program_is_reported(s):
+    note = FOLDER / f"{uuid.uuid4()}"
+    es = s.ask(program(f"print(note('{note}', 'before', 0))", "try:", "    crash()", "except ToolError:", "    pass", f"note('{note}', 'after', 0)"), agent="programmer")
+    assert outcome(es)["status"] == "completed" and text(es) == "done", es[-1]
+    [(said, failed)] = came_of(es)
+    assert failed and said.startswith("noted\nThe program was stopped at crash({}): The tool crashed.") and note.read_text() == "before\n", (said, note.read_text())
+    assert kinds(es).count("turn.restarted") == 1 and called(es) == ["note", "crash"], es
+
+def the_next_question_knows_what_was_done_before_a_stop(s):
+    def stopped(order, agent, calls=0):
+        session = s.session(); run, stream = s.start(session, order, agent=agent); seen = []
+        for e in stream:
+            seen.append(e)
+            if calls and len(called(seen)) == calls or e["type"] == "tool.started" and agent == "trouble": break
+        assert s.call("DELETE", f"/v1/runs/{run}")[0] == 202 and outcome(list(stream))["status"] == "cancelled"
+        after = f"say after {run}"; s.ask(after, session, agent=agent)
+        return conversation(after)
+    note = FOLDER / f"{uuid.uuid4()}"
+    question, asked_for, told, _ = stopped(program("for i in range(9):", f"    note('{note}', str(i), i * 2000)"), "programmer", 3)
+    assert asked_for["tool_calls"][0]["function"]["name"] == "run_program" and told["role"] == "tool" and told["tool_call_id"] == asked_for["tool_calls"][0]["id"], (asked_for, told)
+    lines = told["content"].split("\n")
+    assert "These are the calls that it had made:" in lines[0] and len(lines) == 4 and lines[1].endswith("): noted") and lines[3].endswith("): it isn't known whether this was done"), told
+    question, asked_for, first, second, _ = stopped('tools [["hang", {}], ["whoami", {}]]', "trouble")
+    assert "isn't known whether" in first["content"] and "wasn't made" in second["content"], (first, second)
+
+def a_killed_program_goes_on_where_it_was(database):
+    first, second = Server(database).ready(), Server(database).ready()
+    # The worker of a killed server still finishes the tool that it's in.
+    def kill_during(tool):
+        note = FOLDER / f"{uuid.uuid4()}"
+        run, stream = first.start(first.session(), program(f"for line in 'ab':", f"    print(note('{note}', line, 0))", f"print({tool}('{note}', 'c', 6000))", f"print(note('{note}', 'd', 0))"), agent="programmer")
+        seen = []
+        for e in stream:
+            seen.append(e)
+            if len(called(seen)) == 3: return note, run, seen
+    try:
+        runs = [kill_during("note_safely"), kill_during("note")]
+        first.kill()
+        rest = [list(second.follow(run, after=saved_ids(seen)[-1])) for _, run, seen in runs]
+        assert all(outcome(es)["status"] == "completed" for es in rest), [es[-1] for es in rest]
+        assert came_of(rest[0]) == [("noted\n" * 4, False)] and runs[0][0].read_text() in ("a\nb\nc\nd\n", "a\nb\nc\nc\nd\n"), (came_of(rest[0]), runs[0][0].read_text())
+        [(said, failed)] = came_of(rest[1])
+        assert failed and said.startswith("noted\nnoted\nThe program was stopped at note(") and "isn't known" in said and runs[1][0].read_text() in ("a\nb\n", "a\nb\nc\n"), (said, runs[1][0].read_text())
+        assert called(rest[0]) == ["note_safely", "note"] and called(rest[1]) == [], [called(es) for es in rest]
+    finally: first.kill(); second.kill()
+
+def a_program_may_take_longer_than_one_tool(database):
+    limit = 6 if IS_SLOW else 2
+    s = Server(database, TOOL_SECONDS=limit).ready()
+    try:
+        note = FOLDER / f"{uuid.uuid4()}"
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            long, stuck = pool.map(lambda lines: s.ask(program(*lines), agent="programmer"), [["for i in range(5):", f"    note('{note}', str(i), {limit * 300})", "print('all')"], ["print(1)", "hang()", "print(2)"]])
+        assert came_of(long) == [("all\n", False)] and note.read_text() == "0\n1\n2\n3\n4\n" and "turn.restarted" not in kinds(long), long
+        [(said, failed)] = came_of(stuck)
+        assert failed and said.startswith("1\nThe program was stopped at hang({}): The tool took too long") and outcome(stuck)["status"] == "completed", said
+    finally: s.kill()
+
 def a_tool_that_takes_too_long_is_reported_to_the_model(database):
     s = Server(database, TOOL_SECONDS=2).ready()
     try:
@@ -621,7 +698,7 @@ def iap_tokens_are_checked(database):
     me = lambda token: s.call("GET", "/v1/me", headers={"x-goog-iap-jwt-assertion": token})
     try:
         with concurrent.futures.ThreadPoolExecutor(8) as pool: answers = list(pool.map(me, tokens["good"][1:]))
-        assert me(tokens["good"][0]) == (200, {"email": "ada@example.com", "agents": [{"name": "trouble", "about": "Uses tools that go wrong"}, {"name": "artist", "about": "Thinks aloud and draws"}, {"name": "flow", "about": "Plans, looks things up and sums up"}, {"name": "graph", "about": "Goes in a circle once"}, {"name": "brief", "about": "Shortens what was said before"}, {"name": "sign", "about": "Waits for a signature"}, {"name": "careful", "about": "Doesn't trust what it reads"}, {"name": "trip", "about": "Asks where to go"}]})
+        assert me(tokens["good"][0]) == (200, {"email": "ada@example.com", "agents": [{"name": "trouble", "about": "Uses tools that go wrong"}, {"name": "artist", "about": "Thinks aloud and draws"}, {"name": "flow", "about": "Plans, looks things up and sums up"}, {"name": "graph", "about": "Goes in a circle once"}, {"name": "brief", "about": "Shortens what was said before"}, {"name": "sign", "about": "Waits for a signature"}, {"name": "careful", "about": "Doesn't trust what it reads"}, {"name": "trip", "about": "Asks where to go"}, {"name": "programmer", "about": "Writes programs that call its tools"}]})
         assert all(status == 200 for status, _ in answers), answers
         wrongly = [name for name, token in tokens["bad"].items() if me(token)[0] != 401]
         assert not wrongly, wrongly
@@ -859,7 +936,8 @@ def a_failed_run_does_not_break_the_conversation(s):
     assert outcome(s.ask("tools " + json.dumps([["crash", {}]] * 5), session))["status"] == "failed"
     assert outcome(s.ask("say still here", session))["status"] == "completed"
     sent = next(r["messages"] for r in reversed(mock_model.requests) if r["messages"][-1]["content"] == "say still here")
-    assert not any("tool_calls" in m for m in sent), sent
+    [asked_for] = [m for m in sent if "tool_calls" in m]; told = [m for m in sent if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in told] == [c["id"] for c in asked_for["tool_calls"]] and "crashed" in told[0]["content"] and "wasn't made" in told[-1]["content"], sent
 
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256))
 def sent(name, kind, data): return {"name": name, "media_type": kind, "data": base64.b64encode(data).decode()}
@@ -1163,12 +1241,12 @@ SHARED = [an_agent_asks_and_waits_for_an_answer, a_workflow_has_a_form_filled_in
           a_layer_around_the_agents_can_refuse, an_answer_can_start_over_from_a_step, a_graph_goes_in_circles_and_starts_over, thoughts_code_and_pictures_are_shown_and_saved, recordings_reach_the_model, files_go_along_with_the_steps_of_a_workflow, files_without_an_answer_take_no_room, large_files_go_along_with_steps_and_during_a_run, oversized_requests_are_refused, a_program_hears_that_its_conversation_was_deleted, files_reach_the_model_and_nobody_else, unusable_files_are_refused, a_file_that_got_no_answer_is_left_out_later, words_during_a_run_are_answered_in_it, words_nobody_read_are_dropped_with_the_run, no_words_are_lost_at_the_end_of_a_run, facts_are_remembered_until_forgotten,
           documents_can_be_searched, long_conversations_are_shortened_once, search_suggestions_get_a_page_of_their_own,
           streams_text_as_it_is_written, replays_a_finished_run, reconnects_without_losing_or_repeating_text, remembers_the_conversation, uses_tools_as_the_signed_in_user, only_harmless_tools_run_side_by_side,
-          a_crashing_tool_is_reported_to_the_model, a_tool_that_always_crashes_ends_the_run, a_workflow_keeps_its_steps_apart, a_failed_run_can_be_continued, an_impossible_position_is_harmless, long_answers_arrive_whole_even_when_read_slowly, a_long_conversation_comes_in_parts,
+          a_crashing_tool_is_reported_to_the_model, a_tool_that_always_crashes_ends_the_run, a_program_calls_tools, a_tool_that_crashes_in_a_program_is_reported, the_next_question_knows_what_was_done_before_a_stop, a_workflow_keeps_its_steps_apart, a_failed_run_can_be_continued, an_impossible_position_is_harmless, long_answers_arrive_whole_even_when_read_slowly, a_long_conversation_comes_in_parts,
           a_running_answer_is_only_told_once, a_worker_waits_until_its_tool_call_is_saved, conversations_are_listed_and_deleted, a_tool_that_prints_fails_the_run, model_errors_reach_the_user, a_run_can_be_cancelled, one_run_at_a_time, bad_requests_are_refused,
           unusual_text_survives, closed_browsers_are_forgotten, many_runs_at_once, a_failed_run_does_not_break_the_conversation, others_cannot_see_it]
 OWN = [an_answer_that_waits_holds_nothing_and_outlives_its_server, an_approval_can_be_given_to_another_server, a_killed_server_keeps_what_was_approved,
        documents_are_found_by_what_they_mean, another_server_can_show_a_run, heavy_runs_take_turns, starting_leaves_the_tables_alone, a_killed_server_loses_nothing, a_lost_database_connection_does_not_stop_a_run, viewers_of_a_deleted_conversation_are_let_go, the_worker_of_a_deleted_conversation_is_stopped, a_program_hears_that_its_queued_conversation_was_deleted, a_deployment_in_mid_answer_loses_nothing, a_short_answer_finishes_during_shutdown, a_run_that_takes_too_long_is_stopped, a_killed_workflow_repeats_nothing_that_finished,
-       a_tool_that_takes_too_long_is_reported_to_the_model, old_conversations_are_deleted,
+       a_tool_that_takes_too_long_is_reported_to_the_model, a_killed_program_goes_on_where_it_was, a_program_may_take_longer_than_one_tool, old_conversations_are_deleted,
        runs_wait_for_a_free_place, a_server_waits_for_a_file_that_is_taken, sign_in_cannot_be_switched_off_on_cloud_run, requests_without_a_token_are_refused, iap_tokens_are_checked]
 
 NEEDS_POSTGRES = [a_lost_database_connection_does_not_stop_a_run, starting_leaves_the_tables_alone]

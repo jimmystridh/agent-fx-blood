@@ -277,6 +277,9 @@ function row(kind, name, what) {
   return node;
 }
 
+/** The program in the arguments of a call. */
+const codeIn = args => { try { const { code } = JSON.parse(args); return typeof code === "string" ? code : ""; } catch { return ""; } };
+
 /** What the model was thinking last: its summaries put a title in bold above each part. */
 const lastThought = text => ([...text.matchAll(/^\s*(?:\*\*|#+ )(.+?)(?:\*\*)?\s*$/gm)].at(-1)?.[1] ?? text.trim().split("\n").at(-1)).slice(0, 160);
 
@@ -287,9 +290,12 @@ function thoughtRow(text) {
   return node;
 }
 
+/** What a program is for: the first comment in it, or else its first line. */
+const purposeOf = code => /^\s*# *(.+)$/m.exec(code)?.[1] ?? code.trim().split("\n")[0];
+
 function codeRow({ code, output, failed }) {
-  const lines = output.trim().split("\n"), purpose = /^\s*# *(.+)$/m.exec(code)?.[1];
-  const node = row("tool", "ran code", failed ? lines.at(-1) : lines[0] || purpose || code.trim().split("\n")[0]);
+  const lines = output.trim().split("\n");
+  const node = row("tool", "ran code", failed ? lines.at(-1) : lines[0] || purposeOf(code));
   node.append(make("pre", "", code.trim()));
   if (output.trim()) node.append(make("pre", "", output.trim()));
   node.settle(failed, failed ? "failed" : "");
@@ -480,8 +486,20 @@ class Answer {
     });
   }
 
+  /** The call of a program that the agent wrote, if this step holds what the program calls. */
+  programOf(name) {
+    const [, parent = "", id] = /^(?:(.*)\/)?program\/([^/]+)$/.exec(name) ?? [];
+    return id && this.calls.get(`${parent}:${id}`);
+  }
+
   step(name) {
     let step = this.steps.get(name);
+    const program = this.programOf(name);
+    if (program) {
+      if (!step) this.steps.set(name, step = { inner: make("div", "work") });
+      if (step.node !== program) program.append(step.inner), step.node = program, step.isProgram = true;
+      return step;
+    }
     if (!step) {
       const label = STEPS[name.split("/").at(-1)] ?? name.replace(/\/\d+$/, "").replaceAll(/[-_]/g, " ");
       const node = row("step", label[0].toUpperCase() + label.slice(1), "");
@@ -511,8 +529,9 @@ class Answer {
   tool(parent, key, { name, args }) {
     this.calls.get(key)?.remove();
     if (name === "update_todos") { this.listing.set(key, parent); return; }
-    const node = row("tool", name.replace(/^learn_microsoft_docs_/, "docs ").replaceAll("_", " "), glance(args));
-    node.append(make("pre", "", pretty(args)));
+    const code = name === "run_program" && codeIn(args);
+    const node = code ? row("tool", "program", purposeOf(code)) : row("tool", name.replace(/^learn_microsoft_docs_/, "docs ").replaceAll("_", " "), glance(args));
+    node.append(make("pre", "", code ? unturned(code.trim()) : pretty(args)));
     parent.append(node);
     this.calls.set(key, node);
   }
@@ -684,12 +703,14 @@ class Answer {
 
   takeStep(type, { step: name, data, result }, id) {
     const step = this.step(name);
+    // The end of its call says how a program ended.
+    if (step.isProgram && ["started", "failed", "finished"].includes(type)) return;
     switch (type) {
       case "started": step.node.classList.add("busy"); break;
       case "failed": step.node.settle(true, "failed"); break;
       case "finished":
         step.node.settle(false, "");
-        if (!step.said && !step.isDecision && result) step.inner.after(make("pre", "", pretty(result)));
+        if (!step.said && !step.isDecision && result && result !== '""') step.inner.after(make("pre", "", pretty(result)));
         break;
       case "tool.started": this.tool(step.inner, `${name}:${data.id}`, data); break;
       case "tool.finished": this.toolDone(`${name}:${data.id}`, data); break;

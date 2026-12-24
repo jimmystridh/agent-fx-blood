@@ -106,6 +106,21 @@ def a_tool_call_can_be_opened_and_looks_the_same_after_a_reload(page):
     page.locator(".tool").first.evaluate("node => node.removeAttribute('open')")
     same_after_reload(page)
 
+def a_program_is_shown_with_what_it_called(page):
+    code = "# Ask twice\nnames = [whoami() for _ in range(2)]\nprint(len(names), '<b>names</b>')\ncrash()"
+    ask(page, "tools " + json.dumps([["run_program", {"code": code}]]), agent="programmer"); finished(page)
+    program = page.locator(".tool:has(> .work)"); expect(program).to_have_count(1)
+    expect(program.locator("> summary")).to_have_text("programAsk twicefailed")
+    program.locator("> summary").click()
+    expect(program.locator("> pre").first).to_have_text(code)
+    expect(program.locator("> .work > .tool > summary .name")).to_have_text(["whoami", "whoami", "crash"])
+    expect(program.locator("> pre").last).to_contain_text("2 <b>names</b>\nThe program was stopped at crash({})")
+    expect(page.locator(".work .step, .restart")).to_have_count(0)
+    program.locator("> summary").click()
+    ask(page, "tools " + json.dumps([["run_program", {"code": 7}], ["run_program", {"code": ["a"]}]]), agent="programmer"); finished(page)
+    expect(page.locator(".tool > summary .name")).to_have_text(["program", "whoami", "whoami", "crash", "run program", "run program"])
+    same_after_reload(page)
+
 def steps_of_a_workflow_are_shown_with_their_results(page):
     ask(page, 'flow ' + json.dumps({"questions": ["say apples", "say pears"]}), "flow"); finished(page)
     names = page.locator(".step > summary .name").all_inner_texts()
@@ -448,7 +463,7 @@ def everything_fits_on_a_phone(page):
     page.keyboard.press("Escape"); expect(page.locator("#side")).to_be_hidden()
 
 TESTS = [questions_are_answered_in_a_form, lists_and_hidden_content_are_shown, the_user_approves_or_declines_what_an_agent_wants_to_do, an_approval_shows_exactly_what_will_be_used, a_double_click_decides_only_once, a_tool_is_approved_for_the_whole_conversation, the_user_writes_something_else_or_stops_what_waits, a_workflow_waits_for_the_user, an_answer_can_start_over_from_a_step, thoughts_code_and_pictures_are_shown, a_recording_can_be_played, files_are_sent_and_shown, a_large_picture_is_made_smaller, files_can_be_dropped_and_pasted, unusable_files_come_back_with_the_reason, something_can_be_added_while_it_answers, a_slow_message_is_not_mistaken_for_a_quick_one, what_was_not_read_can_be_sent_again,
-         sources_are_linked_where_they_belong, places_in_documents_can_be_read, a_shortened_conversation_says_so, documents_and_facts_can_be_managed, model_text_never_becomes_markup, common_markdown_is_understood, a_tool_call_can_be_opened_and_looks_the_same_after_a_reload, steps_of_a_workflow_are_shown_with_their_results, a_stopped_answer_can_be_continued,
+         sources_are_linked_where_they_belong, places_in_documents_can_be_read, a_shortened_conversation_says_so, documents_and_facts_can_be_managed, model_text_never_becomes_markup, common_markdown_is_understood, a_tool_call_can_be_opened_and_looks_the_same_after_a_reload, a_program_is_shown_with_what_it_called, steps_of_a_workflow_are_shown_with_their_results, a_stopped_answer_can_be_continued,
          a_failure_is_explained, a_lost_connection_loses_and_repeats_nothing, problems_are_said_in_plain_words, another_conversation_can_be_opened_while_one_answers, a_long_answer_is_followed_to_its_end, a_long_conversation_can_be_read_from_the_start, deleting_a_conversation_takes_two_clicks,
          shift_enter_makes_a_new_line, everything_fits_on_a_phone]
 
