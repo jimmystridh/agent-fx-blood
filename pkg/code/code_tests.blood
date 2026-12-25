@@ -94,13 +94,16 @@ test "a program can't run, remember or print more than it may" {
     assert printed("for i in range(3000): x = 'a' * 10000\nprint(len(x))", Limits { bytes: 1000000 }) == "10000\n"
 }
 
-priv fn goes_deep() {
+priv fn is_written_deep() {
     for (open, close) in [("(", ")"), ("[", "]"), ("{1: ", "}"), ("-", ""), ("not ", ""), ("lambda: ", ""), ("1 if 1 else ", ""), ("f(", ")")] {
         assert refusal_of("x = ${std.text.repeat(open, 5000)}1${std.text.repeat(close, 5000)}").contains("nested too deeply")
         // What people write is far from that.
         assert refusal_of("x = ${std.text.repeat(open, 30)}1${std.text.repeat(close, 30)}").is_empty()
     }
     assert refusal_of("x = ${std.text.repeat("1 + ", 150)}1").is_empty()
+}
+
+priv fn goes_deep() {
     assert printed("def f(n): return f(n + 1)\nf(0)", Limits {}).starts_with("RecursionError")
     assert printed("def f(n): return [x for x in [f(n + 1)]]\nf(0)", Limits {}).starts_with("RecursionError")
     assert printed("def f(n): return sorted([1, 2], key=lambda x: f(n + 1))\nf(0)", Limits {}).starts_with("RecursionError")
@@ -116,6 +119,12 @@ priv fn goes_deep() {
 test "a program that goes too deep ends with an error, also in a task" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         scope { let t = fork { goes_deep() }; t.join_ok() }
+    }
+}
+
+test "a program that is written too deep is refused, also in a task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope { let t = fork { is_written_deep() }; t.join_ok() }
     }
 }
 

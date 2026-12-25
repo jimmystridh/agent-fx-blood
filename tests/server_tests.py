@@ -157,7 +157,7 @@ def streams_text_as_it_is_written(s):
     assert outcome(es)["status"] == "completed", es[-1]
     assert text(es).split() == [f"w{i}" for i in range(40)]
     assert len(deltas) > (20 if IN_ITEMS else 30), len(deltas)
-    assert max(b["at"] - a["at"] for a, b in zip(deltas, deltas[1:])) < (1.5 if IN_FILE else 0.3)
+    longest = max(b["at"] - a["at"] for a, b in zip(deltas, deltas[1:])); assert longest < (1.5 if IN_FILE else 0.3), longest
     assert saved_ids(es) == list(range(1, len(saved_ids(es)) + 1))
 
 def replays_a_finished_run(s):

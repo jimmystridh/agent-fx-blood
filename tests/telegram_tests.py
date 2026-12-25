@@ -153,6 +153,8 @@ def markdown_is_shown_as_it_is_meant():
 def long_answers_take_more_messages():
     me = next(people); lines = [f"{i}: " + "å𝄞 " * 60 for i in range(60)]
     T.says(me, "text " + json.dumps("```\n" + "\n".join(lines) + "\n```"))
+    # The last line may still be growing when it's first seen.
+    last_line = lines[-1].strip(); eventually(lambda: any(m["text"].replace("`", "").strip().endswith(last_line) for m in T.shown(me)))
     last = contains(me, "59: "); shown = sorted(T.shown(me), key=lambda m: m["id"])
     assert len(shown) >= 3 and shown[-1] == last and all(units(m["text"]) <= 4096 for m in shown)
     assert [l.strip() for m in shown for l in m["text"].split("\n") if l.strip()] == [l.strip() for l in lines]
