@@ -65,6 +65,8 @@ gcloud run services add-iam-policy-binding blood-agents --region=$REGION --role=
   --member=serviceAccount:service-$NUMBER@gcp-sa-iap.iam.gserviceaccount.com
 ```
 
+In a project that isn't part of an organisation, Identity-Aware Proxy may first have to be turned on once in the Cloud Console. [Google's page about it](https://docs.cloud.google.com/run/docs/securing/identity-aware-proxy-cloud-run) has that, and how to let in people from outside your organisation.
+
 **New versions** are deployed with the same script. Cloud Run starts the new one next to the old one, which finishes the answers it's writing. What it doesn't get done in time, the new one goes on with, so nobody loses an answer.
 
 **An application of your own** goes into `apps/`, next to the assistant. Three things have to change:
