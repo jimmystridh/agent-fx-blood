@@ -56,7 +56,7 @@ pub fn Caller.fit(c: Caller, config: agent.Config) -> agent.Config {
 
 /// Adds the tools of the program that asked, and one that changes what its page shows, if it said
 /// what that is.
-pub layer agent.Toolbox.Brought(caller: Caller): agent.Toolbox needs { agent.Toolbox, Server } {
+pub layer BroughtTools(caller: Caller): agent.Toolbox needs { agent.Toolbox, Server } {
     fn specs() -> Vec<agent.ToolSpec> {
         provide { agent.Toolbox.OfCaller(caller.brought.tools) } {
             let all = agent.Toolbox.specs()

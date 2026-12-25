@@ -92,7 +92,7 @@ struct Sent { hash: str, data: str, until: Option<u64> }
 /// Keeps every file of more than `above_bytes` at the provider the first time it's sent, and refers to it
 /// after that. A file that can't be kept there, or isn't there any more, is sent as it is. The program has to
 /// remove the files at a provider that keeps them for ever.
-pub layer agent.Model.KeepingFiles(above_bytes: u64): agent.Model needs { agent.Model, KeptFiles, std.sys.Clock } {
+pub layer KeepingFiles(above_bytes: u64): agent.Model needs { agent.Model, KeptFiles, std.sys.Clock } {
     let sent: std.sync.Shared<std.sync.Mutex<Vec<Sent>>> = std.sync.Shared.new_mutex([])
 
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {

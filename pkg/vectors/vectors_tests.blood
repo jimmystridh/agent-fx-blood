@@ -218,7 +218,7 @@ test "an agent searches, reads and changes records with tools" {
     provide { agent.vectors.Vectors.InMemory, agent.models.Embeddings.OfAnimals, agent.Toolbox.Empty } {
         let shelf = agent.vectors.Shelf { collection: "pets", name: "pets", about: "They live here.", fields: ["home"], can_change: true, top: 1, dimensions: 4 }
         agent.vectors.keep(shelf, [agent.vectors.Record { id: "1", text: "A dog called Rex", fields: "{\"home\":\"Oslo\"}" }, agent.vectors.Record { id: "2", text: "A cat called Mia", fields: "{\"home\":\"Bergen\"}" }])?
-        provide { agent.Toolbox.Records(shelf) } {
+        provide { agent.vectors.Records(shelf) } {
             let specs = agent.Toolbox.specs()
             assert specs.len() == 4 && specs[0].name == "search_pets" && specs[0].schema.contains("\"home\"") && !specs[0].needs_approval && specs[2].needs_approval && specs[3].needs_approval
             for s in specs { assert value(s.schema).is_object() }
@@ -232,7 +232,7 @@ test "an agent searches, reads and changes records with tools" {
             assert (try agent.Toolbox.call("get_plants", "{\"ids\":[]}")) is .Err(_)
         }
         let quiet = agent.vectors.Shelf { collection: "pets", name: "pets" }
-        provide { agent.Toolbox.Records(quiet) } {
+        provide { agent.vectors.Records(quiet) } {
             assert agent.Toolbox.specs().len() == 2
             assert (try agent.Toolbox.call("delete_pets", "{\"ids\":[\"1\"]}")) is .Err(_)
         }

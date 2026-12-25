@@ -100,6 +100,6 @@ Write the minutes in the language of the meeting. …
 
 The model only sees each skill's name and description, and reads the rest with the tool `load_skill` when it needs it. Other text files in the folder can be read with `read_skill_file`, at most three folders deep. The description decides whether a skill is used, so say when it should be.
 
-The assistant never runs a skill's scripts. A program that wants to can add the layer `agent.Toolbox.SkillScripts(skills, cell, asks)` from `pkg/sandbox`: scripts then run in a sandbox without a network, where they can change only one folder.
+The assistant never runs a skill's scripts. A program that wants to can add the layer `agent.sandbox.SkillScripts(skills, cell, asks)` from `pkg/sandbox`: scripts then run in a sandbox without a network, where they can change only one folder.
 
-In your own program, `agent.files.agents_in(folder)`, `agent.files.flows_in(folder)` and `agent.files.skills_in(folder)` read the folders. The layer `agent.Toolbox.Skills(skills)` offers the skills to an agent, and `agent.files.run_flow` runs a workflow.
+In your own program, `agent.files.agents_in(folder)`, `agent.files.flows_in(folder)` and `agent.files.skills_in(folder)` read the folders. The layer `agent.files.Skills(skills)` offers the skills to an agent, and `agent.files.run_flow` runs a workflow.

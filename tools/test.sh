@@ -27,7 +27,7 @@ failed=0
 suites() {
   for name in "$@"; do
     suite=${name%-on-*}
-    case $suite in server|mcp|telegram|claude_code) run=python3 ;; *) run="uv run --quiet" ;; esac
+    case $suite in server|mcp|telegram|claude_code|package) run=python3 ;; *) run="uv run --quiet" ;; esac
     {
       if [ "$name" != "$suite" ]; then export STORAGE="${name##*-on-}"; fi
       case $name in server-on-*) export FIRST_PORT=17600 ;; esac
@@ -42,5 +42,5 @@ suites() {
 }
 if [ $# != 0 ]; then suites "$@"; exit $failed; fi
 suites server trace mcp provider protocol page
-suites server-on-file telegram foundry claude_code
+suites server-on-file telegram foundry claude_code package
 exit $failed

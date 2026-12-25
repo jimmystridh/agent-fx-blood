@@ -19,7 +19,7 @@ layer Players(model: str): agent.server.Agents needs { agent.Model, agent.Events
     fn run(name: str, caller: agent.server.Caller, history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome fails { agent.RunError } {
         if name != "dice" { fail .UnknownAgent { name: name.clone() } }
         let config = caller.fit(agent.Config { model: model.clone(), system: "You play dice games with the user and keep the score. Use the dice for every roll. ${caller.introduction()}" })
-        provide { Dice.Live, agent.Toolbox.Empty, Dice.Tools, agent.Toolbox.Brought(caller) } { agent.resume(config, history, progress)? }
+        provide { Dice.Live, agent.Toolbox.Empty, Dice.Tools, agent.server.BroughtTools(caller) } { agent.resume(config, history, progress)? }
     }
 }
 
@@ -30,6 +30,6 @@ pub fn main() -> u8 {
         let project = setting("PROJECT_URL")
         let model = setting("MODEL_DEPLOYMENT_NAME")
         let who = agent.server.azure_identity_from_env()
-        provide { http.DnsLookup, agent.Events.ToServer, agent.models.Credentials.Azure(who), agent.Model.Foundry(project), agent.Model.Retry(agent.RetryPolicy {}), Players(model) } { agent.server.run_app() }
+        provide { http.DnsLookup, agent.server.ToServer, agent.models.Credentials.Azure(who), agent.models.Foundry(project), agent.Model.Retry(agent.RetryPolicy {}), Players(model) } { agent.server.run_app() }
     }
 }

@@ -1,6 +1,6 @@
 # agent-fx-blood: a Blood-native agent library
 
-Status: draft 13, 2026-12-25. M0 to M10 are built. GitHub, BigQuery, tracing, metrics, log export and several providers wait for keys, accounts and decisions (section 9). The packages are called `agent`. Checked against Blood 0.0.19 on macOS arm64 and Linux.
+Status: draft 14, 2026-12-25. M0 to M10 are built. GitHub, BigQuery, tracing, metrics, log export and several providers wait for keys, accounts and decisions (section 9). The packages are called `agent`. Checked against Blood 0.0.19 on macOS arm64 and Linux.
 
 **New since draft 11:** Cosmos DB and Firestore, for conversations (5.8) and as vector stores (4.20), logs over OpenTelemetry (5.9), and push notifications for A2A (5.11).
 
@@ -69,7 +69,9 @@ Containers in an instance reach each other on `localhost`. The server listens on
 | `agent.eval` | Evaluation | `agent` |
 | `agent.server` | HTTP API, chat page, sign-in, workers, leases, tracing, Telegram | `agent`, `agent.models`, `agent.items`, `agent.reach`, `sql.pg`, `sql.sqlite`, `tls` (signature check only), `otel` |
 
-`agent` has no network access, so the core can be tested without any host services.
+`agent` has no network access, so the core can be tested without any host services. It does need `.Scheduler`, to call tools side by side.
+
+Every public name is in the namespace of its own package: a layer for `agent.Model` is called `agent.models.Gemini`, not `agent.Model.Gemini`. Other projects can only fetch packages from Git that keep to this and declare all the access they need. This workspace doesn't enforce either rule, so a test does (`tests/package_tests.py`).
 
 ## 4. Library API
 
@@ -194,9 +196,9 @@ pub shareable service Agents {
 This is the `Research` agent in `apps/assistant`, slightly shortened:
 
 ```blood
-provide { agent.Steps.Of(progress), agent.Toolbox.Empty, agent.Model.ClaudeOnGoogle(claude) } {
+provide { agent.Steps.Of(progress), agent.Toolbox.Empty, agent.models.ClaudeOnGoogle(claude) } {
     let plan: Plan = agent.ask_for("plan", planner, question)?
-    let found = provide { agent.Model.OpenAiChat(gemini), agent.Toolbox.Mcp(docs) } {
+    let found = provide { agent.models.OpenAiChat(gemini), agent.mcp.Tools(docs) } {
         agent.ask_each("look-up", researcher, plan.questions)
     }
     agent.resume(writer_with(notes(plan.questions, found)), history, progress)?
@@ -238,7 +240,7 @@ provide { MyNodes.Live } { agent.run_graph(review, question)? }
 
 ### 4.8 MCP client (**built**)
 
-`Toolbox.Mcp(server)` puts the tools of an MCP server next to those of the toolbox below it.
+`agent.mcp.Tools(server)` puts the tools of an MCP server next to those of the toolbox below it.
 
 - **Reach:** `.Address` for a server over HTTP, or `.Program` for one started as a child process. HTTP is plain, to the gateway, which handles TLS and adds the key. The worker never sees it.
 - **Versions:** `2026-07-28`, which has no handshake, and the older ones back to `2024-11-05`. The client finds out which one a server speaks, and notices when an update changes it.
@@ -268,14 +270,14 @@ Each server acts as itself, not as the user. Everyone on the allowlist can there
 
 | Layer | Notes |
 |---|---|
-| `Model.Gemini(url)` | Gemini's own API, for web search, running code and recordings. |
-| `Model.OpenAiChat(url)` | Chat Completions, for Ollama, vLLM and others. |
-| `Model.OpenAiResponses(url)` | OpenAI or Azure. We keep the history, so storage at the provider is off, and every output item goes back exactly as it came. |
-| `Model.ClaudeOnGoogle(models_url)` | Claude through Google Cloud, with the same Google token as Gemini. |
-| `Model.Claude(url)` | Claude on Anthropic's own API. The gateway adds the key. |
-| `Model.Bedrock(url, region)` | Any model on Amazon Bedrock, through its Converse API. Requests are signed (SigV4) with a fixed key, or with one that AWS gives in exchange for the service account's Google identity (`AwsKeys.FromGoogle`). |
-| `Model.Mistral(url)` | Mistral's own API. |
-| `Model.Foundry(project)` | The models that are deployed in a Microsoft Foundry project. `FoundryAgent` and `FoundryHostedAgent` ask an agent that was made there, or runs there. |
+| `agent.models.Gemini(url)` | Gemini's own API, for web search, running code and recordings. |
+| `agent.models.OpenAiChat(url)` | Chat Completions, for Ollama, vLLM and others. |
+| `agent.models.OpenAiResponses(url)` | OpenAI or Azure. We keep the history, so storage at the provider is off, and every output item goes back exactly as it came. |
+| `agent.models.ClaudeOnGoogle(models_url)` | Claude through Google Cloud, with the same Google token as Gemini. |
+| `agent.models.Claude(url)` | Claude on Anthropic's own API. The gateway adds the key. |
+| `agent.models.Bedrock(url, region)` | Any model on Amazon Bedrock, through its Converse API. Requests are signed (SigV4) with a fixed key, or with one that AWS gives in exchange for the service account's Google identity (`AwsKeys.FromGoogle`). |
+| `agent.models.Mistral(url)` | Mistral's own API. |
+| `agent.models.Foundry(project)` | The models that are deployed in a Microsoft Foundry project. `FoundryAgent` and `FoundryHostedAgent` ask an agent that was made there, or runs there. |
 
 What a provider needs back but nobody else can read, such as signed reasoning, is kept as `Opaque` with the provider's name. Other providers' parts are left out of a request, so a conversation can change model halfway.
 
@@ -324,7 +326,7 @@ Each worker fetches its own token when it first needs one, and renews it two min
 - `Config.cites_files` asks for the places in the user's files that an answer relies on. They come back as `Sources` too, with the page and the passage, which the chat page shows. Claude and OpenAI do this.
 - `Config.remote` offers tools that the provider runs: search in documents that are kept there (`FileSearch`), drawing (`DrawPictures`) and MCP servers that the provider calls (`Mcp`). OpenAI has all three and Anthropic the last. At OpenAI, a person can approve each call to such a server. A model layer fails a request for something that its provider doesn't have.
 - `Toolbox.OfComputer` offers a computer to a model, in the form that OpenAI's models know. The program supplies the computer, as a service that takes pictures of the screen and does what the model asks for.
-- `Model.KeepingFiles(above_bytes)` sends large files to the provider once and refers to them after that. OpenAI deletes them after a time that you choose, and a file is sent again before that, or if it turns out to be gone. Anthropic keeps them until the program deletes them.
+- `agent.models.KeepingFiles(above_bytes)` sends large files to the provider once and refers to them after that. OpenAI deletes them after a time that you choose, and a file is sent again before that, or if it turns out to be gone. Anthropic keeps them until the program deletes them.
 
 ### 4.11 Long conversations (**built**)
 
@@ -398,7 +400,7 @@ This is off by default, since it takes more turns and more questions to the user
 
 When its time is up, a program is ended with all that it started. **On macOS there is a gap:** a program that is set on it can leave something running, which stays inside of the walls and gets no more processor time than the limit. Seatbelt also doesn't limit memory or the number of processes, so it's for a developer's machine.
 
-`Toolbox.Shell`, `Toolbox.RunCode` and `Toolbox.SkillScripts` turn a cell into tools. **They aren't used on Cloud Run**, where neither bubblewrap nor containers have been tried.
+`agent.sandbox.Shell`, `agent.sandbox.RunCode` and `agent.sandbox.SkillScripts` turn a cell into tools. **They aren't used on Cloud Run**, where neither bubblewrap nor containers have been tried.
 
 ### 4.19 Claude Code as an agent (**built**)
 
@@ -409,7 +411,7 @@ When its time is up, a program is ended with all that it started. **On macOS the
 `agent.vectors.Vectors` keeps records with a text, fields and a vector. `InMemory`, `InFile(path)`, `InPostgres(config)`, `InCosmos(at, length)` and `InFirestore(at)` find the same things in the same order: the tests compare them.
 
 - `Filter` compares fields and combines conditions. `Query` looks for the nearest vectors, for words, or for both, which are then merged by rank.
-- `keep` and `find` get the vectors from `Embeddings`. `Toolbox.Records(shelf)` lets a model search, and change records if it may, with approval. `Shelf.context` adds what fits a question to an agent's instructions instead.
+- `keep` and `find` get the vectors from `Embeddings`. `agent.vectors.Records(shelf)` lets a model search, and change records if it may, with approval. `Shelf.context` adds what fits a question to an agent's instructions instead.
 - Postgres needs no extension. It compares one bit for each number first, and the numbers themselves for the nearest 200 or more. A file or memory is searched from end to end, so they are for thousands of records and not for millions.
 - In Cosmos DB, `set_up_cosmos` makes the container, and all its vectors have the same length. It gets `at.throughput` request units a second, which should be more than the default of 400 for more than a few hundred records. Up to a hundred records at a time are kept together or not at all, and so in Firestore.
 - Firestore finds the 200 nearest itself, or as many as are asked for, up to 1,000, and the filter is applied to those. If too few are left, it reads the whole collection, so a filter that fits little costs time and money. A search for words reads the words of every record that has one of them. Vectors have at most 2,048 numbers. It needs one index, here for 768 numbers:
@@ -762,6 +764,7 @@ To turn it on, make a bot with [@BotFather](https://t.me/BotFather), keep its to
 - Claude Code tests use the real program with a stand-in for its model, or a stand-in for both where it isn't installed.
 - Sandbox tests try to get out, and run with whichever walls the machine has. `SANDBOX_IMAGE=python:3-slim` runs them in containers.
 - The programs in `tests/python` run in `agent.code` and in Python 3.14, and have to do the same. The answers of Python are saved, so the tests don't need it. Its unit tests hold the programs that once stopped the process, hung or took gigabytes.
+- One test uses the library as another project does: it fetches the packages from Git, runs the project in the README word for word, and type-checks the assistant together with every package.
 - `tools/test.sh` runs everything. The CI workflow runs it on Linux x86-64.
 
 ## 9. Milestones
@@ -769,7 +772,7 @@ To turn it on, make a bot with [@BotFather](https://t.me/BotFather), keep its to
 | | Delivers | Done when |
 |---|---|---|
 | M0 **done** | `agent`: messages, loop, tools derive, middleware, `Model.Script` | A scripted agent uses two toolboxes in a test |
-| M1 **done** | Server, workers, leases, sign-in, chat page, `Model.OpenAiChat` with Gemini | A colleague on the allowlist signs in and chats **on Cloud Run**, and a deployment in the middle of an answer doesn't lose it |
+| M1 **done** | Server, workers, leases, sign-in, chat page, `agent.models.OpenAiChat` with Gemini | A colleague on the allowlist signs in and chats **on Cloud Run**, and a deployment in the middle of an answer doesn't lose it |
 | M2 **done** | Anthropic, OpenAI Responses, Azure with Entra | The same agent gives a tool-using answer on all four APIs |
 | M3 built, waiting for keys | MCP client and tracing | The GitHub and BigQuery servers work unchanged, and one Datadog trace shows the whole run |
 | M4 **done** | Workflows | A workflow killed halfway resumes without repeating finished steps |
@@ -813,7 +816,7 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 
 | Claim | Result |
 |---|---|
-| All suites | 286 unit tests, and 92 server, 37 page, 25 protocol, 22 MCP, 18 Telegram, 16 provider, 10 Foundry, 9 Claude Code and 9 trace tests pass on macOS arm64. The server tests also pass with the conversations in one file, in Firestore's emulator and in Cosmos DB's, and the protocol and Telegram tests in Firestore's. CI runs them on Linux x86-64, but only 16 of the server tests with Cosmos DB, whose emulator is too slow there. The type check is clean. Lint only has advice, such as about failures that are ignored on purpose. |
+| All suites | 290 unit tests, and 92 server, 37 page, 25 protocol, 22 MCP, 18 Telegram, 16 provider, 10 Foundry, 9 Claude Code, 9 trace and 2 package tests pass on macOS arm64. The server tests also pass with the conversations in one file, in Firestore's emulator and in Cosmos DB's, and the protocol and Telegram tests in Firestore's. CI runs them on Linux x86-64, but only 16 of the server tests with Cosmos DB, whose emulator is too slow there. The type check is clean. Lint only has advice, such as about failures that are ignored on purpose. |
 | Hostile and very large requests on Linux, in 1 GiB | All refused or answered, and the server never stopped. Memory peaked at 543 MB, with eight answers about 9 MB of files each at once. |
 | Two versions on one database | Conversations move between them both ways, and the old one's runs go on in the new one. From M7 on, one that waits for approval can't go back (section 5.8). |
 | The model APIs | Gemini and Claude on Google Cloud with real models. OpenAI, Claude's own API, Azure, Foundry, Bedrock and Mistral only against stand-ins, which check each request with the providers' published types, or Amazon's own signing code. |

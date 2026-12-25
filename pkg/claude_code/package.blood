@@ -1,9 +1,9 @@
 /// Claude Code as an agent, with its own tools and those of the toolbox.
 Package {
     name: "agent.claude_code"
-    caps: [.Clock, .Env, .Process]
+    caps: [.Clock, .Env, .Process, .Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
     deps: [
-        Dep { name: "agent", caps: [.Clock] }
+        Dep { name: "agent", caps: [.Clock, .Scheduler] }
     ]
 }

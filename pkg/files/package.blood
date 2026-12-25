@@ -1,10 +1,10 @@
 /// Agents and skills that are kept in files, so that they can be changed without programming.
 Package {
     name: "agent.files"
-    caps: [.Clock, .Env, .Fs]
+    caps: [.Clock, .Env, .Fs, .Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Scheduler]
     deps: [
-        Dep { name: "agent", caps: [.Clock] }
+        Dep { name: "agent", caps: [.Clock, .Scheduler] }
         Dep { name: "yaml", source: .Blood }
     ]
 }

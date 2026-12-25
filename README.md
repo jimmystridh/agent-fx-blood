@@ -44,7 +44,7 @@ pub shareable service Dice {
     fn roll(sides: u64) -> str fails { agent.ToolError }
 }
 
-provide { agent.Model.OpenAiChat(url), Dice.Live, agent.Toolbox.Empty, Dice.Tools } {
+provide { agent.models.OpenAiChat(url), Dice.Live, agent.Toolbox.Empty, Dice.Tools } {
     agent.run(config, [], "Roll two dice with 20 sides.")?
 }
 ```
@@ -70,29 +70,41 @@ If the server stops in the middle, another one goes on from the last finished st
 
 ## In your own project
 
-Add this repository as a submodule. `blood pkg add` doesn't work for it yet: a package that Blood fetches from Git may not add names to another package, and `agent.Model.Gemini` and others are added like that.
-
 ```sh
-git submodule add https://github.com/jimmystridh/agent-fx-blood
-cp -r agent-fx-blood/apps/hello mine      # then change `hello` to `mine` in both files
+blood new mine && cd mine
 ```
 
-Put this in `workspace.blood`:
+Put this in `package.blood`:
 
 ```blood
-Workspace {
-    members: ["agent-fx-blood/pkg/*", "mine"]
+Package {
+    name: "mine"
+    entry: "mine.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "agent", source: .Git { url: "https://github.com/jimmystridh/agent-fx-blood", branch: "main", path: "pkg/agent" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "agent.models", source: .Git { url: "https://github.com/jimmystridh/agent-fx-blood", branch: "main", path: "pkg/models" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
     ]
 }
 ```
 
+Copy [the first agent](apps/hello/main.blood) over `main.blood`, change `namespace hello` to `namespace mine`, and run it:
+
 ```sh
 blood pkg lock
 blood run mine.main
+```
+
+`package.lock` keeps you on the version you started with, until you run `blood pkg update`. Other packages are added in the same way, with the `caps` that their own `package.blood` names. If one needs more `grants`, Blood says which:
+
+```sh
+blood pkg add https://github.com/jimmystridh/agent-fx-blood --branch main --path pkg/eval --name agent.eval --caps Clock,Scheduler
 ```
 
 ## The server on your computer

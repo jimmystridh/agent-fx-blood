@@ -6,7 +6,7 @@ const GEMINI: str = "gemini"
 /// HTTP to a local proxy that handles TLS.
 ///
 /// Its web search is Google's Web Grounding for Enterprise, which doesn't log what is searched for.
-pub layer agent.Model.Gemini(models_url: str): agent.Model
+pub layer Gemini(models_url: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {

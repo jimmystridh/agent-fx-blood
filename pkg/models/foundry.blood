@@ -6,7 +6,7 @@ pub const FOUNDRY_SCOPE: str = "https://ai.azure.com/.default"
 /// The models that are deployed in a Foundry project, whoever made them. `project_url` is plain HTTP to a
 /// local proxy that handles TLS for `https://RESOURCE.services.ai.azure.com/api/projects/PROJECT`. The
 /// model's name is that of its deployment. Sign in with [[Credentials.Entra]].
-pub layer agent.Model.Foundry(project_url: str): agent.Model
+pub layer Foundry(project_url: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
@@ -16,7 +16,7 @@ pub layer agent.Model.Foundry(project_url: str): agent.Model
 
 /// An agent that was made in Foundry, as the one who answers. Its model, instructions and tools are those
 /// it has there, so those of the request aren't sent. An empty `version` means the latest.
-pub layer agent.Model.FoundryAgent(project_url: str, name: str, version: str): agent.Model
+pub layer FoundryAgent(project_url: str, name: str, version: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
@@ -25,7 +25,7 @@ pub layer agent.Model.FoundryAgent(project_url: str, name: str, version: str): a
 }
 
 /// An agent that runs as a container in Foundry, reached through its own address there.
-pub layer agent.Model.FoundryHostedAgent(project_url: str, name: str): agent.Model
+pub layer FoundryHostedAgent(project_url: str, name: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {

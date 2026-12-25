@@ -65,7 +65,7 @@ const READ_SKILL_FILE: str = "read_skill_file"
 
 /// Lets the model look up how to do a kind of task when it gets one. Until then it only sees what
 /// each skill is for, so there can be many. Scripts in a skill can be read but aren't run.
-pub layer agent.Toolbox.Skills(skills: Vec<Skill>): agent.Toolbox needs { agent.Toolbox, std.sys.Fs } {
+pub layer Skills(skills: Vec<Skill>): agent.Toolbox needs { agent.Toolbox, std.sys.Fs } {
     fn specs() -> Vec<agent.ToolSpec> {
         let all = agent.Toolbox.specs()
         if skills.is_empty() { return all }

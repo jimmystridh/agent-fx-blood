@@ -2,7 +2,7 @@ namespace agent.models
 
 /// Mistral's own API. `url` is plain HTTP to a local proxy that handles TLS and adds the key for
 /// `https://api.mistral.ai/v1/chat/completions`.
-pub layer agent.Model.Mistral(url: str): agent.Model
+pub layer Mistral(url: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {

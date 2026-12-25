@@ -4,7 +4,7 @@ const OPENAI: str = "openai"
 
 /// The OpenAI Responses format, on OpenAI or Azure. Nothing is stored at the provider: every
 /// request carries the whole conversation. `url` is plain HTTP to a local proxy that handles TLS.
-pub layer agent.Model.OpenAiResponses(url: str): agent.Model
+pub layer OpenAiResponses(url: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {

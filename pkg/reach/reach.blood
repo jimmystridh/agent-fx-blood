@@ -30,7 +30,7 @@ const NOT_FOR_FILES: Vec<str> = ["host", "connection", "content-length", "transf
 
 /// Lets workflows in files send requests and use MCP servers, but only at the addresses in `allowed`. The
 /// answer is never followed elsewhere, so a redirect counts as an error.
-pub layer agent.files.Outside.At(allowed: Vec<Allowed>): agent.files.Outside
+pub layer Outside(allowed: Vec<Allowed>): agent.files.Outside
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup }
 {
     fn fetch(request: agent.files.WebRequest) -> agent.files.WebAnswer fails { agent.ToolError } { fetch_at(way_to(allowed, request.url)?, request)? }

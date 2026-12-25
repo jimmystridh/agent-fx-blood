@@ -1,6 +1,6 @@
 Package {
     name: "agent"
-    caps: [.Clock]
+    caps: [.Clock, .Scheduler]
     test_caps: [.Clock, .Scheduler]
     deps: [
         Dep { name: "agent.code" }

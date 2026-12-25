@@ -13,11 +13,11 @@ fn evaluate(args: [str], at: Providers, tools: ToolServers, local_token: str, sh
     let d = Desk { caller: agent.server.Caller { id: "evaluation", email: "evaluation@example.com" }, at: at.clone(), tools: tools.clone(), local_token: local_token.clone(), history: [], shelf: shelf.clone() }
     let report = provide { agent.models.Credentials.Google(local_token), agent.Events.Ignore } {
         if who == "Gemini" || who == "Auto" {
-            provide { agent.Model.ClaudeOnGoogle(at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(at.claude.slice(1, at.claude.len())), agent.eval.Judge.Model(claude_config(at.claude)) } {
+            provide { agent.models.ClaudeOnGoogle(at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(at.claude.slice(1, at.claude.len())), agent.eval.Judge.Model(claude_config(at.claude)) } {
                 agent.eval.evaluate(cases, { c => put_to(who, c, d) }, times)
             }
         } else {
-            provide { agent.Model.Gemini(at.gemini_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.eval.Judge.Model(config("gcp.vertex_ai", at.gemini)) } {
+            provide { agent.models.Gemini(at.gemini_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.eval.Judge.Model(config("gcp.vertex_ai", at.gemini)) } {
                 agent.eval.evaluate(cases, { c => put_to(who, c, d) }, times)
             }
         }
@@ -39,7 +39,7 @@ fn parse_times(text: str) -> u64 { std.num.parse_u64(text) catch { std.Malformed
 fn put_to(who: str, c: agent.eval.Case, d: Desk) -> agent.eval.Trial
     needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup }
 {
-    provide { agent.Events.Watched, agent.server.Server.Absent, Colleagues(d.at, d.tools, d.local_token, d.shelf) } {
+    provide { agent.eval.Watched, agent.server.Server.Absent, Colleagues(d.at, d.tools, d.local_token, d.shelf) } {
         agent.eval.Watch.trial(try agent.server.Agents.run(who, d.caller, c.history, agent.Progress { added: [agent.Message.user_with(c.files, c.question)] }))
     }
 }

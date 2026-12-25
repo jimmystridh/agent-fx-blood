@@ -34,7 +34,7 @@ pub struct Server {
 
 /// Offers the tools of an MCP server next to those of the toolbox below it. If the server can't be
 /// reached, the run goes on without its tools and the reason is written to standard error.
-pub layer agent.Toolbox.Mcp(server: Server): agent.Toolbox
+pub layer Tools(server: Server): agent.Toolbox
     needs { agent.Toolbox, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup }
 {
     let link: std.sync.Shared<std.sync.Mutex<Link>> = new_link()

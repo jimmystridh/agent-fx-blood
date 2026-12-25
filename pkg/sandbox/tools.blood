@@ -13,7 +13,7 @@ struct ScriptCall { skill: str, script: str, args: Vec<str> = [] }
 
 /// Lets the model run shell commands in the cell. Walls or not, `needs_approval` is the safe choice where the
 /// folder holds something that matters.
-pub layer agent.Toolbox.Shell(cell: Cell, needs_approval: bool): agent.Toolbox needs { agent.Toolbox, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+pub layer Shell(cell: Cell, needs_approval: bool): agent.Toolbox needs { agent.Toolbox, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     fn specs() -> Vec<agent.ToolSpec> {
         let all = agent.Toolbox.specs()
         all.push(agent.ToolSpec {
@@ -33,7 +33,7 @@ pub layer agent.Toolbox.Shell(cell: Cell, needs_approval: bool): agent.Toolbox n
 
 /// Lets the model run code in the cell. `runner` is the command that reads the code from its input, such as
 /// `["python3", "-"]`, and `language` is what the model is told to write.
-pub layer agent.Toolbox.RunCode(cell: Cell, language: str, runner: Vec<str>, needs_approval: bool): agent.Toolbox needs { agent.Toolbox, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+pub layer RunCode(cell: Cell, language: str, runner: Vec<str>, needs_approval: bool): agent.Toolbox needs { agent.Toolbox, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     fn specs() -> Vec<agent.ToolSpec> {
         let all = agent.Toolbox.specs()
         all.push(agent.ToolSpec {
@@ -57,8 +57,8 @@ const RUNNERS: Vec<(str, str)> = [(".py", "python3"), (".sh", "sh"), (".js", "no
 fn is_script(file: str) -> bool { RUNNERS.any({ r => file.ends_with(r.0) }) }
 
 /// Lets the model run the scripts of skills in the cell. A script can read the files of its own skill, and
-/// finds the cell's folder as the current one. Goes with [[agent.Toolbox.Skills]].
-pub layer agent.Toolbox.SkillScripts(skills: Vec<agent.files.Skill>, cell: Cell, needs_approval: bool): agent.Toolbox needs { agent.Toolbox, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+/// finds the cell's folder as the current one. Goes with [[agent.files.Skills]].
+pub layer SkillScripts(skills: Vec<agent.files.Skill>, cell: Cell, needs_approval: bool): agent.Toolbox needs { agent.Toolbox, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     fn specs() -> Vec<agent.ToolSpec> {
         let all = agent.Toolbox.specs()
         let known: Vec<str> = []

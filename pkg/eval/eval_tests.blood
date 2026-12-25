@@ -20,7 +20,7 @@ fn tried(checks: Vec<agent.eval.Check>) -> agent.eval.Report needs { std.sys.Clo
 }
 
 fn look_up(c: agent.eval.Case, steps: Vec<agent.ScriptStep>) -> agent.eval.Trial needs { std.sys.Clock, std.tasks.Tasks } {
-    provide { agent.Events.Watched, agent.Model.Script(steps.clone()), Weather.Rainy, agent.Toolbox.Empty, Weather.Tools } {
+    provide { agent.eval.Watched, agent.Model.Script(steps.clone()), Weather.Rainy, agent.Toolbox.Empty, Weather.Tools } {
         agent.eval.Watch.trial(try agent.run(agent.Config { model: "m" }, c.history, c.question))
     }
 }
@@ -38,7 +38,7 @@ test "every fault is told" {
 }
 
 test "time is measured in milliseconds" {
-    provide { std.sys.Host, agent.Events.Watched } {
+    provide { std.sys.Host, agent.eval.Watched } {
         std.sys.Clock.sleep(std.time.millis(30))
         let t = agent.eval.Watch.trial(.Err(agent.RunError.CutOff))
         assert t.took_ms >= 30 && t.took_ms < 3000

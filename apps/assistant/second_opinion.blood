@@ -12,20 +12,20 @@ fn second_opinion(d: Desk, progress: agent.Progress) -> agent.Outcome
     needs { agent.models.Credentials, agent.Events, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup } fails { agent.RunError }
 {
     let documents = d.unusable_document_tools()
-    provide { agent.Steps.Of(progress), Calendar.Live, agent.server.Documents.OnServer, agent.Toolbox.Empty, Calendar.Tools, agent.server.Documents.Tools, agent.Toolbox.Without(documents), agent.Toolbox.Mcp(d.tools.server("learn", d.tools.docs)) } {
+    provide { agent.Steps.Of(progress), Calendar.Live, agent.server.Documents.OnServer, agent.Toolbox.Empty, Calendar.Tools, agent.server.Documents.Tools, agent.Toolbox.Without(documents), agent.mcp.Tools(d.tools.server("learn", d.tools.docs)) } {
         let claude = claude_config(d.at.claude, "$DISCUSSING${d.caller.introduction()}${today_note()}")
         let gemini = gemini_config(d.at.gemini, "$DISCUSSING${d.caller.introduction()}${today_note()}")
         claude.files = progress.files()
         gemini.files = progress.files()
-        let history = provide { agent.Model.Gemini(d.at.gemini_url()) } { agent.shortened(gemini_config(d.at.gemini), d.history) }
+        let history = provide { agent.models.Gemini(d.at.gemini_url()) } { agent.shortened(gemini_config(d.at.gemini), d.history) }
         let remarks = agent.discuss(so_far(history, progress.question()), REMARKS, { said => if said.len() % 2 == 0 { .Some("Gemini") } else { .Some("Claude") } }, { step, who, minutes =>
             if who == "Gemini" {
-                provide { agent.Model.Gemini(d.at.gemini_url()), agent.Model.Retry(agent.RetryPolicy {}) } { agent.ask(step, gemini, minutes)? }
+                provide { agent.models.Gemini(d.at.gemini_url()), agent.Model.Retry(agent.RetryPolicy {}) } { agent.ask(step, gemini, minutes)? }
             } else {
-                provide { agent.Model.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(d.at.claude.slice(1, d.at.claude.len())) } { agent.ask(step, claude, minutes)? }
+                provide { agent.models.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(d.at.claude.slice(1, d.at.claude.len())) } { agent.ask(step, claude, minutes)? }
             }
         })?
-        provide { agent.Model.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(d.at.claude.slice(1, d.at.claude.len())) } {
+        provide { agent.models.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(d.at.claude.slice(1, d.at.claude.len())) } {
             agent.resume(d.caller.fit(claude_config(d.at.claude, "$SETTLING${d.caller.preferences()}${today_note()}\n\n${agent.minutes("above", remarks)}")), history, progress)?
         }
     }

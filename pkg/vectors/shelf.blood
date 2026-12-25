@@ -70,7 +70,7 @@ fn Shelf.search_schema(shelf: Shelf) -> str {
 }
 
 /// Lets the model search the shelf's records and read them, and change them if the shelf allows that.
-pub layer agent.Toolbox.Records(shelf: Shelf): agent.Toolbox needs { agent.Toolbox, Vectors, agent.models.Embeddings } {
+pub layer Records(shelf: Shelf): agent.Toolbox needs { agent.Toolbox, Vectors, agent.models.Embeddings } {
     fn specs() -> Vec<agent.ToolSpec> {
         let all = agent.Toolbox.specs()
         let what = if shelf.about.is_empty() { "" } else { " ${shelf.about}" }

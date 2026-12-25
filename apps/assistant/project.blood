@@ -12,16 +12,16 @@ const TEAM: Vec<agent.Colleague> = [
     agent.Colleague { name: "Critic", about: "finds the weak points of an argument, a plan or a calculation that is included in the task" }
 ]
 
-layer agent.Crew.Team(d: Desk, files: Vec<agent.Part>): agent.Crew
+layer Team(d: Desk, files: Vec<agent.Part>): agent.Crew
     needs { agent.models.Credentials, agent.Events, agent.Steps, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup }
 {
     fn work(step: str, who: str, task: str) -> str fails { agent.RunError } {
-        provide { agent.Model.Gemini(d.at.gemini_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Toolbox.Empty } {
+        provide { agent.models.Gemini(d.at.gemini_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Toolbox.Empty } {
             match who {
                 "Critic" => {
                     let config = claude_config(d.at.sonnet, "$COLLEAGUE $CHECKING${today_note()}")
                     config.files = files.clone()
-                    provide { agent.Model.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(d.at.sonnet.slice(1, d.at.sonnet.len())) } { agent.ask(step, config, task)? }
+                    provide { agent.models.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(d.at.sonnet.slice(1, d.at.sonnet.len())) } { agent.ask(step, config, task)? }
                 }
                 "Analyst" => {
                     let config = gemini_config(d.at.gemini, COLLEAGUE)
@@ -32,7 +32,7 @@ layer agent.Crew.Team(d: Desk, files: Vec<agent.Part>): agent.Crew
                 _ => {
                     let config = gemini_config(d.at.gemini, "$COLLEAGUE${d.caller.introduction()}${today_note()}")
                     config.run_code = false
-                    provide { Calendar.Live, agent.server.Documents.OnServer, Calendar.Tools, agent.server.Documents.Tools, agent.Toolbox.Without(d.unusable_document_tools()), agent.Toolbox.Mcp(d.tools.server("learn", d.tools.docs, [], LONGEST_EXTRACT)) } { agent.ask(step, config, task)? }
+                    provide { Calendar.Live, agent.server.Documents.OnServer, Calendar.Tools, agent.server.Documents.Tools, agent.Toolbox.Without(d.unusable_document_tools()), agent.mcp.Tools(d.tools.server("learn", d.tools.docs, [], LONGEST_EXTRACT)) } { agent.ask(step, config, task)? }
                 }
             }
         }
@@ -44,7 +44,7 @@ fn project(d: Desk, progress: agent.Progress) -> agent.Outcome
     needs { agent.models.Credentials, agent.Events, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup } fails { agent.RunError }
 {
     provide { agent.Steps.Of(progress), agent.Toolbox.Empty } {
-        provide { agent.Crew.Team(d, progress.files()), agent.Model.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(d.at.claude.slice(1, d.at.claude.len())) } {
+        provide { Team(d, progress.files()), agent.models.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(d.at.claude.slice(1, d.at.claude.len())) } {
             let history = agent.shortened(claude_config(d.at.claude), d.history)
             let manager = claude_config(d.at.claude, "${d.caller.introduction()}${today_note()}")
             manager.files = progress.files()

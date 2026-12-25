@@ -4,13 +4,13 @@ Package {
     entry: "testbed.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
-        Dep { name: "agent", caps: [.Clock] }
+        Dep { name: "agent", caps: [.Clock, .Scheduler] }
         Dep { name: "agent.mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "agent.claude_code", caps: [.Clock, .Env, .Process] }
-        Dep { name: "agent.files", caps: [.Clock, .Env, .Fs] }
+        Dep { name: "agent.claude_code", caps: [.Clock, .Env, .Process, .Scheduler] }
+        Dep { name: "agent.files", caps: [.Clock, .Env, .Fs, .Scheduler] }
         Dep { name: "agent.reach", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "agent.models", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "agent.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "agent.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

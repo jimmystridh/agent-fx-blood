@@ -1,9 +1,9 @@
 Package {
     name: "agent.server"
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
-        Dep { name: "agent", caps: [.Clock] }
+        Dep { name: "agent", caps: [.Clock, .Scheduler] }
         Dep { name: "agent.items", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "agent.models", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "agent.reach", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

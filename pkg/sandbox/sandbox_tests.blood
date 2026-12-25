@@ -80,7 +80,7 @@ test "the model gets a shell, code and the scripts of skills" {
         std.sys.write_text(std.path.join(y.skill, "base.txt"), "Sum: ")?
         let cell = agent.sandbox.Cell { walls: walls.clone(), folder: y.work.clone() }
         let skill = agent.files.Skill { name: "sums", about: "Adds", folder: y.skill.clone(), files: ["base.txt", "scripts/add.sh"] }
-        provide { agent.Toolbox.Empty, agent.Toolbox.Shell(cell, true), agent.Toolbox.RunCode(cell, "shell", ["/bin/sh"], false), agent.Toolbox.SkillScripts([skill], cell, true) } {
+        provide { agent.Toolbox.Empty, agent.sandbox.Shell(cell, true), agent.sandbox.RunCode(cell, "shell", ["/bin/sh"], false), agent.sandbox.SkillScripts([skill], cell, true) } {
             let specs = agent.Toolbox.specs()
             assert specs.len() == 3 && specs[0].needs_approval && !specs[1].needs_approval && specs[2].description.ends_with("- sums: scripts/add.sh")
             assert agent.Toolbox.call("run_shell", "{\"command\":\"echo hi > a; exit 2\"}")? == "(no output)\n[It ended with the exit code 2.]"

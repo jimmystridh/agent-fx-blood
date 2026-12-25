@@ -4,7 +4,7 @@ const CLAUDE: str = "anthropic"
 
 /// Claude through Google Cloud, signed in with a Google token. `models_url` ends in
 /// `/publishers/anthropic/models` and is plain HTTP to a local proxy that handles TLS.
-pub layer agent.Model.ClaudeOnGoogle(models_url: str): agent.Model
+pub layer ClaudeOnGoogle(models_url: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {
@@ -16,7 +16,7 @@ pub layer agent.Model.ClaudeOnGoogle(models_url: str): agent.Model
 
 /// Claude on Anthropic's own API. `url` is plain HTTP to a local proxy that handles TLS and adds
 /// the `x-api-key` header.
-pub layer agent.Model.Claude(url: str): agent.Model
+pub layer Claude(url: str): agent.Model
     needs { agent.Events, Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     fn reply(request: agent.Request) -> agent.Reply fails { agent.ModelFailure } {

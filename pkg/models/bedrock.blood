@@ -7,7 +7,7 @@ const BEDROCK: str = "bedrock"
 /// inference profile, such as `eu.anthropic.claude-sonnet-5-6`.
 ///
 /// Effort is passed on to Claude and to OpenAI's open models. Other models think as they do by default.
-pub layer agent.Model.Bedrock(url: str, aws_region: str): agent.Model
+pub layer Bedrock(url: str, aws_region: str): agent.Model
     needs { agent.Events, AwsKeys, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
 {
     let outdated: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])

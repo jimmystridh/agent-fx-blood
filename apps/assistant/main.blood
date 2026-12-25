@@ -72,12 +72,12 @@ fn answer(config: agent.Config, d: Desk, progress: agent.Progress, colleagues: V
         agent.server.Memory.Tools,
         agent.server.Documents.Tools,
         agent.Toolbox.Without(d.unusable_document_tools()),
-        agent.Toolbox.Mcp(d.tools.server("learn", d.tools.docs)),
-        agent.Toolbox.Mcp(d.tools.server("github", d.tools.github, GITHUB_TOOLS)),
-        agent.Toolbox.Mcp(d.tools.server("data", d.tools.data)),
-        agent.Toolbox.Skills(d.shelf.skills),
+        agent.mcp.Tools(d.tools.server("learn", d.tools.docs)),
+        agent.mcp.Tools(d.tools.server("github", d.tools.github, GITHUB_TOOLS)),
+        agent.mcp.Tools(d.tools.server("data", d.tools.data)),
+        agent.files.Skills(d.shelf.skills),
         agent.Toolbox.HandOver(colleagues),
-        agent.Toolbox.Brought(d.caller),
+        agent.server.BroughtTools(d.caller),
     } {
         agent.resume(personal, d.history, progress)?
     }
@@ -104,7 +104,7 @@ fn claude_config(models: Vec<str>, instructions: str = INSTRUCTIONS) -> agent.Co
 fn gemini(d: Desk, progress: agent.Progress, colleagues: Vec<agent.Colleague> = []) -> agent.Outcome
     needs { agent.Events, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup } fails { agent.RunError }
 {
-    provide { agent.models.Credentials.Google(d.local_token), agent.Model.Gemini(d.at.gemini_url()), agent.Toolbox.Empty } { answer(gemini_config(d.at.gemini), d, progress, colleagues)? }
+    provide { agent.models.Credentials.Google(d.local_token), agent.models.Gemini(d.at.gemini_url()), agent.Toolbox.Empty } { answer(gemini_config(d.at.gemini), d, progress, colleagues)? }
 }
 
 fn claude(d: Desk, models: Vec<str>, progress: agent.Progress, colleagues: Vec<agent.Colleague> = []) -> agent.Outcome
@@ -112,7 +112,7 @@ fn claude(d: Desk, models: Vec<str>, progress: agent.Progress, colleagues: Vec<a
 {
     provide {
         agent.models.Credentials.Google(d.local_token),
-        agent.Model.ClaudeOnGoogle(d.at.claude_url()),
+        agent.models.ClaudeOnGoogle(d.at.claude_url()),
         agent.Model.Fallback(models.slice(1, models.len())),
         agent.Toolbox.Empty,
     } { answer(claude_config(models), d, progress, colleagues)? }
@@ -145,17 +145,17 @@ fn described(file: agent.files.AgentFile, d: Desk, work: Work) -> agent.Outcome
         Calendar.Tools,
         agent.server.Memory.Tools,
         agent.server.Documents.Tools,
-        agent.Toolbox.Skills(d.shelf.skills),
+        agent.files.Skills(d.shelf.skills),
         agent.Toolbox.Allow(file.tools),
-        agent.Toolbox.Mcp(d.server_of(file, 0)),
-        agent.Toolbox.Mcp(d.server_of(file, 1)),
-        agent.Toolbox.Mcp(d.server_of(file, 2)),
-        agent.Toolbox.Brought(d.caller),
+        agent.mcp.Tools(d.server_of(file, 0)),
+        agent.mcp.Tools(d.server_of(file, 1)),
+        agent.mcp.Tools(d.server_of(file, 2)),
+        agent.server.BroughtTools(d.caller),
     } {
         if is_claude {
-            provide { agent.Model.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(models.slice(1, models.len())) } { work.done(config, d.history)? }
+            provide { agent.models.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(models.slice(1, models.len())) } { work.done(config, d.history)? }
         } else {
-            provide { agent.Model.Gemini(d.at.gemini_url()), agent.Model.Retry(agent.RetryPolicy {}) } { work.done(config, d.history)? }
+            provide { agent.models.Gemini(d.at.gemini_url()), agent.Model.Retry(agent.RetryPolicy {}) } { work.done(config, d.history)? }
         }
     }
 }
@@ -171,7 +171,7 @@ fn Work.done(w: Work, config: agent.Config, history: Vec<agent.Message>) -> agen
 }
 
 /// The agents in the files, for workflows in files.
-layer agent.files.FlowAgents.OnShelf(d: Desk): agent.files.FlowAgents
+layer AgentsOnShelf(d: Desk): agent.files.FlowAgents
     needs { agent.Events, agent.Steps, agent.server.Server, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup }
 {
     fn answer(step: str, name: str, said: Vec<agent.Message>, given: Vec<(str, str)>) -> str fails { agent.RunError } {
@@ -196,8 +196,8 @@ fn workflow(flow: agent.files.Flow, d: Desk, progress: agent.Progress) -> agent.
         Calendar.Tools,
         agent.server.Memory.Tools,
         agent.server.Documents.Tools,
-        agent.files.Outside.At(d.shelf.reach),
-        agent.files.FlowAgents.OnShelf(d),
+        agent.reach.Outside(d.shelf.reach),
+        AgentsOnShelf(d),
     } {
         agent.files.run_flow(flow, d.history, progress)?
     }
@@ -226,7 +226,7 @@ fn Shelf.read() -> Shelf needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails 
         if BUILT_IN.contains(a.name) { fail agent.files.BadFile { path: a.name.clone(), why: "there is a built-in agent with that name" } }
         if !a.api.is_empty() { fail agent.files.BadFile { path: a.name.clone(), why: "the model's apiType can't be chosen" } }
         if a.provider == "Anthropic" && (a.config.web_search || a.config.run_code) { fail agent.files.BadFile { path: a.name.clone(), why: "Claude can't use web_search or code_interpreter on Google Cloud" } }
-        provide { Calendar.Live, agent.server.Server.Absent, agent.server.Memory.OnServer, agent.server.Documents.OnServer, agent.Toolbox.Empty, Calendar.Tools, agent.server.Memory.Tools, agent.server.Documents.Tools, agent.Toolbox.Skills(shelf.skills) } { a.check_tools()? }
+        provide { Calendar.Live, agent.server.Server.Absent, agent.server.Memory.OnServer, agent.server.Documents.OnServer, agent.Toolbox.Empty, Calendar.Tools, agent.server.Memory.Tools, agent.server.Documents.Tools, agent.files.Skills(shelf.skills) } { a.check_tools()? }
     }
     for f in shelf.flows {
         if f.name.is_empty() || BUILT_IN.contains(f.name) || shelf.agents.any({ a => a.name == f.name }) { fail agent.files.BadFile { path: f.name.clone(), why: "a workflow needs a name that no agent has" } }
@@ -281,9 +281,9 @@ layer Colleagues(at: Providers, tools: ToolServers, local_token: str, shelf: She
             "Second opinion" => provide { agent.models.Credentials.Google(local_token) } { second_opinion(d, progress)? }
             "Project team" => provide { agent.models.Credentials.Google(local_token) } { project(d, progress)? }
             "Research" => provide { agent.models.Credentials.Google(local_token) } { research(d, progress)? }
-            who if who == agent.server.READER => provide { agent.models.Credentials.Google(local_token), agent.Model.Gemini(at.gemini_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Toolbox.Empty } { read_out(at.gemini, progress)? }
-            "GPT" => provide { agent.models.Credentials.AddedByProxy, agent.Model.OpenAiResponses(at.openai), agent.Toolbox.Empty } { answer(config("openai", at.openai_model), d, progress)? }
-            "GPT on Azure" => provide { agent.models.Credentials.Entra(at.entra), agent.Model.OpenAiResponses(at.azure), agent.Toolbox.Empty } { answer(config("azure.ai.openai", at.azure_model), d, progress)? }
+            who if who == agent.server.READER => provide { agent.models.Credentials.Google(local_token), agent.models.Gemini(at.gemini_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Toolbox.Empty } { read_out(at.gemini, progress)? }
+            "GPT" => provide { agent.models.Credentials.AddedByProxy, agent.models.OpenAiResponses(at.openai), agent.Toolbox.Empty } { answer(config("openai", at.openai_model), d, progress)? }
+            "GPT on Azure" => provide { agent.models.Credentials.Entra(at.entra), agent.models.OpenAiResponses(at.azure), agent.Toolbox.Empty } { answer(config("azure.ai.openai", at.azure_model), d, progress)? }
             _ => {
                 for a in shelf.agents { if a.name == name { return provide { agent.Steps.Of(progress) } { described(a, d, .Whole { progress: progress.clone() })? } } }
                 for f in shelf.flows { if f.name == name { return workflow(f, d, progress)? } }
@@ -306,6 +306,6 @@ pub fn main() -> u8 {
             let passed = provide { http.DnsLookup } { evaluate(args.slice(1, args.len()), providers, tools, local_token, shelf) }
             return if passed { 0 } else { 1 }
         }
-        provide { http.DnsLookup, agent.Events.ToServer, Colleagues(providers, tools, local_token, shelf) } { agent.server.run_app() }
+        provide { http.DnsLookup, agent.server.ToServer, Colleagues(providers, tools, local_token, shelf) } { agent.server.run_app() }
     }
 }

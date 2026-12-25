@@ -78,7 +78,7 @@ fn say(line: Line) needs { std.sys.Stdio } {
 fn stop_without_server(server_is_there: bool) requires server_is_there {}
 
 /// Reports a worker's events to the server that started it, one whole line at a time.
-pub layer agent.Events.ToServer: agent.Events, Server needs { std.sys.Clock, std.sys.Stdio } {
+pub layer ToServer: agent.Events, Server needs { std.sys.Clock, std.sys.Stdio } {
     let said: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
 
     fn emit(step: str, event: agent.Event) {

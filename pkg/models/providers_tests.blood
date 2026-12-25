@@ -141,13 +141,13 @@ fn shown(r: agent.Reply) -> str { agent.Message { role: .assistant, parts: r.par
 
 test "a file is sent again before the provider forgets it, or once it has" {
     let r = asking(move [.File { id: "1", name: "a.png", media_type: "image/png", data: "AAAAAAAA" }], move [])
-    provide { std.sys.Host, Shelf.Live, agent.models.KeptFiles.Counted(.None), agent.Model.Looking(""), agent.Model.KeepingFiles(1) } {
+    provide { std.sys.Host, Shelf.Live, agent.models.KeptFiles.Counted(.None), agent.Model.Looking(""), agent.models.KeepingFiles(1) } {
         for _ in 0..3 { assert shown(agent.Model.reply(r)?) == "openai:file-1" }
     }
-    provide { std.sys.Host, Shelf.Live, agent.models.KeptFiles.Counted(.Some(0)), agent.Model.Looking(""), agent.Model.KeepingFiles(1) } {
+    provide { std.sys.Host, Shelf.Live, agent.models.KeptFiles.Counted(.Some(0)), agent.Model.Looking(""), agent.models.KeepingFiles(1) } {
         assert shown(agent.Model.reply(r)?) == "openai:file-1" && shown(agent.Model.reply(r)?) == "openai:file-2"
     }
-    provide { std.sys.Host, Shelf.Live, agent.models.KeptFiles.Counted(.None), agent.Model.Looking("openai:file-1"), agent.Model.KeepingFiles(1) } {
+    provide { std.sys.Host, Shelf.Live, agent.models.KeptFiles.Counted(.None), agent.Model.Looking("openai:file-1"), agent.models.KeepingFiles(1) } {
         assert shown(agent.Model.reply(r)?) == "AAAAAAAA" && shown(agent.Model.reply(r)?) == "openai:file-2"
     }
 }

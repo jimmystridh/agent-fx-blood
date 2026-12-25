@@ -10,7 +10,7 @@ struct Seen { began: u64, calls: Vec<Call> = [], usage: agent.Usage = agent.Usag
 
 fn nothing_seen() -> std.sync.Shared<std.sync.Mutex<Seen>> needs { std.sys.Clock } { std.sync.Shared.new_mutex(Seen { began: std.sys.Clock.now() }) }
 
-pub layer agent.Events.Watched: agent.Events, Watch needs { std.sys.Clock } {
+pub layer Watched: agent.Events, Watch needs { std.sys.Clock } {
     let seen: std.sync.Shared<std.sync.Mutex<Seen>> = nothing_seen()
 
     fn emit(step: str, event: agent.Event) {
@@ -43,7 +43,7 @@ pub struct Report { tries: Vec<Tried> }
 /// the same. `answer` calls a function that runs the agent, such as
 ///
 ///     fn answer(c: agent.eval.Case) -> agent.eval.Trial needs { agent.Model, agent.Toolbox, std.sys.Clock, std.tasks.Tasks } {
-///         provide { agent.Events.Watched } { agent.eval.Watch.trial(try agent.run(config, c.history, c.question)) }
+///         provide { agent.eval.Watched } { agent.eval.Watch.trial(try agent.run(config, c.history, c.question)) }
 ///     }
 pub fn evaluate(cases: [Case], answer: (Case) -> Trial, repeats: u64 = 1) -> Report needs { Judge, std.tasks.Tasks } {
     let tries: Vec<Tried> = []
