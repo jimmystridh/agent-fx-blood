@@ -46,7 +46,7 @@ def psql(sql, database="postgres"):
     if IN_ITEMS: return item_stores.psql(sql, database)
     if IN_FILE:
         if database == "postgres": return ""
-        return subprocess.run([SQLITE, "-batch", "-cmd", ".timeout 5000", "-cmd", ".separator |", file_of(database), sql], check=True, capture_output=True, text=True).stdout.strip()
+        return subprocess.run([SQLITE, "-batch", "-cmd", ".timeout 30000", "-cmd", ".separator |", file_of(database), sql], check=True, capture_output=True, text=True).stdout.strip()
     return subprocess.run([os.environ.get("PSQL", "psql"), "-d", database, "-Atqc", sql], check=True, capture_output=True, text=True).stdout.strip()
 
 def made_older(database, days, which, is_whole=True):
