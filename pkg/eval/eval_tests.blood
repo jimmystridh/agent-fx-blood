@@ -38,10 +38,10 @@ test "every fault is told" {
 }
 
 test "time is measured in milliseconds" {
-    provide { std.sys.Host, agent.eval.Watched } {
+    provide { std.sys.Clock.Test, agent.eval.Watched } {
         std.sys.Clock.sleep(std.time.millis(30))
         let t = agent.eval.Watch.trial(.Err(agent.RunError.CutOff))
-        assert t.took_ms >= 30 && t.took_ms < 3000
+        assert t.took_ms == 30
     }
 }
 

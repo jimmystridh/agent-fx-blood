@@ -119,7 +119,7 @@ test "a program can't get more time by not reading, or by leaving its group" {
         let ran = agent.sandbox.Cell { walls: walls.clone(), folder: y.work.clone(), most_output: 1000000 }.run(["cat"], long)?
         assert ran.exit == .Code { code: 0 } && ran.output == long
         let _ = cell.run(["/bin/sh", "-c", "set -m 2>/dev/null; (exec </dev/null >/dev/null 2>&1; sleep 3; echo late > late.txt) & exit 0"])?
-        std.sys.Clock.sleep(std.time.millis(4000))
-        assert !std.sys.Fs.exists(std.path.join(y.work, "late.txt"))?
+        let later = agent.sandbox.Cell { walls: walls.clone(), folder: y.work.clone(), limit_ms: 20000 }.run(["/bin/sh", "-c", "sleep 4; ls"])?
+        assert later.exit == .Code { code: 0 } && !later.output.contains("late.txt")
     }
 }
