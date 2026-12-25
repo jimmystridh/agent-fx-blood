@@ -177,12 +177,24 @@ priv fn hogs() -> Vec<str> {
     ]
 }
 
-test "a single step can't take long or much memory without that being counted" {
-    for source in hogs() {
+// The programs are shared by four tests that run side by side, because each test has 30 seconds.
+fn stops_every_fourth_hog(first: u64) {
+    let all = hogs()
+    for i in first..all.len() {
+        if i % 4 != first { continue }
+        let source = all[i]
         let said = printed(source, Limits { steps: 5000000 })
         if !(said.starts_with("TimeoutError") || said.starts_with("MemoryError")) { dbg("$source: $said") }
         assert said.starts_with("TimeoutError") || said.starts_with("MemoryError")
     }
+}
+
+test "a single step can't take long or much memory without that being counted" { stops_every_fourth_hog(0) }
+test "a second lot of steps can't either" { stops_every_fourth_hog(1) }
+test "a third lot of steps can't either" { stops_every_fourth_hog(2) }
+test "a fourth lot of steps can't either" { stops_every_fourth_hog(3) }
+
+test "a long text and a large dict are no trouble" {
     assert printed("import re\nprint(len(re.findall(r'\\w+', 'hello ' * 40000)))", Limits {}) == "40000\n"
     assert printed("d = {i: i for i in range(150000)}\nwhile d: d.popitem()\nprint(len(d))", Limits {}) == "0\n"
 }
