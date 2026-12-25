@@ -792,10 +792,12 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 | Fallback to Claude 5.5 while 5.6 isn't enabled | Works for Opus and Sonnet, with a tool call |
 | Chat with Gemini | Tool calls, follow-up questions and reloading the page all work |
 | Streaming | Text arrives in pieces through IAP and the gateway |
-| Deployments while people read long answers | All 19, 32, 39, 85, 80, 103, 79, 69 and 81 answers complete, in nine deployments, with no text lost or repeated. Cloud Run lets the old instance finish the open ones, then stops it. |
+| Deployments while people read long answers | All 19, 32, 39, 85, 80, 103, 79, 69, 81 and 68 answers complete, in ten deployments, with no text lost or repeated. Cloud Run lets the old instance finish the open ones, then stops it. |
 | 30 questions at once, each with a tool call | All complete. Half were answered within 6.6 s, the slowest took 8.4 s. A single one took 4.7 s. |
 | Thoughts, a chart from Python, a recording, a skill, `Proofreader` and web search | All work, in 3 to 10 s |
 | `Project team`, and starting it over from its first review | 46 s, and 24 s from there. Finished steps before it weren't repeated. |
+| A program with Gemini, Claude Sonnet and Claude | Each wrote one that counts the working days of every month of 2027, and all were right, in 5 to 15 s |
+| News of this week, with Gemini | Agents are told today's date. Before that, Gemini searched for news from 2024 and gave some of it as new. In local tests, 12 of 12 answers were then from the past week. |
 | Search in documents by meaning | "Puppy" finds a Swedish passage about dogs, 12 s after the handbook was added |
 | Chat Completions and Responses | Both answer, called from the signed-in browser. No other program has signed in yet. |
 | Approval, with Gemini | `forget` asks first. The question was still there after reloading the page. A no with a note kept the fact, and a later yes deleted it. |
@@ -811,7 +813,7 @@ M1 comes before the other providers because it tests the riskiest assumptions: I
 
 | Claim | Result |
 |---|---|
-| All suites | 284 unit tests, and 92 server, 37 page, 25 protocol, 22 MCP, 18 Telegram, 16 provider, 10 Foundry, 9 Claude Code and 9 trace tests pass on macOS arm64. The server tests also pass with the conversations in one file, in Firestore's emulator and in Cosmos DB's, and the protocol and Telegram tests in Firestore's. CI runs them on Linux x86-64, but only 16 of the server tests with Cosmos DB, whose emulator is too slow there. The type check is clean. Lint only has advice, such as about failures that are ignored on purpose. |
+| All suites | 286 unit tests, and 92 server, 37 page, 25 protocol, 22 MCP, 18 Telegram, 16 provider, 10 Foundry, 9 Claude Code and 9 trace tests pass on macOS arm64. The server tests also pass with the conversations in one file, in Firestore's emulator and in Cosmos DB's, and the protocol and Telegram tests in Firestore's. CI runs them on Linux x86-64, but only 16 of the server tests with Cosmos DB, whose emulator is too slow there. The type check is clean. Lint only has advice, such as about failures that are ignored on purpose. |
 | Hostile and very large requests on Linux, in 1 GiB | All refused or answered, and the server never stopped. Memory peaked at 543 MB, with eight answers about 9 MB of files each at once. |
 | Two versions on one database | Conversations move between them both ways, and the old one's runs go on in the new one. From M7 on, one that waits for approval can't go back (section 5.8). |
 | The model APIs | Gemini and Claude on Google Cloud with real models. OpenAI, Claude's own API, Azure, Foundry, Bedrock and Mistral only against stand-ins, which check each request with the providers' published types, or Amazon's own signing code. |
