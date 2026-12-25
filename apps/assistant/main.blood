@@ -61,6 +61,7 @@ fn answer(config: agent.Config, d: Desk, progress: agent.Progress, colleagues: V
 {
     let personal = d.caller.fit(config)
     personal.system.push(d.caller.introduction())
+    personal.system.push(today_note())
     personal.programs = .Some(agent.Programs { most_bytes: 16000000 })
     provide {
         agent.Model.Retry(agent.RetryPolicy {}),
@@ -130,6 +131,7 @@ fn described(file: agent.files.AgentFile, d: Desk, work: Work) -> agent.Outcome
     let config = d.caller.fit(file.config)
     config.provider = "gcp.vertex_ai"
     config.system.push(d.caller.introduction())
+    config.system.push(today_note())
     config.note_after_files = LANGUAGE_NOTE.clone()
     let is_claude = file.provider == "Anthropic"
     let models = d.at.models_for(file)

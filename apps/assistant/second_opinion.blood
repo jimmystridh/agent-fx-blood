@@ -13,8 +13,8 @@ fn second_opinion(d: Desk, progress: agent.Progress) -> agent.Outcome
 {
     let documents = d.unusable_document_tools()
     provide { agent.Steps.Of(progress), Calendar.Live, agent.server.Documents.OnServer, agent.Toolbox.Empty, Calendar.Tools, agent.server.Documents.Tools, agent.Toolbox.Without(documents), agent.Toolbox.Mcp(d.tools.server("learn", d.tools.docs)) } {
-        let claude = claude_config(d.at.claude, "$DISCUSSING${d.caller.introduction()}")
-        let gemini = gemini_config(d.at.gemini, "$DISCUSSING${d.caller.introduction()}")
+        let claude = claude_config(d.at.claude, "$DISCUSSING${d.caller.introduction()}${today_note()}")
+        let gemini = gemini_config(d.at.gemini, "$DISCUSSING${d.caller.introduction()}${today_note()}")
         claude.files = progress.files()
         gemini.files = progress.files()
         let history = provide { agent.Model.Gemini(d.at.gemini_url()) } { agent.shortened(gemini_config(d.at.gemini), d.history) }
@@ -26,7 +26,7 @@ fn second_opinion(d: Desk, progress: agent.Progress) -> agent.Outcome
             }
         })?
         provide { agent.Model.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(d.at.claude.slice(1, d.at.claude.len())) } {
-            agent.resume(d.caller.fit(claude_config(d.at.claude, "$SETTLING${d.caller.preferences()}\n\n${agent.minutes("above", remarks)}")), history, progress)?
+            agent.resume(d.caller.fit(claude_config(d.at.claude, "$SETTLING${d.caller.preferences()}${today_note()}\n\n${agent.minutes("above", remarks)}")), history, progress)?
         }
     }
 }

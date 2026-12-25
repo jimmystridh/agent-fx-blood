@@ -19,7 +19,7 @@ layer agent.Crew.Team(d: Desk, files: Vec<agent.Part>): agent.Crew
         provide { agent.Model.Gemini(d.at.gemini_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Toolbox.Empty } {
             match who {
                 "Critic" => {
-                    let config = claude_config(d.at.sonnet, "$COLLEAGUE $CHECKING")
+                    let config = claude_config(d.at.sonnet, "$COLLEAGUE $CHECKING${today_note()}")
                     config.files = files.clone()
                     provide { agent.Model.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(d.at.sonnet.slice(1, d.at.sonnet.len())) } { agent.ask(step, config, task)? }
                 }
@@ -30,7 +30,7 @@ layer agent.Crew.Team(d: Desk, files: Vec<agent.Part>): agent.Crew
                     agent.ask(step, config, task)?
                 }
                 _ => {
-                    let config = gemini_config(d.at.gemini, "$COLLEAGUE${d.caller.introduction()}")
+                    let config = gemini_config(d.at.gemini, "$COLLEAGUE${d.caller.introduction()}${today_note()}")
                     config.run_code = false
                     provide { Calendar.Live, agent.server.Documents.OnServer, Calendar.Tools, agent.server.Documents.Tools, agent.Toolbox.Without(d.unusable_document_tools()), agent.Toolbox.Mcp(d.tools.server("learn", d.tools.docs, [], LONGEST_EXTRACT)) } { agent.ask(step, config, task)? }
                 }
@@ -46,10 +46,10 @@ fn project(d: Desk, progress: agent.Progress) -> agent.Outcome
     provide { agent.Steps.Of(progress), agent.Toolbox.Empty } {
         provide { agent.Crew.Team(d, progress.files()), agent.Model.ClaudeOnGoogle(d.at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(d.at.claude.slice(1, d.at.claude.len())) } {
             let history = agent.shortened(claude_config(d.at.claude), d.history)
-            let manager = claude_config(d.at.claude, d.caller.introduction())
+            let manager = claude_config(d.at.claude, "${d.caller.introduction()}${today_note()}")
             manager.files = progress.files()
             let reports = agent.manage(manager, so_far(history, progress.question()), TEAM)?
-            agent.resume(d.caller.fit(claude_config(d.at.claude, "$REPORTING${d.caller.preferences()}\n\n${agent.minutes("above", reports)}")), history, progress)?
+            agent.resume(d.caller.fit(claude_config(d.at.claude, "$REPORTING${d.caller.preferences()}${today_note()}\n\n${agent.minutes("above", reports)}")), history, progress)?
         }
     }
 }

@@ -26,7 +26,7 @@ fn research(d: Desk, progress: agent.Progress) -> agent.Outcome
     let tools = d.tools.clone()
     provide { agent.Steps.Of(progress), agent.Toolbox.Empty, agent.Model.ClaudeOnGoogle(at.claude_url()), agent.Model.Retry(agent.RetryPolicy {}), agent.Model.Fallback(at.claude.slice(1, at.claude.len())) } {
         let history = agent.shortened(claude_config(at.claude), d.history)
-        let planning = claude_config(at.claude, PLANNING)
+        let planning = claude_config(at.claude, "$PLANNING${today_note()}")
         planning.files = progress.files()
         let plan: Plan = agent.ask_for("plan", planning, so_far(history, progress.question()))?
         let questions = plan.questions.slice(0, std.num.min(plan.questions.len(), MOST_QUESTIONS))
@@ -41,8 +41,8 @@ fn research(d: Desk, progress: agent.Progress) -> agent.Outcome
             agent.Toolbox.Mcp(tools.server("learn", tools.docs, [], LONGEST_EXTRACT)),
             agent.Toolbox.Mcp(tools.server("github", tools.github, GITHUB_TOOLS)),
             agent.Toolbox.Mcp(tools.server("data", tools.data)),
-        } { agent.ask_each("look-up", gemini_config(at.gemini, "$LOOKING_UP${d.caller.introduction()}"), questions) }
-        agent.resume(d.caller.fit(claude_config(at.claude, "$WRITING${d.caller.preferences()}\n\n${notes(questions, found)}")), history, progress)?
+        } { agent.ask_each("look-up", gemini_config(at.gemini, "$LOOKING_UP${d.caller.introduction()}${today_note()}"), questions) }
+        agent.resume(d.caller.fit(claude_config(at.claude, "$WRITING${d.caller.preferences()}${today_note()}\n\n${notes(questions, found)}")), history, progress)?
     }
 }
 

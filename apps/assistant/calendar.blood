@@ -30,12 +30,23 @@ fn weekdays_before(day: i64) -> i64 {
     days / 7 * 5 + std.num.min(days % 7, 5)
 }
 
+/// A time like 2026-12-25T08:30:00Z, as "Friday 2026-12-25".
+fn weekday_and_date(time: str) -> str {
+    let date: Option<std.time.Date> = try std.time.parse_date(time[0..10])
+    "${if date is .Some(d) { std.time.weekday_long(std.time.weekday(d)) } else { "" }} ${time[0..10]}"
+}
+
+/// For an agent's instructions. Without it, models search for news from the year they were trained in,
+/// and take it for this week's. Only the day, since instructions that change with every request can't be cached.
+fn today_note() -> str needs { std.sys.Clock } {
+    let today = weekday_and_date(std.time.format_rfc3339(std.sys.Clock.wall()))
+    "\n\nToday is $today, in UTC. Web searches also return old pages. Before you call something recent, check that the page was written in the days the user asks about, leave out what is older, and say the date of what you tell."
+}
+
 layer Calendar.Live: Calendar needs { std.sys.Clock } {
     fn now() -> str {
-        let now = std.sys.Clock.wall()
-        let text = std.time.format_rfc3339(now)
-        let today: Option<std.time.Date> = try std.time.parse_date(text[0..10])
-        "${if today is .Some(d) { std.time.weekday_long(std.time.weekday(d)) } else { "" }} $text"
+        let time = std.time.format_rfc3339(std.sys.Clock.wall())
+        "${weekday_and_date(time)}${time[10..time.len()]}"
     }
     fn days_between(first: str, second: str) -> i64 fails { agent.ToolError } { day(second)? - day(first)? }
     fn working_days(first: str, last: str) -> i64 fails { agent.ToolError } {

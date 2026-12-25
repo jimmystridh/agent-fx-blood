@@ -20,3 +20,12 @@ test "working days are counted like on a wall calendar" {
         assert (try assistant.Calendar.working_days("tomorrow", "2026-12-24")) is .Err(_)
     }
 }
+
+test "agents are told the day, but not the time" {
+    assert assistant.weekday_and_date("2026-12-25T08:30:00Z") == "Friday 2026-12-25"
+    assert assistant.weekday_and_date("2026-12-24T23:59:59Z") == "Thursday 2026-12-24"
+    provide { std.sys.Clock.Test, assistant.Calendar.Live } {
+        assert assistant.Calendar.now().starts_with("Thursday 1970-01-01T")
+        assert assistant.today_note().contains("Today is Thursday 1970-01-01, in UTC.")
+    }
+}
