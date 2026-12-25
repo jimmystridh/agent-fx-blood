@@ -18,7 +18,7 @@ A library and a server for AI agents, written in [Blood](https://github.com/anom
 
 **Tools**
 - A Blood service becomes tools with one derive. MCP servers work too, over HTTP or as child processes.
-- Instead of making many calls, an agent can write a short Python program that makes them, as in the picture. In [four tasks with many steps](SPEC.md#421-programs-that-agents-write-built), that took half the tokens or less. They run in an interpreter of our own, and reach nothing but the tools.
+- Instead of making many calls, an agent can write a short Python program that makes them, as in the picture. In [four tasks with many steps](docs/library.md#programs-that-agents-write), that took half the tokens or less. They run in an interpreter of our own, and reach nothing but the tools.
 - An agent asks a person before it uses a tool that changes something. The answer can come days later.
 - What a stranger may have written can be kept from the model, against hidden instructions.
 - Shell commands and code can run in a sandbox that changes one folder and reaches no network.
@@ -33,6 +33,21 @@ A library and a server for AI agents, written in [Blood](https://github.com/anom
 - It writes traces, metrics and logs, and [an evaluation](evals/assistant.json) shows how well an agent answers.
 
 Several providers have only been tested against stand-ins. [The comparison with Microsoft Agent Framework](docs/agent-framework.md) says which, and what is missing. That project gave the idea and is far larger; the two have no connection.
+
+## Documentation
+
+| | |
+|---|---|
+| [**Build an agent, step by step**](docs/guide.md) | Start here. From a first answer to a server with a chat page, in ten small steps. |
+| [The library](docs/library.md) | Everything an agent can do: tools, approval, workflows, teams, programs, MCP, sandboxes, evaluation |
+| [Models](docs/models.md) | Which providers there are, and how to sign in to them |
+| [Agents, workflows and skills in files](docs/files.md) | The YAML and Markdown formats |
+| [The server](docs/server.md) | Settings, storage, the HTTP API, other protocols, Telegram, traces |
+| [Deploy to Cloud Run](docs/deploy.md) | And give people access |
+| [Reference](docs/reference/README.md) | Every public name |
+| [Testing](docs/testing.md) | How all of this is tested, and what came out |
+| [The design](SPEC.md) | Why it is built this way, and the risks |
+| [Compared with Microsoft Agent Framework](docs/agent-framework.md) | What is the same and what is missing |
 
 ## A first agent
 
@@ -49,14 +64,14 @@ provide { agent.models.OpenAiChat(url), Dice.Live, agent.Toolbox.Empty, Dice.Too
 }
 ```
 
-The whole program is [apps/hello/main.blood](apps/hello/main.blood). With [Ollama](https://ollama.com) running:
+The whole program is [apps/hello/main.blood](apps/hello/main.blood). With Blood 0.0.19, on Linux also Clang 19, and [Ollama](https://ollama.com) running:
 
 ```sh
 ollama pull qwen3
 blood run hello.main
 ```
 
-`MODEL_URL` and `MODEL` choose another server and model.
+`MODEL_URL` and `MODEL` choose another server and model. [The guide](docs/guide.md) goes on from here.
 
 ## A workflow
 
@@ -116,7 +131,7 @@ gcloud auth login
 DATABASE_FILE=agents.db PROJECT=my-google-project tools/dev.sh     # http://localhost:8080
 ```
 
-[SPEC.md](SPEC.md) explains the design, the HTTP API, the limits, what has been tested, and how to deploy it to Cloud Run and give people access.
+[The server](docs/server.md) has all settings, and [Deploy to Cloud Run](docs/deploy.md) puts it on the internet, behind a sign-in.
 
 ## What is where
 
@@ -136,6 +151,7 @@ DATABASE_FILE=agents.db PROJECT=my-google-project tools/dev.sh     # http://loca
 | `pkg/vectors` | Vector stores |
 | `evals` | What the assistant is evaluated on |
 | `apps/hello` | The smallest agent |
+| `apps/guide` | The agent that the guide builds |
 | `apps/assistant` | The assistant that runs on Cloud Run |
 | `apps/hosted` | A small agent for Microsoft Foundry |
 | `apps/python` | Runs one program, to compare the interpreter with Python |

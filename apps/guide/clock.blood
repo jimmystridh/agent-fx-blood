@@ -1,0 +1,16 @@
+namespace guide
+
+/// The official MCP server for times and time zones. It runs as a child process.
+fn clock() -> agent.mcp.Server needs { std.sys.Env } {
+    let env: Vec<(str, str)> = [("PATH", std.sys.Env.var("PATH") ?? ""), ("HOME", std.sys.Env.var("HOME") ?? "")]
+    agent.mcp.Server { name: "clock", reach: .Program { command: "uvx", args: ["mcp-server-time"], env } }
+}
+
+fn tell_time(question: str) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, agent.models.Credentials } {
+    provide { Terminal, agent.models.OpenAiChat(model_url()), agent.Toolbox.Empty, agent.mcp.Tools(clock()) } {
+        let config = agent.Config { model: desk().model, system: "You tell people what time it is elsewhere." }
+        agent.run(config, [], question) catch { e => return failed(e) }
+        std.sys.Stdio.write_out("\n") ?? ()
+        0
+    }
+}

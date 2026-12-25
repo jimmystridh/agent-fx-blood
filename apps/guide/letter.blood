@@ -1,0 +1,37 @@
+namespace guide
+
+@derive(std.Json, agent.Schema)
+struct Complaint {
+    /// The order number, or "" if the letter has none.
+    number: str
+    /// What is wrong, in one sentence.
+    problem: str
+}
+
+/// The order as the writer gets to see it, or why there is none.
+fn found(number: str) -> str needs { Orders } {
+    let order = try Orders.find_order(number)
+    match order {
+        .Ok(o) => std.json.encode(o)
+        .Err(e) => e.why.clone()
+    }
+}
+
+/// Answers a customer's letter in four steps.
+fn answer_letter(clerk: agent.Config, letter: str) -> str needs { agent.Model, agent.Toolbox, agent.Events, agent.Steps, Orders, std.tasks.Tasks } fails { agent.RunError } {
+    let complaint: Complaint = agent.ask_for("read", clerk, "What is this letter about?\n\n$letter")?
+    let order: str = agent.step("look up") { found(complaint.number) }?
+    let reply = agent.ask("write", clerk, "Write a short, friendly reply. The problem: ${complaint.problem} The order: $order")?
+    let decision = agent.approve("check", "Send this?\n\n$reply")?
+    if decision.is_approved() { reply } else { "Not sent. ${decision.note}" }
+}
+
+const LETTER: str = "Hello, the lamp from order A17 came without a plug. Kind regards, Ada"
+
+fn letter(text: str) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, agent.models.Credentials } {
+    provide { Terminal, agent.models.OpenAiChat(model_url()), agent.Model.Retry(agent.RetryPolicy {}), Orders.Samples, agent.Toolbox.Empty, agent.Steps.Of(agent.Progress { added: [] }) } {
+        let reply = answer_letter(desk(), text) catch { e => return failed(e) }
+        std.sys.Stdio.write_out("\n$reply\n") ?? ()
+        0
+    }
+}

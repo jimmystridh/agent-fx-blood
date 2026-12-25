@@ -1,0 +1,13 @@
+namespace guide
+
+layer Shop(clerk: agent.Config): agent.server.Agents needs { agent.Model, agent.Events, std.tasks.Tasks } {
+    fn list() -> Vec<agent.server.AgentInfo> { [agent.server.AgentInfo { name: "Order desk", about: "Finds orders and pays customers back" }] }
+    fn run(name: str, caller: agent.server.Caller, history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome fails { agent.RunError } {
+        if name != "Order desk" { fail .UnknownAgent { name: name.clone() } }
+        provide { Orders.Samples, agent.Toolbox.Empty, Orders.Tools } { agent.resume(clerk, history, progress)? }
+    }
+}
+
+fn serve() -> u8 needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, agent.models.Credentials } {
+    provide { agent.server.ToServer, agent.models.OpenAiChat(model_url()), agent.Model.Retry(agent.RetryPolicy {}), Shop(desk()) } { agent.server.run_app() }
+}

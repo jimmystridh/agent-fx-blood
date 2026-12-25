@@ -1,0 +1,17 @@
+/// The program that docs/guide.md builds, step by step.
+Package {
+    name: "guide"
+    entry: "guide.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "agent", caps: [.Clock, .Scheduler] }
+        Dep { name: "agent.claude_code", caps: [.Clock, .Env, .Process, .Scheduler] }
+        Dep { name: "agent.eval", caps: [.Clock, .Scheduler] }
+        Dep { name: "agent.mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "agent.models", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "agent.sandbox", caps: [.Clock, .Env, .Fs, .Process, .Scheduler] }
+        Dep { name: "agent.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "agent.vectors", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

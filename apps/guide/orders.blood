@@ -1,0 +1,32 @@
+namespace guide
+
+@derive(std.Json)
+pub struct Order { number: str, item: str, euros: u64, state: str }
+
+@derive(agent.Tools)
+pub shareable service Orders {
+    /// Looks up an order by its number, "A17" for example.
+    @agent.tool(safe_to_retry: true)
+    fn find_order(number: str) -> Order fails { agent.ToolError }
+
+    /// Pays the customer back what an order cost.
+    @agent.tool(needs_approval: true)
+    fn refund(number: str, reason: str) -> str fails { agent.ToolError }
+}
+
+fn sample(number: str) -> Order fails { agent.ToolError } {
+    match number {
+        "A17" => Order { number: "A17", item: "desk lamp", euros: 49, state: "delivered on Monday" }
+        "B04" => Order { number: "B04", item: "office chair", euros: 180, state: "on its way" }
+        _ => fail agent.ToolError { why: "There is no order $number. Ask the customer for the number on the receipt." }
+    }
+}
+
+/// Two orders to try things out with.
+layer Orders.Samples: Orders {
+    fn find_order(number: str) -> Order fails { agent.ToolError } { sample(number)? }
+    fn refund(number: str, reason: str) -> str fails { agent.ToolError } {
+        let order = sample(number)?
+        "Paid back ${order.euros} euros for the ${order.item}: $reason"
+    }
+}

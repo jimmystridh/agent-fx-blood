@@ -1,0 +1,24 @@
+namespace guide.guide_tests
+
+fn config() -> agent.Config { agent.Config { model: "scripted" } }
+
+test "nothing is paid back without a yes" {
+    provide { std.tasks.PoolTasks, agent.Events.Record, guide.Orders.Samples, agent.Toolbox.Empty, guide.Orders.Tools, agent.Model.Script([
+        .use_tool("1", "refund", r#"{"number":"A17","reason":"No plug"}"#),
+        .say("I need someone to approve that first.")
+    ]) } {
+        let outcome = agent.run(config(), [], "I want my money back for A17.")?
+        assert outcome.text == "I need someone to approve that first."
+        assert !std.json.encode(outcome.added).contains("Paid back")
+    }
+}
+
+test "with a yes, the refund is made" {
+    provide { std.tasks.PoolTasks, agent.Events.Ignore, agent.Events.ApproveAll, guide.Orders.Samples, agent.Toolbox.Empty, guide.Orders.Tools, agent.Model.Script([
+        .use_tool("1", "refund", r#"{"number":"A17","reason":"No plug"}"#),
+        .say("Done.")
+    ]) } {
+        let outcome = agent.run(config(), [], "I want my money back for A17.")?
+        assert std.json.encode(outcome.added).contains("Paid back 49 euros for the desk lamp: No plug")
+    }
+}

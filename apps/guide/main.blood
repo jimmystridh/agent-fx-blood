@@ -1,0 +1,72 @@
+namespace guide
+
+/// Shows the answer as it is written and what happens on the way, and asks before a tool changes something.
+layer Terminal: agent.Events needs { std.sys.Stdio } {
+    fn emit(step: str, event: agent.Event) {
+        match event {
+            .TextDelta { text } => if step.is_empty() { std.sys.Stdio.write_out(text) ?? () }
+            .ToolStarted { name, args, .. } => std.sys.Stdio.eprintln("[$name $args]")
+            .StepStarted { step: name } => std.sys.Stdio.eprintln("[$name]")
+            _ => {}
+        }
+    }
+    fn decide(step: str, proposals: Vec<agent.Proposal>) -> Vec<agent.Decision> {
+        for p in proposals { std.sys.Stdio.eprintln("${p.what}${p.name} ${p.args}") }
+        std.sys.Stdio.eprintln("Is that all right? [y/N]")
+        let typed = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut typed) ?? 0
+        let verdict: agent.Verdict = if (typed.to_str() ?? "").starts_with("y") { .approved } else { .declined }
+        let decisions: Vec<agent.Decision> = []
+        for p in proposals { decisions.push(agent.Decision { id: p.id.clone(), verdict }) }
+        decisions
+    }
+    fn commit() {}
+    fn heard() -> Vec<agent.Message> { [] }
+}
+
+fn desk() -> agent.Config needs { std.sys.Env } {
+    agent.Config {
+        model: std.sys.Env.var("MODEL") ?? "qwen3"
+        system: "You work at the order desk of a small shop. Look an order up before you say anything about it. Answer in one or two sentences."
+    }
+}
+
+fn model_url() -> str needs { std.sys.Env } { std.sys.Env.var("MODEL_URL") ?? "http://127.0.0.1:11434/v1/chat/completions" }
+
+const SAID: str = "conversation.json"
+
+/// What was said before, or nothing the first time.
+fn read_history() -> Vec<agent.Message> needs { std.sys.Fs } {
+    let read = try std.json.decode<Vec<agent.Message>>(std.sys.Fs.read_text(SAID) ?? "[]")
+    if read is .Ok(messages) { messages } else { [] }
+}
+
+/// Answers a question, and remembers the conversation for the next one.
+fn chat(question: str) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, agent.models.Credentials } {
+    provide { Terminal, agent.models.OpenAiChat(model_url()), agent.Model.Retry(agent.RetryPolicy {}), Orders.Samples, agent.Toolbox.Empty, Orders.Tools } {
+        let history = read_history()
+        let outcome = agent.run(desk(), history, question) catch { e => return failed(e) }
+        for m in outcome.added { history.push(m.clone()) }
+        std.sys.write_text(SAID, std.json.encode(history)) ?? std.sys.Stdio.eprintln("The conversation couldn't be saved.")
+        std.sys.Stdio.write_out("\n") ?? ()
+        0
+    }
+}
+
+fn failed(e: agent.RunError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(std.text.show(e))
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { http.DnsLookup, agent.models.Credentials.AddedByProxy } {
+            match std.sys.Env.arg(0) ?? "Where is order B04?" {
+                "letter" => letter(std.sys.Env.arg(1) ?? LETTER)
+                "clock" => tell_time(std.sys.Env.arg(1) ?? "What time is it in Tokyo?")
+                "serve" | "worker" => serve()
+                question => chat(question)
+            }
+        }
+    }
+}

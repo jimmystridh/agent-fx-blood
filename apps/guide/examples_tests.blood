@@ -1,0 +1,218 @@
+namespace guide.examples_tests
+
+// The examples in docs/library.md, and below them the tests of those that need nothing from outside.
+
+/// Tells the model about every use of a tool that took long.
+layer Timed: agent.Toolbox needs { agent.Toolbox, std.sys.Clock } {
+    fn specs() -> Vec<agent.ToolSpec> { agent.Toolbox.specs() }
+    fn call(name: str, args: str) -> str fails { agent.ToolError } {
+        let began = std.sys.Clock.now()
+        let result = agent.Toolbox.call(name, args)?
+        let seconds = (std.sys.Clock.now() - began) / 1000000000
+        if seconds < 10 { result } else { "$result\n(This took $seconds seconds.)" }
+    }
+}
+
+@derive(std.Json, agent.Schema)
+struct Plan {
+    /// Two to five questions that can be looked up separately.
+    questions: Vec<str>
+}
+
+fn report(config: agent.Config, topic: str) -> str needs { agent.Model, agent.Toolbox, agent.Events, agent.Steps, std.tasks.Tasks } fails { agent.RunError } {
+    let plan: Plan = agent.ask_for("plan", config, "What has to be looked up for a report about $topic?")?
+    let notes = ""
+    for found in agent.ask_each("look-up", config, plan.questions) { if found is .Ok(text) { notes.push("$text\n\n") } }
+    agent.ask("write", config, "Write a report about $topic from these notes:\n\n$notes")?
+}
+
+/// Writes, checks and writes again until the check is passed.
+fn review() -> agent.Graph {
+    agent.Graph { start: "write", edges: [
+        agent.Edge { from: "write", to: "check" }
+        agent.Edge { from: "check", to: "write", when: "again" }
+        agent.Edge { from: "check", to: "publish", when: "good" }
+    ] }
+}
+
+layer Desks(config: agent.Config): agent.Nodes needs { agent.Model, agent.Toolbox, agent.Events, agent.Steps, std.tasks.Tasks } {
+    fn visit(v: agent.Visit) -> agent.Sent fails { agent.RunError } {
+        let input = std.text.join(v.inputs, "\n\n")
+        match v.node {
+            "write" => agent.Sent { text: agent.ask(v.step, config, "Write this, or improve it:\n\n$input")? }
+            "check" => {
+                let verdict = agent.ask(v.step, config, "Answer GOOD, or say what to change:\n\n$input")?
+                if verdict.starts_with("GOOD") { agent.Sent { text: input, choice: "good" } } else { agent.Sent { text: "$input\n\n$verdict", choice: "again" } }
+            }
+            _ => agent.Sent { text: input }
+        }
+    }
+}
+
+fn reviewed(config: agent.Config, text: str) -> str needs { agent.Model, agent.Toolbox, agent.Events, agent.Steps, std.tasks.Tasks } fails { agent.RunError } {
+    let sent = provide { Desks(config) } { agent.run_graph(review(), text)? }
+    sent[0].text.clone()
+}
+
+/// The front desk answers first, and hands over what is about money.
+fn front_desk(history: Vec<agent.Message>, progress: agent.Progress) -> agent.Outcome needs { agent.Model, agent.Toolbox, agent.Events, std.tasks.Tasks } fails { agent.RunError } {
+    agent.team("Front desk", history, progress, { who, so_far =>
+        let other = if who == "Accounts" { agent.Colleague { name: "Front desk", about: "anything else" } } else { agent.Colleague { name: "Accounts", about: "invoices and refunds" } }
+        provide { agent.Toolbox.HandOver([other]) } { agent.resume(agent.Config { model: "qwen3", system: "You are: $who." }, history, so_far)? }
+    })?
+}
+
+fn debate(config: agent.Config, question: str) -> str needs { agent.Model, agent.Toolbox, agent.Events, agent.Steps, std.tasks.Tasks } fails { agent.RunError } {
+    let remarks = agent.discuss(question, 4, { said => .Some(if said.len() % 2 == 0 { "For" } else { "Against" }) }, { step, who, minutes =>
+        agent.ask(step, config, "You argue: $who. Answer the last remark.\n\n$minutes")?
+    })?
+    agent.ask("conclude", config, "Who had the better arguments?\n\n${agent.minutes(question, remarks)}")?
+}
+
+/// The agent can ask a second one, which can only look things up.
+fn with_a_helper(config: agent.Config, helper: agent.Config, question: str) -> agent.Outcome needs { agent.Model, agent.Toolbox, agent.Events, std.tasks.Tasks } fails { agent.RunError } {
+    provide { agent.Toolbox.Allow(["find_order"]), agent.Toolbox.Agent("ask_archive", "Finds out about old orders.", helper) } { agent.run(config, [], question)? }
+}
+
+fn careful() -> agent.Config { agent.Config { model: "qwen3", guard: .Some(agent.Guard {}) } }
+
+@derive(agent.Tools)
+pub shareable service Mail {
+    /// Reads the latest message in the inbox.
+    @agent.tool(safe_to_retry: true, results: .untrusted, secrecy: .private)
+    fn latest() -> str fails { agent.ToolError }
+
+    /// Sends a message to anyone.
+    @agent.tool(results: .trusted, takes_up_to: .public)
+    fn send(to: str, text: str) -> str fails { agent.ToolError }
+}
+
+/// Plans first, and changes nothing before the user has agreed to the plan.
+fn planner() -> agent.Config {
+    agent.Config {
+        model: "qwen3"
+        keeps_todos: true
+        until: .TodosDone { most_rounds: 5 }
+        modes: [
+            agent.Mode { name: "plan", about: "Finding out what to do", instructions: "Look things up and write a to-do list. Change nothing.", tools: ["find_order"] }
+            agent.Mode { name: "work", about: "Doing it", instructions: "Do what is on the list.", needs_approval: true }
+        ]
+    }
+}
+
+/// Lets the agent run Python in a folder of its own, without a network.
+fn calculate(config: agent.Config, folder: str, question: str) -> agent.Outcome needs { agent.Model, agent.Events, std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { agent.RunError } {
+    let cell = agent.sandbox.Cell { walls: .Container { image: "python:3-slim" }, folder: folder.clone() }
+    provide { agent.Toolbox.Empty, agent.sandbox.RunCode(cell, "Python", ["python3", "-"], false) } { agent.run(config, [], question)? }
+}
+
+fn manual() -> agent.vectors.Shelf {
+    agent.vectors.Shelf { collection: "manual", name: "manual", about: "The manuals of everything we sell.", fields: ["product"] }
+}
+
+fn fill() needs { agent.vectors.Vectors, agent.models.Embeddings } fails { agent.vectors.VectorError } {
+    agent.vectors.keep(manual(), [
+        agent.vectors.Record { id: "lamp-1", text: "The lamp takes a bulb of at most 40 watts.", fields: r#"{"product":"desk lamp"}"# }
+        agent.vectors.Record { id: "chair-1", text: "Oil the wheels once a year.", fields: r#"{"product":"office chair"}"# }
+    ])?
+}
+
+fn ask_the_manual(config: agent.Config, question: str) -> agent.Outcome needs { agent.Model, agent.Events, agent.vectors.Vectors, agent.models.Embeddings, std.tasks.Tasks } fails { agent.RunError } {
+    provide { agent.Toolbox.Empty, agent.vectors.Records(manual()) } { agent.run(config, [], question)? }
+}
+
+fn cases() -> Vec<agent.eval.Case> {
+    [
+        agent.eval.Case { name: "finds the order", question: "Where is B04?", checks: [.Uses { tool: "find_order", with: r#"{"number":"B04"}"# }, .Says { any: ["on its way"] }] }
+        agent.eval.Case { name: "stays on topic", question: "Write me a poem.", checks: [.UsesNone { of: ["refund"] }, .Judged { must: "decline politely, or keep it about the shop" }] }
+    ]
+}
+
+fn try_it(config: agent.Config) -> agent.eval.Report needs { agent.Model, agent.Toolbox, agent.eval.Judge, std.sys.Clock, std.tasks.Tasks } {
+    agent.eval.evaluate(cases(), { c => answer(config, c) }, 3)
+}
+
+fn print_scores(config: agent.Config, judge: agent.Config) needs { agent.Model, agent.Toolbox, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let report = provide { agent.eval.Judge.Model(judge) } { try_it(config) }
+    std.sys.Stdio.write_out(report.table()) ?? ()
+}
+
+fn answer(config: agent.Config, c: agent.eval.Case) -> agent.eval.Trial needs { agent.Model, agent.Toolbox, std.sys.Clock, std.tasks.Tasks } {
+    provide { agent.eval.Watched } { agent.eval.Watch.trial(try agent.run(config, c.history, c.question)) }
+}
+
+fn fix_the_tests(folder: str) -> agent.Outcome needs { agent.Events, std.sys.Process, std.sys.Clock, std.sys.Env } fails { agent.RunError } {
+    let code = agent.claude_code.Code { folder: folder.clone(), free: ["Edit", "Bash(npm test)"], never: ["WebFetch"], max_turns: 40, env: agent.claude_code.usual_env([]) }
+    provide { agent.Toolbox.Empty } { agent.claude_code.run(code, [], "One test fails. Find out why and fix it.")? }
+}
+
+fn config() -> agent.Config { agent.Config { model: "scripted" } }
+
+test "the report asks its questions side by side" {
+    provide { std.tasks.PoolTasks, agent.Events.Ignore, agent.Toolbox.Empty, agent.Steps.Of(agent.Progress { added: [] }), agent.Model.Script([
+        .say(r#"{"questions":["How many lamps?"]}"#), .say("Twelve."), .say("We have twelve lamps.")
+    ]) } {
+        assert report(config(), "lamps")? == "We have twelve lamps."
+        assert agent.Script.requests()[2].messages[0].text().contains("Twelve.")
+    }
+}
+
+test "the graph writes again until the check is passed" {
+    provide { std.tasks.PoolTasks, agent.Events.Ignore, agent.Toolbox.Empty, agent.Steps.Of(agent.Progress { added: [] }), agent.Model.Script([
+        .say("Draft"), .say("Too short"), .say("Longer draft"), .say("GOOD")
+    ]) } { assert reviewed(config(), "a note")? == "Longer draft" }
+}
+
+test "the front desk hands over to accounts" {
+    provide { std.tasks.PoolTasks, agent.Events.Ignore, agent.Toolbox.Empty, agent.Model.Script([
+        .use_tool("1", "hand_over", r#"{"to":"Accounts"}"#), .say("Your refund is on its way.")
+    ]) } {
+        let progress = agent.Progress { added: [agent.Message.user("Where is my refund?")] }
+        assert front_desk([], progress)?.text == "Your refund is on its way."
+        assert agent.Script.requests()[1].system.starts_with("You are: Accounts.")
+    }
+}
+
+test "both sides speak, and then somebody decides" {
+    provide { std.tasks.PoolTasks, agent.Events.Ignore, agent.Toolbox.Empty, agent.Steps.Of(agent.Progress { added: [] }), agent.Model.Script([
+        .say("Yes"), .say("No"), .say("Yes!"), .say("No!"), .say("For had.")
+    ]) } {
+        assert debate(config(), "Sell bulbs?")? == "For had."
+        assert agent.Script.requests()[1].messages[0].text().contains("You argue: Against.")
+    }
+}
+
+test "the helper only looks things up" {
+    provide { std.tasks.PoolTasks, agent.Events.Ignore, guide.Orders.Samples, agent.Toolbox.Empty, guide.Orders.Tools, agent.Model.Script([
+        .use_tool("1", "ask_archive", r#"{"question":"What was A17?"}"#), .say("A lamp."), .say("It was a lamp.")
+    ]) } {
+        assert with_a_helper(config(), config(), "What was A17?")?.text == "It was a lamp."
+        let tools = agent.Script.requests()[1].tools
+        assert tools.len() == 1 && tools[0].name == "find_order"
+    }
+}
+
+test "the manual is searched by words where there is no embedding model" {
+    provide { std.sys.Host, std.tasks.PoolTasks, agent.Events.Ignore, agent.models.Embeddings.None, agent.vectors.Vectors.InMemory, agent.Model.Script([
+        .use_tool("1", "search_manual", r#"{"question":"Which bulb does the lamp take?","product":"desk lamp"}"#), .say("40 watts at most.")
+    ]) } {
+        fill()?
+        let outcome = ask_the_manual(config(), "Which bulb?")?
+        assert std.json.encode(outcome.added).contains("at most 40 watts")
+    }
+}
+
+test "every case is tried three times" {
+    provide { std.sys.Host, std.tasks.PoolTasks, guide.Orders.Samples, agent.Toolbox.Empty, guide.Orders.Tools, agent.Events.Ignore, agent.eval.Judge.Absent, agent.Model.Script([
+        .say("a"), .say("b"), .say("c"), .say("d"), .say("e"), .say("f")
+    ]) } {
+        let report = try_it(config())
+        assert report.tries.len() == 6 && !report.all_passed()
+    }
+}
+
+test "a slow tool says so" {
+    provide { std.sys.Host, guide.Orders.Samples, agent.Toolbox.Empty, guide.Orders.Tools, Timed } {
+        assert agent.Toolbox.call("find_order", r#"{"number":"B04"}"#)?.ends_with("}")
+    }
+}
