@@ -9,6 +9,7 @@ How the library and the server are tested, and what came out. To test an agent o
 ```sh
 blood test apps/guide       # the tests of one package, without a network
 tools/test.sh               # everything
+tools/test.sh units         # the types and all unit tests
 tools/test.sh page mcp      # some of the suites
 ```
 
