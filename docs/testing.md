@@ -15,6 +15,8 @@ tools/test.sh page mcp      # some of the suites
 
 The suites need a Postgres where they may create databases, given by `PGHOST`, `PGPORT`, `PGUSER` and `PGPASSWORD`. They also need [uv](https://docs.astral.sh/uv/), `sqlite3`, Caddy at `CADDY`, and Chrome for the page. [The CI workflow](../.github/workflows/test.yml) shows how to set all of it up on Linux.
 
+CI builds the server for the suites once per run and keeps its compiled parts for the next one. To have it built from nothing, delete the caches called `testbed-parts-…` first.
+
 ## How it is tested
 
 - `Model.Script` replays fixed replies, so loop, tool and workflow tests need no network.
