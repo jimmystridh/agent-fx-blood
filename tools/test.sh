@@ -42,5 +42,7 @@ suites() {
 }
 if [ $# != 0 ]; then suites "$@"; exit $failed; fi
 suites server trace mcp provider protocol page
-suites server-on-file telegram foundry claude_code package docs
+suites server-on-file telegram foundry claude_code
+# These compile programs, which would slow down the checks above that measure time.
+suites package docs
 exit $failed

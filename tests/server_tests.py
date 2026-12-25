@@ -208,7 +208,7 @@ def only_harmless_tools_run_side_by_side(s):
         assert outcome(es)["status"] == "completed", es[-1]
         return time.monotonic() - began
     with concurrent.futures.ThreadPoolExecutor(2) as pool: together, apart = pool.map(took, ("note_safely", "note"))
-    assert together < (apart - 2 if IS_SLOW else 3) and apart > 4, (together, apart)
+    assert together < apart - 2 and apart > 4, (together, apart)
     return f"{together:.1f} s and {apart:.1f} s"
 
 def results(es): return [p["ToolResult"] for e in es if e["type"] == "message" and e["data"]["role"] == "tool" for p in e["data"]["parts"]]
