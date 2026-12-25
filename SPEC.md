@@ -1,6 +1,6 @@
 # agent-fx-blood: a Blood-native agent library
 
-Status: draft 12, 2026-12-24. M0 to M9 are built. GitHub, BigQuery, tracing, metrics, log export and several providers wait for keys, accounts and decisions (section 9). The packages are called `agent`. Checked against Blood 0.0.19 on macOS arm64 and Linux.
+Status: draft 13, 2026-12-25. M0 to M10 are built. GitHub, BigQuery, tracing, metrics, log export and several providers wait for keys, accounts and decisions (section 9). The packages are called `agent`. Checked against Blood 0.0.19 on macOS arm64 and Linux.
 
 **New since draft 11:** Cosmos DB and Firestore, for conversations (5.8) and as vector stores (4.20), logs over OpenTelemetry (5.9), and push notifications for A2A (5.11).
 

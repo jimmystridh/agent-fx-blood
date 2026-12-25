@@ -1,24 +1,38 @@
 # agent-fx-blood
 
-Run AI agents on a server, in [Blood](https://github.com/anomalyco/blood).
+[![Tests](https://github.com/jimmystridh/agent-fx-blood/actions/workflows/test.yml/badge.svg)](https://github.com/jimmystridh/agent-fx-blood/actions/workflows/test.yml)
 
-- **Tools are ordinary services.** A derive turns a Blood service into tools, with their JSON Schema.
-- **Many models, one interface.** Gemini, Claude, OpenAI, Azure, Microsoft Foundry, Amazon Bedrock, Mistral, and anything that speaks Chat Completions, such as Ollama. A conversation can change model halfway, and another model can step in when one fails.
-- **Files, web search and code.** Images, PDFs, recordings and text go to the model. Gemini's answers link to the pages they came from, and it can calculate and draw charts with Python.
-- **Programs instead of many calls.** An agent can write a short Python program that calls its tools and reads only what that prints. In [four tasks with many steps](SPEC.md#421-programs-that-agents-write-built), that halved the tokens. The programs run in an interpreter of our own that can do nothing else.
-- **MCP servers** over HTTP or as child processes, with their tools, prompts and resources.
-- **Approval by a person.** An agent asks before it uses a tool that changes something, and a workflow can ask before it goes on, also with a form to fill in. The answer can come days later.
-- **Protection against hidden instructions.** Results that a stranger may have written can be kept from the model, and a person decides once it has read them.
-- **Workflows that survive restarts.** They are plain code with saved steps, or graphs. Agents can hand over to each other, discuss a question, or work for a manager that plans.
-- **Agents, workflows and skills in files.** An agent or a workflow without code of its own is [a YAML file](docs/files.md), in Agent Framework's format.
-- **Sandboxes.** Shell commands, code and the scripts of skills can run where they change one folder and reach no network.
-- **A server** with sign-in, a chat page, a Telegram bot, saved conversations in Postgres, Firestore, Cosmos DB or one file, memory, search in your own documents by words and by meaning, traces, metrics and logs. Each run has its own process, so a tool that crashes or hangs hurts nobody else, and a deployment in the middle of an answer loses nothing.
-- **Open protocols.** Other programs reach the same agents over A2A, AG-UI, MCP or OpenAI's API, Microsoft Agent Framework among them. They can bring tools of their own.
-- **Evaluation.** Ask an agent a list of questions several times, and check the answers with rules or with another model.
+A library and a server for AI agents, written in [Blood](https://github.com/anomalyco/blood). Agents use tools, ask before they change something, and carry on where they were when a server stops.
 
-It is an experiment. Blood is pre-alpha, its TLS and cryptography are unaudited, and this library changes without notice.
+> [!WARNING]
+> This is an experiment. Blood is pre-alpha, its TLS and cryptography are unaudited, and this library changes without notice.
 
-The idea came from Microsoft Agent Framework, which is far larger and older: [a comparison](docs/agent-framework.md), which also says what has only been tested against stand-ins. The two projects have no connection.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/chat-dark.png">
+  <img alt="The chat page. Asked which months of 2027 have the most and the fewest working days, Claude Sonnet wrote a program of six lines that called a tool twelve times, and answered in one sentence." src="docs/pictures/chat-light.png">
+</picture>
+
+## What it does
+
+**Models.** Gemini, Claude, OpenAI, Azure, Microsoft Foundry, Amazon Bedrock, Mistral, and anything that speaks Chat Completions, such as Ollama. A conversation can change model halfway, and another model can step in when one fails. They get text, images, PDFs and recordings, and Gemini can search the web.
+
+**Tools**
+- A Blood service becomes tools with one derive. MCP servers work too, over HTTP or as child processes.
+- Instead of making many calls, an agent can write a short Python program that makes them, as in the picture. In [four tasks with many steps](SPEC.md#421-programs-that-agents-write-built), that took half the tokens or less. They run in an interpreter of our own, and reach nothing but the tools.
+- An agent asks a person before it uses a tool that changes something. The answer can come days later.
+- What a stranger may have written can be kept from the model, against hidden instructions.
+- Shell commands and code can run in a sandbox that changes one folder and reaches no network.
+
+**Workflows.** Plain code with saved steps, graphs, or [YAML files](docs/files.md) in Agent Framework's format. After a crash, they go on from the last finished step. Agents can hand over to each other, discuss a question, or work for a manager that plans.
+
+**A server**
+- It has a chat page, sign-in, a Telegram bot, memory, and search in your own documents.
+- Conversations are kept in Postgres, Firestore, Cosmos DB or one file.
+- Each run has its own process, so a tool that crashes hurts nobody else, and a deployment in the middle of an answer loses nothing.
+- Other programs reach the same agents over A2A, AG-UI, MCP or OpenAI's API.
+- It writes traces, metrics and logs, and [an evaluation](evals/assistant.json) shows how well an agent answers.
+
+Several providers have only been tested against stand-ins. [The comparison with Microsoft Agent Framework](docs/agent-framework.md) says which, and what is missing. That project gave the idea and is far larger; the two have no connection.
 
 ## A first agent
 
@@ -54,6 +68,44 @@ agent.resume(writer_with(notes(plan.questions, found)), history, progress)?
 
 If the server stops in the middle, another one goes on from the last finished step. [apps/assistant/research.blood](apps/assistant/research.blood) is a complete one.
 
+## In your own project
+
+Add this repository as a submodule. `blood pkg add` doesn't work for it yet: a package that Blood fetches from Git may not add names to another package, and `agent.Model.Gemini` and others are added like that.
+
+```sh
+git submodule add https://github.com/jimmystridh/agent-fx-blood
+cp -r agent-fx-blood/apps/hello mine      # then change `hello` to `mine` in both files
+```
+
+Put this in `workspace.blood`:
+
+```blood
+Workspace {
+    members: ["agent-fx-blood/pkg/*", "mine"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
+```
+
+```sh
+blood pkg lock
+blood run mine.main
+```
+
+## The server on your computer
+
+The assistant in the picture needs Caddy, and a Google Cloud project where you may use Vertex AI:
+
+```sh
+gcloud auth login
+DATABASE_FILE=agents.db PROJECT=my-google-project tools/dev.sh     # http://localhost:8080
+```
+
+[SPEC.md](SPEC.md) explains the design, the HTTP API, the limits, what has been tested, and how to deploy it to Cloud Run and give people access.
+
 ## What is where
 
 | | |
@@ -74,22 +126,20 @@ If the server stops in the middle, another one goes on from the last finished st
 | `apps/hello` | The smallest agent |
 | `apps/assistant` | The assistant that runs on Cloud Run |
 | `apps/hosted` | A small agent for Microsoft Foundry |
+| `apps/python` | Runs one program, to compare the interpreter with Python |
 | `apps/testbed` | Badly behaved agents for the tests |
 | `deploy` | Container images, the Caddy gateway and the Cloud Run service |
 | `prototypes` | Experiments from before the design was settled |
-
-[SPEC.md](SPEC.md) explains the design, the HTTP API, the limits, what has been tested, and how to deploy and give people access.
 
 ## Working on it
 
 You need Blood 0.0.19, [uv](https://docs.astral.sh/uv/), Caddy, Chrome, Postgres and `sqlite3`, and on Linux [bubblewrap](https://github.com/containers/bubblewrap).
 
 ```sh
-NO_POSTGRES=1 NO_SANDBOX=1 blood test        # the libraries, on any machine
+NO_POSTGRES=1 NO_SANDBOX=1 blood test        # the libraries, on any machine; slow the first time
 blood check && blood lint
 export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=agent PGPASSWORD=... CADDY=$(command -v caddy)
-tools/test.sh                                # everything, about 10 minutes
-PROJECT=my-google-project tools/dev.sh       # the assistant on http://localhost:8080
+tools/test.sh                                # everything, 10 to 15 minutes
 PROJECT=my-google-project tools/dev.sh evaluate evals/assistant.json Auto 3   # how well it answers
 ```
 
