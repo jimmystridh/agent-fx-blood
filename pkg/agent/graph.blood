@@ -52,6 +52,7 @@ pub fn Graph.side_by_side(first: str, side_by_side: Vec<str>, last: str) -> Grap
     Graph { start: first.clone(), edges, joins: [last.clone()] }
 }
 
+/// The names of all nodes, with the start first.
 pub fn Graph.nodes(g: Graph) -> Vec<str> {
     let all: Vec<str> = [g.start.clone()]
     for e in g.edges {

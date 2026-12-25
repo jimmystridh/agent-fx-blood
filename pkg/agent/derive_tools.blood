@@ -84,6 +84,7 @@ fn secrecy_named(name: str, otherwise: Secrecy) -> Secrecy {
 
 fn refuse(op: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: op.clone(), reason: reason.clone() } }
 
+/// What `@derive(agent.Tools)` runs. See [[Tools]].
 @budget(max_steps: 2000000)
 pub fn derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)

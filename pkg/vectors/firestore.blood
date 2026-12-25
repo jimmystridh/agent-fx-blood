@@ -6,7 +6,7 @@ const MOST_NEAREST: u64 = 1000
 const MOST_WORDS: u64 = 30
 
 /// Keeps the records in Firestore. Vectors have at most 2048 numbers, and to find the nearest it needs a composite
-/// index of `part` and the vector in the collection that `at` names, which section 4.20 of SPEC.md shows. Up to a
+/// index of `part` and the vector in the collection that `at` names, which docs/library.md shows. Up to a
 /// hundred records at a time are kept together, or none of them. A search with a filter that few of the nearest
 /// records fit reads the whole collection, and a search for words reads the words of each record that has one.
 pub layer Vectors.InFirestore(at: agent.items.Firestore): Vectors needs { agent.models.Credentials, agent.items.Wire, std.sys.Clock } {

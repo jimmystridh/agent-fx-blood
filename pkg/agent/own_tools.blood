@@ -106,6 +106,7 @@ fn kept_state(replaced: [Message]) -> Vec<Part> {
 const UPDATE_TODOS: str = "update_todos"
 const TODO_GUIDE: str = "\n\nFor work with several steps, keep a to-do list with update_todos: write down the steps before you begin, and mark each one as done right after you finish it. The user sees the list."
 
+/// An item on an agent's to-do list. `how` says how it went, once it's done. See [[todos_in]].
 @derive(std.Json, Eq, Show)
 pub struct Todo { id: u64, title: str, is_done: bool = false, how: str = "" }
 

@@ -14,6 +14,7 @@ pub enum ToolChoice {
     Only { tool: str }
 }
 
+/// What a model is asked, in the same form for every provider.
 @derive(Eq, Show)
 pub struct Request {
     model: str
@@ -41,6 +42,7 @@ pub struct Request {
     step: str = ""
 }
 
+/// Why a reply or a run ended.
 @derive(Eq, Show, Copy)
 pub enum Stop {
     EndTurn
@@ -54,9 +56,11 @@ pub enum Stop {
     LeftToCaller
 }
 
+/// What a model answered, once all of it has arrived.
 @derive(Eq, Show)
 pub struct Reply { parts: Vec<Part>, stop: Stop, usage: Usage = Usage {} }
 
+/// Why a model gave no answer, in the same words for every provider.
 @derive(Eq, Show)
 pub enum ModelError {
     RateLimited { retry_after_ms: Option<u64> }
@@ -75,6 +79,7 @@ pub enum ModelError {
 @derive(Eq, Show)
 pub struct ModelFailure { error: ModelError, text_sent: bool = false }
 
+/// Whether the same request may well succeed a little later.
 pub fn ModelError.is_temporary(e: ModelError) -> bool {
     e is .RateLimited { .. } | .Overloaded | .Timeout | .Transport { .. }
 }
@@ -87,6 +92,8 @@ fn ModelError.is_about_the_model(e: ModelError) -> bool {
 /// One model API. A layer emits `Event.TextDelta` in the request's step while text arrives, and returns the whole reply.
 pub shareable service Model { fn reply(request: Request) -> Reply fails { ModelFailure } }
 
+/// How [[Model.Retry]] tries again. The delay doubles each time, up to the longest one, unless the provider
+/// says how long to wait.
 @derive(Eq, Copy)
 pub struct RetryPolicy { max_retries: u64 = 4, first_delay_ms: u64 = 500, longest_delay_ms: u64 = 30000 }
 

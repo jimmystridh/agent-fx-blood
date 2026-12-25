@@ -185,11 +185,13 @@ fn asked(ask: Ask) -> str needs { Server } fails { agent.ToolError } {
     told.text.clone()
 }
 
+/// Keeps what an agent remembers about a user in the server's database, apart from everybody else's.
 pub layer Memory.OnServer: Memory needs { Server } {
     fn remember(fact: str) -> str fails { agent.ToolError } { asked(.Remember { fact: fact.clone() })? }
     fn forget(number: i64, fact: str) -> str fails { agent.ToolError } { asked(.Forget { id: number, words: fact.clone() })? }
 }
 
+/// Searches the documents that the user has uploaded, in the server's database.
 pub layer Documents.OnServer: Documents needs { Server } {
     fn search_documents(question: str, words: str) -> str fails { agent.ToolError } { asked(.Search { question: question.clone(), words: words.clone() })? }
     fn read_document(name: str, from_passage: i64) -> str fails { agent.ToolError } { asked(.Read { document: name.clone(), from: from_passage })? }

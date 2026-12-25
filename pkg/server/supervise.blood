@@ -1,5 +1,8 @@
 namespace agent.server
 
+/// How much the server does at once, and how long it lets things take. `takeovers` says how often another
+/// instance goes on with a run whose own instance has died, and `repairs` how often a run goes on after a
+/// tool has crashed or blocked its worker.
 @derive(std.Copy)
 pub struct Limits { active_runs: u64 = 50, run_ms: u64 = 900000, tool_ms: u64 = 90000, takeovers: i64 = 3, repairs: u64 = 3, line_bytes: u64 = 1048576, grace_ms: u64 = 4000, keep_days: u64 = 90 }
 

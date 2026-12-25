@@ -69,6 +69,7 @@ const APPROVED: str = "approved"
 /// the provider trained its models on, where it has one.
 pub const COMPUTER: str = "computer"
 
+/// A place on a computer's screen, counted in pixels from its top left corner.
 @derive(std.Json, Eq, Show, Copy)
 pub struct Point { x: i64, y: i64 }
 
@@ -90,6 +91,7 @@ pub enum Action {
     Look
 }
 
+/// A picture of a computer's screen.
 @derive(Eq, Show)
 pub struct Screen { media_type: str, data: Vec<u8> }
 
@@ -104,6 +106,7 @@ pub shareable service Computer {
 @derive(std.Json, Eq, Show)
 pub struct Doubt { id: str, code: str = "", message: str = "" }
 
+/// What a model asks for in one call of the tool [[COMPUTER]].
 @derive(std.Json, Eq, Show)
 pub struct ComputerUse { actions: Vec<Action>, doubts: Vec<Doubt> = [] }
 

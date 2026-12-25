@@ -12,12 +12,15 @@ pub struct ToolSpec { name: str, description: str, schema: str, safe_to_retry: b
 @derive(Eq, Show)
 pub struct ToolError { why: str }
 
+/// The tools that a run can use. Layers put toolboxes on top of each other, and each one offers its own tools
+/// and those below it.
 pub shareable service Toolbox {
     /// The tools as they are now. Asked before every turn, so tools may come and go during a run.
     fn specs() -> Vec<ToolSpec>
     fn call(name: str, args: str) -> str fails { ToolError }
 }
 
+/// No tools. Every pile of toolboxes stands on this one.
 pub layer Toolbox.Empty: Toolbox {
     fn specs() -> Vec<ToolSpec> { [] }
     fn call(name: str, args: str) -> str fails { ToolError } { fail ToolError { why: "unknown tool $name" } }
@@ -100,6 +103,7 @@ pub enum Approval {
     Listed { always: Vec<str>, never: Vec<str> }
 }
 
+/// Whether a person has to approve the tool `name`. `read_only` is what its maker says of it.
 pub fn Approval.covers(a: Approval, name: str, read_only: bool) -> bool {
     match a {
         .Never => false

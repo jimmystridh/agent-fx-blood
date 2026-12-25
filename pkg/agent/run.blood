@@ -1,5 +1,6 @@
 namespace agent
 
+/// An agent: its model, its instructions, and what it may do. Its tools come from the [[Toolbox]].
 pub struct Config {
     model: str
     /// Named in traces, in the words of OpenTelemetry: `gcp.vertex_ai`, `anthropic`, `openai`.
@@ -19,7 +20,7 @@ pub struct Config {
     /// Lets the provider search the web, where the model's layer supports it.
     web_search: bool = false
     /// Lets the provider run code for the model, away from everything here, for calculations and
-    /// charts. So far that is Gemini, and OpenAI in the Responses format.
+    /// charts. So far that is Gemini, OpenAI in the Responses format, and Claude on Anthropic's own API.
     run_code: bool = false
     /// More tools that the provider runs itself.
     remote: Vec<RemoteTool> = []
@@ -57,6 +58,7 @@ pub struct Config {
     most_tokens: u64 = 0
 }
 
+/// Why a run ended without an answer.
 @derive(Eq, Show)
 pub enum RunError {
     Model { error: ModelError }
@@ -75,6 +77,8 @@ pub enum RunError {
     Unusable { step: str, why: str }
 }
 
+/// How a run ended. `added` is everything it added to the conversation, with the question first: keep that to
+/// go on later.
 @derive(Eq, Show)
 pub struct Outcome { text: str, stop: Stop, added: Vec<Message>, usage: Usage, turns: u64 }
 

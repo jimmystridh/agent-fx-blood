@@ -38,6 +38,7 @@ pub struct Order { field: str, descending: bool = false }
 @derive(std.Json, std.Eq)
 pub struct Query { vector: Vec<f64> = [], words: str = "", filter: Option<Filter> = .None, top: u64 = 8, skip: u64 = 0, least_score: f64 = -1.0 }
 
+/// Why a vector store didn't do what it was asked to.
 @derive(std.Eq, std.Show)
 pub enum VectorError {
     /// The vectors of a collection are all of the same length.
@@ -94,6 +95,7 @@ fn same(a: std.json.Value, b: std.json.Value) -> bool {
 
 fn value_at(fields: std.json.Value, name: str) -> std.json.Value { if fields.get_view(name) is .Some(v) { v.to_owned() } else { .Null } }
 
+/// Whether a record with these `fields` passes the filter.
 pub fn Filter.fits(f: Filter, fields: std.json.Value) -> bool {
     match f {
         .Is { field, value } => same(value_at(fields, field), value) && !value.is_null()

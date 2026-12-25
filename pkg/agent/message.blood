@@ -1,8 +1,10 @@
 namespace agent
 
+/// Who a message is from. The results of tools have a role of their own.
 @derive(std.Json, Eq, Show, Copy)
 pub enum Role { user, assistant, tool }
 
+/// A piece of a message. Which kinds a model gets to see again depends on the kind.
 @derive(std.Json, Eq, Show)
 pub enum Part {
     Text { text: str }
@@ -37,11 +39,14 @@ pub struct Link { title: str, url: str = "", file: str = "", page: u64 = 0, quot
 @derive(std.Json, Eq, Show, Copy)
 pub struct Mark { end: u64, link: u64 }
 
+/// One turn of a conversation. A list of them is all that has to be kept to go on with it later.
 @derive(std.Json, Eq, Show)
 pub struct Message { role: Role, parts: Vec<Part> }
 
+/// What a user wrote.
 pub fn Message.user(text: str) -> Message { Message { role: .user, parts: [.Text { text: text.clone() }] } }
 
+/// What a user wrote about `files`, which come first. See `Part.File`.
 pub fn Message.user_with(files: Vec<Part>, text: str) -> Message {
     let parts = files.clone()
     if !text.is_empty() { parts.push(.Text { text: text.clone() }) }
@@ -55,6 +60,7 @@ pub fn Message.text(m: Message) -> str {
     out
 }
 
+/// The tokens that a model used, which is what providers charge for.
 @derive(std.Json, Eq, Show, Copy)
 pub struct Usage {
     /// Everything the model read, including what came from the provider's cache.
@@ -64,6 +70,7 @@ pub struct Usage {
     cached_input_tokens: u64 = 0
 }
 
+/// Adds `more` to `total`.
 pub fn Usage.add(mut total: Usage, more: Usage) {
     total.input_tokens += more.input_tokens
     total.output_tokens += more.output_tokens

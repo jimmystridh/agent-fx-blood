@@ -33,6 +33,7 @@ pub enum DatabaseUser {
     Entra { app: agent.models.EntraApp }
 }
 
+/// Why the server can't start: a setting that is missing or wrong, or a database that can't be used.
 pub struct Misconfigured { why: str }
 
 fn setting(name: str, otherwise: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? otherwise }
@@ -103,6 +104,7 @@ pub fn azure_identity_from_env() -> agent.models.AzureIdentity needs { std.sys.E
     }
 }
 
+/// Reads the settings that docs/server.md lists from the environment.
 pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Misconfigured } {
     Config {
         port: number_setting("SERVER_PORT", 8090)?.to_u16()
@@ -209,6 +211,8 @@ fn prepare() needs { Store, Log, std.sys.Clock } fails { Misconfigured } {
     fail Misconfigured { why: "the database can't be used" }
 }
 
+/// Runs the server until it's told to stop. [[run_app]] is easier: it reads the settings and provides all
+/// that this needs.
 pub fn serve(move config: Config) needs { Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
     match config.database {
         .File { path } => {

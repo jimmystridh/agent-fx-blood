@@ -46,6 +46,7 @@ const MOST_HITS: u64 = 200
 const LONGEST_LINE: u64 = 2000
 const LARGEST_FILE: u64 = 5000000
 
+/// Works in the folder `root` and never outside it, not through links either.
 pub layer Workspace.At(root: str): Workspace needs { std.sys.Fs } {
     fn list_files(folder: str) -> str fails { agent.ToolError } {
         let place = place_in(root, folder, true)?

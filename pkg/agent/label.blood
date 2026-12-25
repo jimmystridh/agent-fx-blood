@@ -15,6 +15,7 @@ pub enum Secrecy { public, private, user_only }
 
 fn Secrecy.rank(s: Secrecy) -> u64 { match s { .public => 0, .private => 1, .user_only => 2 } }
 
+/// Who could have written something, and who may get to see it. See [[Guard]].
 @derive(std.Json, Eq, Show, Copy)
 pub struct Label { integrity: Integrity = .trusted, secrecy: Secrecy = .public }
 
@@ -49,6 +50,7 @@ pub struct Guard {
     files: Label = Label { integrity: .untrusted, secrecy: .private }
 }
 
+/// What the tool with this name is worth. See [[Toolbox.Trusting]].
 @derive(Eq, Show)
 pub struct ToolTrust { tool: str, trust: Trust }
 

@@ -144,6 +144,7 @@ pub shareable service FileStores {
     fn remove(store: str) fails { agent.ModelError }
 }
 
+/// Vector stores at OpenAI. `api_url` ends in `/v1`.
 pub layer FileStores.OpenAi(api_url: str): FileStores needs { Credentials, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
     fn create(name: str) -> str fails { agent.ModelError } { text_at(ask_json(.Post, "$api_url/vector_stores", [], "application/json", std.bytes.of_str("{\"name\":${quoted(name)}}"))?, "id") }
     fn add(store: str, data: str) fails { agent.ModelError } {

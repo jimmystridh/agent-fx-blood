@@ -1,5 +1,6 @@
 namespace agent.mcp
 
+/// Where an MCP server is.
 pub enum Reach {
     /// Started when first needed, with only the environment given here, and stopped with the run.
     Program { command: str, args: Vec<str> = [], env: Vec<(str, str)> = [] }
@@ -8,6 +9,7 @@ pub enum Reach {
     Address { url: str }
 }
 
+/// An MCP server, and what to use of it.
 pub struct Server {
     /// Comes before the name of each of its tools: `search` on `docs` becomes `docs_search`.
     name: str

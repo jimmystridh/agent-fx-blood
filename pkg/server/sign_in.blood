@@ -12,6 +12,7 @@ pub struct Caller {
     brought: Brought = Brought {}
 }
 
+/// Why a request isn't let in.
 pub struct Denied { why: str }
 
 /// Where the server runs: the header that says who is calling, and what Foundry told if it runs there.

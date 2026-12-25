@@ -7,6 +7,8 @@ const LARGEST_ANSWER: u64 = 64000000
 /// How long to go on when the database says that it has too much to do.
 const PATIENCE_MS: u64 = 5000
 
+/// What the database answered. `more` says where to go on with a long list, and `wait_ms` how long to wait
+/// before trying again.
 pub struct Reply { status: u16, text: str, more: str = "", reason: str = "", wait_ms: u64 = 0 }
 
 fn Reply.is_ok(r: Reply) -> bool { r.status >= 200 && r.status < 300 }

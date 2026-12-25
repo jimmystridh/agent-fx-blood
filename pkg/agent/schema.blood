@@ -91,6 +91,7 @@ fn nests_too_deeply(s: std.meta.Schema, ty: std.meta.Ty, depth: u64) -> bool {
     false
 }
 
+/// What `@derive(agent.Schema)` runs. See [[Schema]].
 @budget(max_steps: 2000000)
 pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)

@@ -1,10 +1,12 @@
 namespace agent.models
 
+/// A key for Amazon's services. Short-lived ones have a `session`.
 pub struct AwsKey { id: str, secret: str, session: str = "" }
 
 /// Supplies the key that requests to Amazon are signed with.
 pub shareable service AwsKeys { fn key() -> AwsKey fails { CredentialsError } }
 
+/// A key that is known when the program starts.
 pub layer AwsKeys.Fixed(key: AwsKey): AwsKeys { fn key() -> AwsKey fails { CredentialsError } { key.clone() } }
 
 /// Where to trade a Google identity for a short-lived key. `role` is the ARN of a role that trusts this

@@ -10,6 +10,7 @@ struct Seen { began: u64, calls: Vec<Call> = [], usage: agent.Usage = agent.Usag
 
 fn nothing_seen() -> std.sync.Shared<std.sync.Mutex<Seen>> needs { std.sys.Clock } { std.sync.Shared.new_mutex(Seen { began: std.sys.Clock.now() }) }
 
+/// Keeps track of what an agent does with one question, so that [[Watch]] can tell. See [[evaluate]].
 pub layer Watched: agent.Events, Watch needs { std.sys.Clock } {
     let seen: std.sync.Shared<std.sync.Mutex<Seen>> = nothing_seen()
 
@@ -36,6 +37,7 @@ pub layer Watched: agent.Events, Watch needs { std.sys.Clock } {
 @derive(std.Json)
 pub struct Tried { name: str, attempt: u64, faults: Vec<str>, trial: Trial }
 
+/// How all tries went.
 @derive(std.Json)
 pub struct Report { tries: Vec<Tried> }
 
@@ -67,8 +69,10 @@ fn try_case(case: Case, attempt: u64, answer: (Case) -> Trial) -> Tried needs { 
     Tried { name: case.name.clone(), attempt, faults, trial }
 }
 
+/// Whether nothing was wrong with the answer.
 pub fn Tried.passed(t: Tried) -> bool { t.faults.is_empty() }
 
+/// Whether nothing was wrong with any answer.
 pub fn Report.all_passed(r: Report) -> bool { r.tries.all({ t => t.passed() }) }
 
 /// How many tries passed, in percent.

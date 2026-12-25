@@ -32,6 +32,7 @@ pub fn with_given(system: str, given: Vec<(str, str)>) -> str {
     if rest.is_empty() { out } else { "$out\n\nYou are given:$rest" }
 }
 
+/// A header of a [[WebRequest]] or a [[WebAnswer]].
 @derive(std.Json, std.Eq, std.Show)
 pub struct Header { name: str, value: str }
 
@@ -39,6 +40,7 @@ pub struct Header { name: str, value: str }
 @derive(std.Eq, std.Show)
 pub struct WebRequest { method: str, url: str, headers: Vec<Header> = [], body: str = "", content_type: str = "", timeout_ms: u64 = 0 }
 
+/// What came back from a [[WebRequest]].
 @derive(std.Json, std.Eq, std.Show)
 pub struct WebAnswer { status: u64, headers: Vec<Header> = [], body: str }
 

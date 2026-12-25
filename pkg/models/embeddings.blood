@@ -11,6 +11,7 @@ pub shareable service Embeddings {
     fn embed(texts: Vec<str>, purpose: TextUse, dimensions: u64) -> Vec<Vec<f64>> fails { agent.ModelError }
 }
 
+/// No model. Searches then go by words only.
 pub layer Embeddings.None: Embeddings { fn embed(_: Vec<str>, _: TextUse, _: u64) -> Vec<Vec<f64>> fails { agent.ModelError } { [] } }
 
 @derive(std.Json)

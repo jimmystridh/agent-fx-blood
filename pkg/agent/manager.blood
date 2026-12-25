@@ -32,6 +32,7 @@ struct Review {
     assignments: Vec<Assignment>
 }
 
+/// How long [[manage]] may go on, and how many colleagues may work at the same time.
 @derive(std.Copy)
 pub struct ManagerLimits {
     most_rounds: u64 = 6

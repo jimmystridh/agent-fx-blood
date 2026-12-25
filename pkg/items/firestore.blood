@@ -4,6 +4,7 @@ namespace agent.items
 /// `https://firestore.googleapis.com`. Requests are signed in with [[agent.models.Credentials]].
 pub struct Firestore { url: str, project: str, database: str = "(default)", collection: str = "agent_items" }
 
+/// What the names of all its documents begin with.
 pub fn Firestore.root(f: Firestore) -> str { "projects/${f.project}/databases/${f.database}/documents" }
 
 /// Asks for something of all documents, like `runQuery` or `commit`.
@@ -79,6 +80,8 @@ fn Firestore.get(f: Firestore, part: str, id: str) -> Option<Item> needs { agent
     .None
 }
 
+/// A condition for a query, such as `compare("size", "LESS_THAN", value)`. `value` is a value in Firestore's
+/// own JSON.
 pub fn compare(name: str, op: str, value: str) -> str { "{\"fieldFilter\":{\"field\":{\"fieldPath\":${json(name)}},\"op\":\"$op\",\"value\":$value}}" }
 
 /// The documents of the collection for which all of `filters` are true, in the order of `by`.

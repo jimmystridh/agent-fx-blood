@@ -4,6 +4,7 @@ namespace agent.eval
 @derive(std.Json)
 pub struct Case { name: str, question: str, files: Vec<agent.Part> = [], history: Vec<agent.Message> = [], checks: Vec<Check> }
 
+/// Something that must be true of an answer. In JSON: `{"Says": {"any": ["Friday"]}}`.
 @derive(std.Json, Eq, Show)
 pub enum Check {
     /// The answer has at least one of these, in upper or lower case.
@@ -20,6 +21,7 @@ pub enum Check {
     Judged { must: str }
 }
 
+/// A tool that the agent used, with its arguments as JSON.
 @derive(std.Json, Eq, Show)
 pub struct Call { tool: str, args: str }
 

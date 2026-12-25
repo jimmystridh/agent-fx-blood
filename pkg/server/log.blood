@@ -1,5 +1,6 @@
 namespace agent.server
 
+/// How bad it is. Only an `Error` needs somebody to do something.
 @derive(Copy)
 pub enum Severity { Info, Warning, Error }
 
@@ -7,6 +8,7 @@ pub enum Severity { Info, Warning, Error }
 /// in a conversation.
 pub struct LogEntry { severity: Severity = .Info, message: str, run: str = "", about: Vec<(str, str)> = [], counts: Vec<(str, u64)> = [] }
 
+/// Where the server writes what it has to say about itself.
 pub shareable service Log {
     fn write(entry: LogEntry)
     /// Sends what waits to be sent, in at most so many milliseconds. Called now and then, and once more before

@@ -1,5 +1,6 @@
 namespace agent
 
+/// What happens during a run, in the order in which it happens. See [[Events]].
 @derive(std.Json, Eq, Show)
 pub enum Event {
     TextDelta { text: str }
@@ -44,6 +45,7 @@ pub enum Verdict { approved, declined, unanswered, nobody_to_ask }
 @derive(std.Json, Eq, Show)
 pub struct Decision { id: str, verdict: Verdict, note: str = "", answer: str = "" }
 
+/// Whether the person said yes. Anything else counts as a no.
 pub fn Decision.is_approved(d: Decision) -> bool { d.verdict is .approved }
 
 /// The answer to each of `proposals` where there is nobody who could approve them.
@@ -78,6 +80,7 @@ pub layer Events.ApproveAll: Events needs { Events } {
     ..
 }
 
+/// Shows nothing and saves nothing, and has nobody to ask, so whatever needs approval is declined.
 pub layer Events.Ignore: Events {
     fn emit(step: str, event: Event) {}
     fn commit() {}
@@ -85,6 +88,7 @@ pub layer Events.Ignore: Events {
     fn decide(_step: str, proposals: Vec<Proposal>) -> Vec<Decision> { nobody_approves(proposals) }
 }
 
+/// What [[Events.Record]] has kept: the events of one step, or of the conversation itself if `step` is empty.
 pub shareable service Recorded { fn events(step: str) -> Vec<Event> }
 
 /// Keeps every event, for tests.

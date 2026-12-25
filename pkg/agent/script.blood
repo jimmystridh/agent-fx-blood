@@ -1,5 +1,6 @@
 namespace agent
 
+/// What the pretend model does with one request. See [[Model.Script]].
 pub enum ScriptStep { Reply { reply: Reply }, Fail { failure: ModelFailure } }
 
 /// A reply that ends the turn with `text`.
@@ -18,6 +19,7 @@ pub fn ScriptStep.use_tool(id: str, name: str, args: str) -> ScriptStep {
 
 struct ScriptState { steps: std.VecDeque<ScriptStep>, requests: Vec<Request> }
 
+/// What the pretend model was asked, in order. See [[Model.Script]].
 pub shareable service Script { fn requests() -> Vec<Request> }
 
 fn script_state(move steps: Vec<ScriptStep>) -> std.sync.Shared<std.sync.Mutex<ScriptState>> {

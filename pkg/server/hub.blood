@@ -43,6 +43,8 @@ pub shareable service Hub {
     fn hurried(run: str) -> bool
 }
 
+/// Keeps the viewers of this instance in its memory. The events themselves are in the database, so other
+/// instances can show them too.
 pub layer Hub.Memory: Hub {
     let all: std.sync.Shared<std.sync.Mutex<Vec<Viewer>>> = std.sync.Shared.new_mutex([])
     let hurrying: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])

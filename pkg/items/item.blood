@@ -11,6 +11,7 @@ pub struct Tag { name: str, value: str }
 @derive(std.Eq, std.Show)
 pub struct Item { part: str = "", id: str, kind: str = "", tags: Vec<Tag> = [], body: str = "", size: u64 = 0, etag: str = "", pieces: str = "" }
 
+/// The value of the tag `name`, or an empty text.
 pub fn Item.tag(i: Item, name: str) -> str { for t in i.tags { if t.name == name { return t.value.clone() } }; "" }
 
 /// The items of a part with names from `from` up to `to`, which isn't one of them. With `kinds`, only those of
@@ -28,8 +29,10 @@ pub fn after(last: str) -> str { "$last!" }
 @derive(std.Eq, std.Show)
 pub struct Tagged { tag: str, from: str, to: str, limit: u64 = std.u64.MAX, is_light: bool = false }
 
+/// All items whose tag has just this value.
 pub fn tagged(tag: str, value: str) -> Tagged { Tagged { tag: tag.clone(), from: value.clone(), to: value.clone() } }
 
+/// A change to one item. See [[Items]].
 @derive(std.Eq, std.Show)
 pub enum Write {
     /// Only if there is no such item.
@@ -42,6 +45,7 @@ pub enum Write {
     Remove { item: Item }
 }
 
+/// Why the database didn't do what it was asked to.
 @derive(std.Eq, std.Show)
 pub enum Error {
     /// Something that was to be created is there, or something that was to be changed isn't what it was.
