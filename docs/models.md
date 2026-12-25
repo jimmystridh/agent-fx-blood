@@ -11,7 +11,7 @@ A model is a layer for `agent.Model`. Swap it, and the agent uses another provid
 | Layer | Notes |
 |---|---|
 | `agent.models.Gemini(url)` | Gemini's own API, for web search, running code and recordings. |
-| `agent.models.OpenAiChat(url)` | Chat Completions, for Ollama, vLLM and others. |
+| `agent.models.OpenAiChat(url)` | Chat Completions, for Ollama, vLLM and others. Gemini on Google Cloud speaks it too, at `/v1/projects/PROJECT/locations/eu/endpoints/openapi/chat/completions`, as the model `google/gemini-3.8-flash`. |
 | `agent.models.OpenAiResponses(url)` | OpenAI or Azure. We keep the history, so storage at the provider is off, and every output item goes back exactly as it came. |
 | `agent.models.ClaudeOnGoogle(models_url)` | Claude through Google Cloud, with the same Google token as Gemini. |
 | `agent.models.Claude(url)` | Claude on Anthropic's own API. The proxy adds the key. |

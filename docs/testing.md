@@ -52,6 +52,7 @@ The suites need a Postgres where they may create databases, given by `PGHOST`, `
 | News of this week, with Gemini | Agents are told today's date. Before that, Gemini searched for news from 2024 and gave some of it as new. In local tests, 12 of 12 answers were then from the past week. |
 | Search in documents by meaning | "Puppy" finds a Swedish passage about dogs, 12 s after the handbook was added |
 | Chat Completions and Responses | Both answer, called from the signed-in browser. No other program has signed in yet. |
+| [The guide](guide.md), with Gemini in OpenAI's format | Orders, memory, the letter, the clock and the server all work. A refund was declined and then approved. On the server, its question was still there after two restarts, and was then approved. |
 | Approval, with Gemini | `forget` asks first. The question was still there after reloading the page. A no with a note kept the fact, and a later yes deleted it. |
 | `Announcement`, a workflow from a file | Asks two questions, then Claude writes the text and Gemini proofreads it |
 | Stop and continue | Stopped in 0.35 s, then continued to a complete answer |
