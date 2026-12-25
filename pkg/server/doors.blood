@@ -125,7 +125,7 @@ fn ag_ui_turns(messages: Vec<std.json.Value>) -> (Vec<Turn>, Vec<str>) {
             "tool" => {
                 let id = if text_at(m, "toolCallId").is_empty() { text_at(m, "tool_call_id") } else { text_at(m, "toolCallId") }
                 let error = text_at(m, "error")
-                turns.push(Turn { role: .tool, done: [Done { id, content: if error.is_empty() { ag_ui_content(m).text } else { error }, is_error: !error.is_empty() }] })
+                turns.push(Turn { role: .tool, done: [Done { id, is_error: !error.is_empty(), content: if error.is_empty() { ag_ui_content(m).text } else { error } }] })
             }
             _ => {}
         }

@@ -77,3 +77,11 @@ test "agents have names that fit in addresses" {
     assert agent.server.slug("Second opinion", "-") == "second-opinion"
     assert agent.server.slug(" GPT-5 (Azure)", "_") == "gpt_5_azure"
 }
+
+test "an AG-UI page says that its own tool failed" {
+    let input = std.json.Value.parse(r#"{"messages":[{"role":"tool","toolCallId":"c1","content":"","error":"The printer is on fire"},{"role":"tool","toolCallId":"c2","content":"Printed"}]}"#)?
+    let (turns, _) = agent.server.ag_ui_turns(agent.server.list_at(input, "messages"))
+    let done: Vec<(str, str, bool)> = []
+    for t in turns { for d in t.done { done.push((d.id.clone(), d.content.clone(), d.is_error)) } }
+    assert done == [("c1", "The printer is on fire", true), ("c2", "Printed", false)]
+}
