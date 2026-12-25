@@ -190,13 +190,16 @@ def remembers_the_conversation(s):
     assert roles == ["user", "assistant", "user"], roles
 
 def uses_tools_as_the_signed_in_user(s):
-    es = s.ask('tools [["whoami", {}]]')
+    order = 'tools [["whoami",  {}]]'
+    es = s.ask(order)
     finished = next(e for e in es if e["type"] == "tool.finished")
     assert "dev:ada@example.com" in finished["data"]["content"], finished
     assert kinds(es) == ["message", "run.started", "usage", "message", "tool.started", "tool.finished", "message", "text.delta", "text.saved", "usage", "message", "run.finished"], kinds(es)
     assert "Opaque" not in json.dumps([e["data"] for e in es])
-    second = next(r for r in reversed(mock_model.requests) if r["messages"][-1]["role"] == "tool")
-    assert second["messages"][-2]["tool_calls"][0]["extra_content"] == {"google": {"thought_signature": "sig0"}}
+    # Other checks ask the same model at the same time, so the order has two spaces that no other has.
+    asked_for = next(r["messages"] for r in reversed(mock_model.requests) if any(m["content"] == order for m in r["messages"]) and r["messages"][-1]["role"] == "tool")
+    calls = asked_for[-2]["tool_calls"]
+    assert calls[0]["extra_content"] == {"google": {"thought_signature": "sig0"}}
 
 def only_harmless_tools_run_side_by_side(s):
     def took(name):
@@ -877,7 +880,8 @@ def nothing_is_lost_in_the_moment_an_answer_is_put_aside(s, database):
     def one(i):
         note, call = send(); run, stream = s.start(s.session(), "tools " + json.dumps([call])); es = []; how = ("approve", "stop", "say")[i % 3]
         def act(number):
-            time.sleep(0.9 + i * 0.06 if IN_FILE else 1.3 + i * 0.045)
+            # The first few come before that moment even on a busy machine, and the last ones after it.
+            time.sleep(0 if i < 3 else 0.9 + i * 0.06 if IN_FILE else 1.3 + i * 0.045)
             if how == "approve": assert decide(s, run, ({"approval": number}, True, {}))[0] == 200
             if how == "stop": assert s.call("DELETE", f"/v1/runs/{run}")[0] == 202
             if how == "say": assert s.add(run, "say so") == 202
@@ -1006,8 +1010,8 @@ def unusable_files_are_refused(s):
 def a_file_that_got_no_answer_is_left_out_later(s):
     session = s.session()
     assert outcome(s.ask("status 400", session, files=[sent("bad.png", "image/png", PNG)]))["status"] == "failed"
-    s.ask("say later", session)
-    assert "never got an answer" in json.dumps(conversation("say later")[0]) and "image_url" not in json.dumps(asked("say later"))
+    s.ask("say without it", session)
+    assert "never got an answer" in json.dumps(conversation("say without it")[0]) and "image_url" not in json.dumps(asked("say without it"))
 
 def pdf(megabytes): return sent("big.pdf", "application/pdf", b"%PDF-1.7\n" + os.urandom(int(megabytes * 1e6)))
 
