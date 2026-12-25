@@ -64,7 +64,7 @@ provide { agent.models.OpenAiChat(url), Dice.Live, agent.Toolbox.Empty, Dice.Too
 }
 ```
 
-The whole program is [apps/hello/main.blood](apps/hello/main.blood). With Blood 0.0.19, on Linux also Clang 19, and [Ollama](https://ollama.com) running:
+The whole program is [apps/hello/main.blood](apps/hello/main.blood). With Blood 0.0.23, on Linux also Clang 19, and [Ollama](https://ollama.com) running:
 
 ```sh
 ollama pull qwen3
@@ -161,7 +161,7 @@ DATABASE_FILE=agents.db PROJECT=my-google-project tools/dev.sh     # http://loca
 
 ## Working on it
 
-You need Blood 0.0.19, [uv](https://docs.astral.sh/uv/), Caddy, Chrome, Postgres and `sqlite3`, and on Linux [bubblewrap](https://github.com/containers/bubblewrap).
+You need Blood 0.0.23, which `workspace.blood` asks for, [uv](https://docs.astral.sh/uv/), Caddy, Chrome, Postgres and `sqlite3`, and on Linux [bubblewrap](https://github.com/containers/bubblewrap).
 
 ```sh
 NO_POSTGRES=1 NO_SANDBOX=1 blood test        # the libraries, on any machine; slow the first time

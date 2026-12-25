@@ -2,7 +2,7 @@
 
 Why the library and the server are built the way they are. To use them, start with [the documentation](README.md#documentation).
 
-Checked against Blood 0.0.19 on macOS arm64 and Linux. [Milestones](#milestones) says what is built and what waits for keys, accounts and decisions.
+Checked against Blood 0.0.23 on macOS arm64 and Linux. [Milestones](#milestones) says what is built and what waits for keys, accounts and decisions.
 
 ## Goal
 
@@ -31,7 +31,7 @@ A Blood library for running AI agents on a server, used by colleagues as an inte
 | D7 | A run belongs to one instance at a time, through a lease with a counter | An instance can vanish at any moment. The counter stops one that lost a run from writing to it later. |
 | D8 | The set of agents and tools is fixed at compile time | Follows from D2. MCP tools are the exception: they are found at runtime and called by name. |
 | D9 | A tool that is marked `needs_approval` runs only after its user has approved that call. A run that waits for this has no process, and holds nothing but its rows in the database. | What a model reads can mislead it, so a person has to see what it's about to change. People may take days to answer, and deployments come in between. |
-| D10 | Blood is pinned to 0.0.19, with Clang 19 on Linux | There is no compatibility promise before 1.0. Clang 16 is documented as enough, but failed on generated code. |
+| D10 | Blood is pinned to 0.0.23, with Clang 19 on Linux | There is no compatibility promise before 1.0. Clang 16 is documented as enough, but failed on generated code. |
 
 Some smaller ones:
 

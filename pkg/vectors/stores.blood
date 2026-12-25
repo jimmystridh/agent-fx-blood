@@ -128,7 +128,7 @@ fn not_kept(e: sql.Error) -> VectorError { .Store { why: "$e" } }
 
 /// Keeps the records in a SQLite file, which this process may share with others on the same machine. A search
 /// reads the whole collection, so it's for thousands of records and not for millions.
-pub layer Vectors.InFile(path: str): Vectors needs { std.sys.Fs } {
+pub layer Vectors.InFile(path: str): Vectors needs { std.sys.Clock, std.sys.Fs } {
     fn put(collection: str, records: Vec<Record>) fails { VectorError } {
         let problem: Option<VectorError> = try {
             provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
@@ -167,7 +167,7 @@ pub layer Vectors.InFile(path: str): Vectors needs { std.sys.Fs } {
     }
 }
 
-fn all_in_file(path: str, collection: str, filter: Option<Filter>) -> Vec<Record> needs { std.sys.Fs } fails { VectorError } {
+fn all_in_file(path: str, collection: str, filter: Option<Filter>) -> Vec<Record> needs { std.sys.Clock, std.sys.Fs } fails { VectorError } {
     let rows = try {
         provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
             sql.exec_script(TABLES)?

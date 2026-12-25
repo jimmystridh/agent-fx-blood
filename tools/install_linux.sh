@@ -2,7 +2,7 @@
 # Puts the pinned Blood and Caddy into FOLDER, and installs Clang 19. For Debian and Ubuntu.
 #   tools/install_linux.sh FOLDER
 set -eu
-folder=$1 blood=0.0.19 caddy=2.11.9
+folder=$1 blood=0.0.23 caddy=2.11.9
 mkdir -p "$folder"
 cd "$folder"
 root=$([ "$(id -u)" = 0 ] || echo sudo)

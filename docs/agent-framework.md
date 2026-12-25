@@ -158,7 +158,7 @@ The Agent Framework columns give the stage of each feature, read from its source
 
 | | Agent Framework | Here |
 |---|---|---|
-| Languages | Python 3.11 or later, .NET, and Go in its own repository | Blood 0.0.19 |
+| Languages | Python 3.11 or later, .NET, and Go in its own repository | Blood 0.0.23 |
 | Systems | Linux, macOS and Windows | macOS on Apple silicon and Linux. Windows is untested. |
 | Maturity | Version 1, supported by Microsoft | An experiment, in a pre-alpha language |
 

@@ -4,7 +4,7 @@ This guide builds an agent for the order desk of a small shop. It looks up order
 
 The finished program is in [apps/guide](../apps/guide), and [a test](../tests/docs_tests.py) runs it. The code below is taken from it. It shows what matters in each step, so keep the files open next to this page: [main.blood](../apps/guide/main.blood), [orders.blood](../apps/guide/orders.blood), [letter.blood](../apps/guide/letter.blood), [clock.blood](../apps/guide/clock.blood) and [server.blood](../apps/guide/server.blood).
 
-**You need** [Blood](https://github.com/anomalyco/blood) 0.0.19, a copy of this repository, and a model. On Linux, use Clang 19: older ones can fail on what Blood generates. The guide uses [Ollama](https://ollama.com), which runs one on your own computer:
+**You need** [Blood](https://github.com/anomalyco/blood) 0.0.23, a copy of this repository, and a model. On Linux, use Clang 19: older ones can fail on what Blood generates. The guide uses [Ollama](https://ollama.com), which runs one on your own computer:
 
 ```sh
 git clone https://github.com/jimmystridh/agent-fx-blood && cd agent-fx-blood

@@ -14,9 +14,10 @@ import mock_model
 
 PORT = int(os.environ.get("FIRST_PORT", 21900))
 URL = "https://github.com/jimmystridh/agent-fx-blood"
+BLOOD = re.search(r'toolchain: "(.+)"', (ROOT / "workspace.blood").read_text())[1]
 
 def run(*command, cwd, **env):
-    done = subprocess.run(command, cwd=cwd, env=os.environ | {"BLOOD_PKG_ALLOW_LOCAL": "1"} | env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    done = subprocess.run(command, cwd=cwd, env=os.environ | {"BLOOD_PKG_ALLOW_LOCAL": "1", "BLOOD_TOOLCHAIN": BLOOD} | env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if done.returncode:
         said = (done.stdout + done.stderr).splitlines()
         raise SystemExit("\n".join([" ".join(command), *([l for l in said if " rejected " in l] or said[-40:])]))

@@ -3,6 +3,7 @@
 - The code in the guide and on the library page is code of this repository, and the guide's program does what it says.
 - Links lead somewhere.
 - docs/server.md has every setting that the server, the assistant and the gateway read, and no others.
+- Every file that names a version of Blood names the one that workspace.blood asks for.
 - docs/reference/ is what tools/reference.py makes of the source, where everything public has a comment.
 
     python3 tests/docs_tests.py
@@ -58,6 +59,16 @@ def every_setting_is_described():
 def the_reference_is_up_to_date():
     done = subprocess.run([sys.executable, str(ROOT / "tools/reference.py"), "--check"], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
+
+def one_version_of_blood_is_named():
+    pinned = re.search(r'toolchain: "(.+)"', (ROOT / "workspace.blood").read_text())[1]
+    files = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=ROOT, check=True, capture_output=True, text=True).stdout.splitlines()
+    others = []
+    for file in files:
+        if not (ROOT / file).is_file() or file.endswith((".png", ".jpg", ".webp")): continue
+        named = re.findall(r'(?:[Bb]lood(?:\]\([^)]*\))?(?: is pinned to |[ =-])|(?:tags|download)/v|toolchain: ")(0\.\d+\.\d+)', (ROOT / file).read_text(errors="replace"))
+        others += [f"{file}: {v}" for v in sorted(set(named)) if v != pinned]
+    assert not others, f"workspace.blood says {pinned}\n" + "\n".join(others)
 
 replies, asked = [], []
 
@@ -135,7 +146,7 @@ if __name__ == "__main__":
         name = check.__name__.replace("_", " ")
         try: check(*args); print("ok  ", name, flush=True)
         except Exception as e: failed += 1; print("FAIL", name, f"{type(e).__name__}: {e}"[:3000], flush=True)
-    for check in (the_code_is_real, links_lead_somewhere, every_setting_is_described, the_reference_is_up_to_date): tried(check)
+    for check in (the_code_is_real, links_lead_somewhere, every_setting_is_described, one_version_of_blood_is_named, the_reference_is_up_to_date): tried(check)
     http.server.ThreadingHTTPServer.daemon_threads = True
     threading.Thread(target=http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Model).serve_forever, daemon=True).start()
     with tempfile.TemporaryDirectory() as folder:

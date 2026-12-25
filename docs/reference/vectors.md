@@ -53,7 +53,7 @@ Keeps the records in a SQLite file, which this process may share with others on 
 reads the whole collection, so it's for thousands of records and not for millions.
 
 ```blood
-pub layer Vectors.InFile(path: str): Vectors needs { std.sys.Fs }
+pub layer Vectors.InFile(path: str): Vectors needs { std.sys.Clock, std.sys.Fs }
 ```
 
 ### `agent.vectors.Vectors.InFirestore`
