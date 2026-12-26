@@ -154,8 +154,7 @@ fn record_in_otlp(r: LogRecord) -> Vec<u8> {
     if !e.run.is_empty() { out.message(6, pair_in_otlp("run", text_in_otlp(e.run)).view_of()) }
     for (name, value) in e.about { out.message(6, pair_in_otlp(name, text_in_otlp(value)).view_of()) }
     for (name, value) in e.counts { out.message(6, pair_in_otlp(name, number_in_otlp(value)).view_of()) }
-    let trace: Option<otel.TraceId> = try otel.TraceId.from_hex(e.run)
-    if trace.is_some() { out.bytes(9, (std.enc.hex_decode_vec(e.run) ?? []).view_of()) }
+    if std.log.TraceId.from_hex(e.run).is_some() { out.bytes(9, (std.enc.hex_decode_vec(e.run) ?? []).view_of()) }
     out.fixed64(11, r.at)
     out.finish()
 }

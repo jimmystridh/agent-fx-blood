@@ -14,5 +14,5 @@ Everything public in the library, with the comments from the source. To look som
 | [`agent.vectors`](vectors.md) | Vector stores, and agents' tools for them. | 20 |
 | [`agent.eval`](eval.md) | Checks of what agents answer. | 17 |
 | [`agent.server`](server.md) | The server for agents: storage, HTTP API, chat page and other protocols. | 47 |
-| [`agent.items`](items.md) | Named texts in Cosmos DB and Firestore, which the server and the vector stores are built on. | 33 |
+| [`agent.items`](items.md) | Named texts in Cosmos DB and Firestore, which the server and the vector stores are built on. | 34 |
 | [`agent.reach`](reach.md) | Requests to the outside, only to where they are allowed to go. | 4 |

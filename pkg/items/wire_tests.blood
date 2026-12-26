@@ -1,0 +1,30 @@
+namespace agent.items
+
+test "a question is asked again on a new connection, but a change is never made twice" {
+    provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Err { kind: .Transport { detail: "closed" } }) }), Wire.Http } {
+        let asked = try Wire.send(Call { url: "http://localhost/docs", headers: [("Accept", "application/json")], body: "{}", is_question: true })
+        assert asked is .Err(.Unreachable { .. })
+        let tries = http.ClientStubCtrl.requests()
+        assert tries.len() == 2
+        assert tries[0].headers.get("Connection").is_none()
+        assert tries[1].headers.get("Connection") == .Some("close")
+        assert tries[1].headers.get("Accept") == .Some("application/json")
+        assert tries[1].body == tries[0].body
+        http.ClientStubCtrl.clear_requests()
+        let changed = try Wire.send(Call { url: "http://localhost/docs", headers: [], body: "{}" })
+        assert changed is .Err(.Unreachable { .. })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "the database's refusal and its waiting time are passed on" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Wire.Http } {
+        let headers = http.ClientHeaders.new()
+        headers.append("Retry-After", " 2 ")?
+        headers.append("x-ms-substatus", "3200")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, 429, headers.clone(), std.bytes.of_str("busy")))
+        let reply = Wire.send(Call { url: "http://localhost/docs", headers: [], is_question: true })?
+        assert (reply.status, reply.text, reply.reason, reply.wait_ms) == (429, "busy", "3200", 2000)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}

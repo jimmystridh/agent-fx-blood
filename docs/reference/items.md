@@ -59,11 +59,11 @@ pub layer Items.InMemory: Items
 
 ### `agent.items.Wire.Http`
 
-Keeps its connections open for the next calls, one for each call that goes on at the same time. A call that
-`is_question` is made again if the connection turns out to have been closed in the meantime.
+Makes the calls with `http.Client.Reactor(CONNECTIONS)`, which keeps its connections open for the next ones. A
+call that `is_question` is made again if the connection turns out to have been closed in the meantime.
 
 ```blood
-pub layer Wire.Http: Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+pub layer Wire.Http: Wire needs { http.Client }
 ```
 
 ## Types
@@ -321,4 +321,15 @@ All items of a part whose names begin with `prefix`.
 
 ```blood
 pub fn under(part: str, prefix: str) -> Range
+```
+
+## Constants
+
+### `agent.items.CONNECTIONS`
+
+How to connect to a database for `Wire.Http`: through a proxy on this machine, or an emulator. Connections are
+kept for less time than those wait for the next request.
+
+```blood
+pub const CONNECTIONS: http.ClientReactorConfig = …
 ```

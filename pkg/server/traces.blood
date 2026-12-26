@@ -73,14 +73,14 @@ struct Asked { provider: str, model: str, at: u64 }
 
 /// What goes on in one step, or in the conversation itself. `last_turn` is the span of the model call
 /// whose answer hasn't been seen yet.
-struct Branch { step: str, span: otel.SpanId, began: u64, asked: Option<Asked> = .None, model: str = "", first_text: Option<u64> = .None, tools: Vec<Begun> = [], usage: agent.Usage = agent.Usage {}, last_turn: Option<u64> = .None, system: str = "", can_use: Vec<str> = [], heard: Vec<agent.Message> = [], said: Option<agent.Message> = .None }
+struct Branch { step: str, span: std.log.SpanId, began: u64, asked: Option<Asked> = .None, model: str = "", first_text: Option<u64> = .None, tools: Vec<Begun> = [], usage: agent.Usage = agent.Usage {}, last_turn: Option<u64> = .None, system: str = "", can_use: Vec<str> = [], heard: Vec<agent.Message> = [], said: Option<agent.Message> = .None }
 
 /// Turns a run's events into a trace: one span for the run, one for each step of its workflow, and
 /// one for each model and tool call within them. It holds names, times and token counts. What was
 /// said is only in it if `questions` are given.
 struct RunTrace {
-    trace: otel.TraceId
-    root: otel.SpanId
+    trace: std.log.TraceId
+    root: std.log.SpanId
     ids: otel.IdGenerator
     agent: str
     session: str
@@ -95,8 +95,7 @@ struct RunTrace {
 
 /// Attempts at the same run share a trace, which has the run's ID.
 fn RunTrace.begin(run: str, claim: Claim, questions: Option<Vec<agent.Message>>, move ids: otel.IdGenerator, now: u64) -> RunTrace {
-    let named: Option<otel.TraceId> = try otel.TraceId.from_hex(run)
-    let trace = named ?? ids.next_trace_id()
+    let trace = std.log.TraceId.from_hex(run) ?? ids.next_trace_id()
     let root = ids.next_span_id()
     RunTrace { trace, root, ids: move ids, agent: claim.agent.clone(), session: claim.session.clone(), attempt: claim.epoch, began: now, branches: [Branch { step: "", span: root, began: now }], questions: questions.clone() }
 }
@@ -116,11 +115,11 @@ fn RunTrace.model_in(t: RunTrace, step: str) -> str {
     ""
 }
 
-fn RunTrace.add(mut t: RunTrace, id: otel.SpanId, parent: otel.SpanId, name: str, kind: otel.SpanKind, from: u64, to: u64, move attributes: Vec<otel.Attribute>, problem: str) {
+fn RunTrace.add(mut t: RunTrace, id: std.log.SpanId, parent: Option<std.log.SpanId>, name: str, kind: otel.SpanKind, from: u64, to: u64, move attributes: Vec<otel.Attribute>, problem: str) {
     attributes.push(otel.Attribute.str("gen_ai.conversation.id", t.session))
     if !problem.is_empty() { attributes.push(otel.Attribute.str("error.type", problem)) }
     t.spans.push(otel.SpanData {
-        context: otel.SpanContext.new(t.trace, id, otel.TraceFlags.sampled(), false)
+        context: otel.TraceContext { span: std.log.SpanContext { trace_id: t.trace, span_id: id, flags: otel.TRACE_FLAG_SAMPLED } }
         parent_span_id: parent
         name: name.clone()
         kind
@@ -244,7 +243,7 @@ fn RunTrace.end_turn(mut t: RunTrace, at: u64, move attributes: Vec<otel.Attribu
     if b.first_text is .Some(first) { attributes.push(otel.Attribute.float("gen_ai.response.time_to_first_chunk", first.saturating_sub(asked.at).to_f64() / 1000000000.0)) }
     let id = t.ids.next_span_id()
     t.branches[at].last_turn = .Some(t.spans.len())
-    t.add(id, b.span, "chat ${asked.model}", .Client, asked.at, now, move attributes, problem)
+    t.add(id, .Some(b.span), "chat ${asked.model}", .Client, asked.at, now, move attributes, problem)
 }
 
 /// Ends a tool call, if it hasn't ended before.
@@ -261,7 +260,7 @@ fn RunTrace.end_tool(mut t: RunTrace, step: str, id: str, problem: str, result: 
         attributes.push(otel.Attribute.str("gen_ai.tool.call.result", shown_text(result)))
     }
     let span = t.ids.next_span_id()
-    t.add(span, b.span, "execute_tool ${begun.name}", .Internal, begun.at, now, move attributes, problem)
+    t.add(span, .Some(b.span), "execute_tool ${begun.name}", .Internal, begun.at, now, move attributes, problem)
 }
 
 fn RunTrace.end_step(mut t: RunTrace, at: u64, problem: str, now: u64) {
@@ -271,14 +270,14 @@ fn RunTrace.end_step(mut t: RunTrace, at: u64, problem: str, now: u64) {
     let b = t.branches[at].clone()
     if b.step.is_empty() { return }
     t.branches.retain({ other => other.step != b.step })
-    if b.model.is_empty() { t.add(b.span, t.root, if agent.program_in(b.step) is .Some(_) { "run_program" } else { "step ${b.step}" }, .Internal, b.began, now, [], problem); return }
+    if b.model.is_empty() { t.add(b.span, .Some(t.root), if agent.program_in(b.step) is .Some(_) { "run_program" } else { "step ${b.step}" }, .Internal, b.began, now, [], problem); return }
     let attributes = usage_attributes(b.usage)
     attributes.push(otel.Attribute.str("gen_ai.operation.name", "invoke_agent"))
     attributes.push(t.agent_in(b.step))
     for a in b.instructions() { attributes.push(a.clone()) }
     if !b.heard.is_empty() { attributes.push(otel.Attribute.str("gen_ai.input.messages", shown_messages(b.heard))) }
     if b.said is .Some(said) { attributes.push(otel.Attribute.str("gen_ai.output.messages", shown_messages([said.clone()]))) }
-    t.add(b.span, t.root, "invoke_agent ${b.step}", .Internal, b.began, now, move attributes, problem)
+    t.add(b.span, .Some(t.root), "invoke_agent ${b.step}", .Internal, b.began, now, move attributes, problem)
 }
 
 /// Closes the trace. `problem` is a short, fixed word for what went wrong. If the run only waits for
@@ -293,6 +292,6 @@ fn RunTrace.end(mut t: RunTrace, problem: str, now: u64, is_waiting: bool = fals
     for a in t.branches[0].instructions() { attributes.push(a.clone()) }
     if t.questions is .Some(asked) { attributes.push(otel.Attribute.str("gen_ai.input.messages", shown_messages(asked))) }
     if t.answer is .Some(said) { attributes.push(otel.Attribute.str("gen_ai.output.messages", shown_messages([said.clone()]))) }
-    t.add(t.root, otel.SpanId.invalid(), "invoke_agent ${t.agent}", .Internal, t.began, now, move attributes, problem)
+    t.add(t.root, .None, "invoke_agent ${t.agent}", .Internal, t.began, now, move attributes, problem)
     t.spans.clone()
 }

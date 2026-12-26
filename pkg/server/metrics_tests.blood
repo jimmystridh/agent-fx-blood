@@ -1,9 +1,10 @@
 namespace agent.server.metrics_tests
 
 fn span(seconds: u64, attributes: Vec<otel.Attribute>, is_root: bool = false) -> otel.SpanData {
+    let ids = otel.IdGenerator.seeded(1)
     otel.SpanData {
-        context: otel.SpanContext.new(otel.TraceId.from_halves(1, 2), otel.SpanId.from_u64(3), otel.TraceFlags.sampled(), false)
-        parent_span_id: if is_root { otel.SpanId.invalid() } else { otel.SpanId.from_u64(4) }
+        context: otel.TraceContext { span: std.log.SpanContext { trace_id: ids.next_trace_id(), span_id: ids.next_span_id(), flags: otel.TRACE_FLAG_SAMPLED } }
+        parent_span_id: if is_root { .None } else { .Some(ids.next_span_id()) }
         start_time_unix_nano: 0
         end_time_unix_nano: seconds * 1000000000
         attributes: attributes.clone()

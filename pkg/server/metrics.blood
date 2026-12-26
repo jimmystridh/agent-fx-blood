@@ -41,7 +41,7 @@ const TOLD_APART: Vec<str> = ["gen_ai.operation.name", "gen_ai.provider.name", "
 /// Counts what a finished span tells of. Steps have names of their own in every workflow, so only
 /// whole runs are measured under their agent's name.
 fn Tally.add(mut t: Tally, span: otel.SpanData) {
-    let is_root = !span.parent_span_id.is_valid()
+    let is_root = span.parent_span_id.is_none()
     let kept: Vec<otel.Attribute> = []
     let tokens: Vec<(str, i64)> = []
     for a in span.attributes {

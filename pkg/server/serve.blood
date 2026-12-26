@@ -254,7 +254,7 @@ fn serve_from_file(path: str, port: u16, limits: Limits) -> bool needs { Agents,
 }
 
 fn serve_from_items(database: Database, port: u16, limits: Limits) needs { agent.models.Credentials, Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
-    provide { agent.items.Wire.Http } {
+    provide { http.Client.Reactor(agent.items.CONNECTIONS), agent.items.Wire.Http } {
         if database is .Cosmos { at, .. } {
             prepare_cosmos(at)?
             provide { agent.items.Items.InCosmos(at) } { serve_with_items(port, limits)? }
