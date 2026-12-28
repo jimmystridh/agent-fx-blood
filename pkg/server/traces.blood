@@ -126,7 +126,7 @@ fn RunTrace.add(mut t: RunTrace, id: std.log.SpanId, parent: Option<std.log.Span
         start_time_unix_nano: from
         end_time_unix_nano: to
         attributes: move attributes
-        status: if problem.is_empty() { otel.SpanStatus.unset() } else { otel.SpanStatus.error(problem) }
+        status: if problem.is_empty() { otel.SpanStatus.Unset } else { otel.SpanStatus.Error(problem.clone()) }
         scope: otel.Scope.new("agent.server")
     })
 }
