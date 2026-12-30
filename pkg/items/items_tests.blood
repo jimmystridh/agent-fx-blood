@@ -120,7 +120,7 @@ layer Wire.Unsorted: Wire needs { Wire } {
 }
 
 test "Cosmos DB does with items what memory does" {
-    provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks, http.Client.Reactor(CONNECTIONS), agent.models.Credentials.AddedByProxy, Wire.Http } {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks, tls.Unaudited, http.Client.Reactor(CONNECTIONS), agent.models.Credentials.AddedByProxy, Wire.Http } {
         let url = emulator("COSMOS_URL")
         if url.is_empty() { return }
         let c = Cosmos { url, database: "tests", container: "items", key: EMULATOR_KEY }
@@ -144,7 +144,7 @@ test "Cosmos DB does with items what memory does" {
 }
 
 test "Firestore does with items what memory does" {
-    provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks, http.Client.Reactor(CONNECTIONS), Wire.Http } {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks, tls.Unaudited, http.Client.Reactor(CONNECTIONS), Wire.Http } {
         let url = emulator("FIRESTORE_URL")
         if url.is_empty() { return }
         let part = fresh_part()?

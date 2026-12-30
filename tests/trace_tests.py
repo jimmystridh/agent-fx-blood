@@ -46,7 +46,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self.path == "/v1/logs":
                 assert self.headers["Content-Type"] == "application/x-protobuf"
                 self.server.bodies.append(body); self.server.headers.append(dict(self.headers)); parsed = ExportLogsServiceRequest.FromString(content)
-                assert ExportLogsServiceRequest.FromString(content).SerializeToString() == parsed.SerializeToString() and "unknown" not in str(parsed)
+                original = parsed.SerializeToString()
+                parsed.DiscardUnknownFields()
+                assert parsed.SerializeToString() == original, "unknown fields in OTLP logs"
                 self.server.logs += [(l.body.string_value, l) for r in parsed.resource_logs for scope in r.scope_logs for l in scope.log_records]
                 self.server.named = {a.key: a.value.string_value for r in parsed.resource_logs for a in r.resource.attributes}
                 self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers(); return

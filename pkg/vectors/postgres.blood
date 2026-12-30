@@ -2,7 +2,7 @@ namespace agent.vectors
 
 /// Keeps the records in Postgres, without any extension. A search compares one bit for each number first,
 /// and the numbers themselves only for the nearest records.
-pub layer Vectors.InPostgres(config: pg.Config): Vectors needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub layer Vectors.InPostgres(config: pg.Config): Vectors needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } {
     let is_set_up: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
 
     fn put(collection: str, records: Vec<Record>) fails { VectorError } {

@@ -152,6 +152,24 @@ test "an interrupted workflow goes on where it was, and says nothing twice" {
     }
 }
 
+test "workflow outputs keep YAML numbers and quoted digits distinct" {
+    let text = """
+actions:
+  - kind: SetMultipleVariables
+    assignments:
+      - {variable: Workflow.Outputs.Count, value: -3}
+      - {variable: Workflow.Outputs.Rate, value: 1.5}
+      - {variable: Workflow.Outputs.Code, value: "003"}
+"""
+    provide { std.sys.Host } {
+        let flow = read(text)?
+        provide { Room, agent.Steps.Of(begun("")), Voice.Of([]), agent.files.FlowAgents.Scripted } {
+            let out = agent.files.run_flow(flow, [], begun(""))?
+            assert said(out) == "{\"Count\":-3,\"Rate\":1.5,\"Code\":\"003\"}"
+        }
+    }
+}
+
 test "loops, tables and outputs" {
     let text = """
 name: sums

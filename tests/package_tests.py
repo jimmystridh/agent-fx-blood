@@ -50,15 +50,15 @@ def the_project_in_the_readme(folder, repository):
     assert said == "done\n" and len(rolled) == 2 and all(1 <= n <= 20 for n in rolled), (said, rolled)
 
 GRANTS = """
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["agent.items", "tls"], caps: [.Fs] }
-        Grant { via: ["agent.server", "otel"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["agent.vectors", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
-        Grant { via: ["agent.vectors", "sql"], caps: [.Clock] }
-        Grant { via: ["agent.vectors", "sql.pg"], caps: [.Clock, .Fs, .Net, .Random] }
-        Grant { via: ["agent.vectors", "sql.sqlite"], caps: [.Clock, .Fs, .Stdio] }
-        Grant { via: ["agent.vectors", "sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["agent.items", "tls"], caps: [.Fs] }
+        Grant { source: .Blood, via: ["agent.server", "otel"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { source: .Blood, via: ["agent.vectors", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { source: .Blood, via: ["agent.vectors", "sql"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["agent.vectors", "sql.pg"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { source: .Blood, via: ["agent.vectors", "sql.sqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }
+        Grant { source: .Blood, via: ["agent.vectors", "sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }
 """
 
 def the_assistant_with_every_package(folder, repository):

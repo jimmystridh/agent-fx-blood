@@ -151,6 +151,7 @@ fn Reader.as_value(r: Reader, id: yaml.NodeId) -> std.json.Value {
             if r.doc.scalar_style(at) is .Plain {
                 if r.doc.is_null(at) { return .Null }
                 if r.doc.as_bool(at) is .Some(b) { return yes(b) }
+                if r.doc.as_i64(at) is .Some(n) { return std.json.Value.from_i64(n) }
                 if r.doc.as_f64(at) is .Some(n) { return number_value(n) }
             }
             text_value(r.doc.as_str(at) ?? "")

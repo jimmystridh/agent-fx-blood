@@ -2,13 +2,14 @@ Package {
     name: "pgstore"
     entry: "pgstore.main"
     deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "crypto", source: .Blood }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
     ]
     grants: [
-        Grant { via: ["sql.pg", "tls"], caps: [.Fs] }
-        Grant { via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] }
     ]
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
 }

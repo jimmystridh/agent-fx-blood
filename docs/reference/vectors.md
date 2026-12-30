@@ -53,7 +53,7 @@ Keeps the records in a SQLite file, which this process may share with others on 
 reads the whole collection, so it's for thousands of records and not for millions.
 
 ```blood
-pub layer Vectors.InFile(path: str): Vectors needs { std.sys.Clock, std.sys.Fs }
+pub layer Vectors.InFile(path: str): Vectors needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
 ```
 
 ### `agent.vectors.Vectors.InFirestore`
@@ -81,7 +81,7 @@ Keeps the records in Postgres, without any extension. A search compares one bit 
 and the numbers themselves only for the nearest records.
 
 ```blood
-pub layer Vectors.InPostgres(config: pg.Config): Vectors needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+pub layer Vectors.InPostgres(config: pg.Config): Vectors needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls }
 ```
 
 ## Types

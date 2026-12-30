@@ -152,7 +152,7 @@ test "Postgres finds the same as memory does" {
         }
         let config = pg.Config { host, port: (std.num.parse_u64(std.sys.Env.var("PGPORT") ?? "5432") ?? 5432).to_u16(), user: std.sys.Env.var("PGUSER") ?? "", password: std.sys.Env.var("PGPASSWORD") ?? "", database: "postgres", sslmode: .Disable }
         let expected = provide { agent.vectors.Vectors.InMemory } { tried()? }
-        provide { agent.vectors.Vectors.InPostgres(config) } {
+        provide { crypto.Unaudited, tls.Disabled, agent.vectors.Vectors.InPostgres(config) } {
             let got = tried()?
             for i in 0..expected.len() { assert "$i ${got[i]}" == "$i ${expected[i]}" }
         }
@@ -166,7 +166,7 @@ fn emulator(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "
 const EMULATOR_KEY: str = "C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw=="
 
 test "Cosmos DB finds the same as memory does" {
-    provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks, http.Client.Reactor(agent.items.CONNECTIONS), agent.models.Credentials.AddedByProxy, agent.items.Wire.Http } {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks, tls.Unaudited, http.Client.Reactor(agent.items.CONNECTIONS), agent.models.Credentials.AddedByProxy, agent.items.Wire.Http } {
         let url = emulator("COSMOS_URL")
         if url.is_empty() { return }
         let at = agent.items.Cosmos { url, database: "tests", container: "vectors", key: EMULATOR_KEY }
@@ -186,7 +186,7 @@ test "Cosmos DB finds the same as memory does" {
 }
 
 test "Firestore finds the same as memory does" {
-    provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks, http.Client.Reactor(agent.items.CONNECTIONS), agent.items.Wire.Http } {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.PoolTasks, tls.Unaudited, http.Client.Reactor(agent.items.CONNECTIONS), agent.items.Wire.Http } {
         let url = emulator("FIRESTORE_URL")
         if url.is_empty() { return }
         let expected = provide { agent.vectors.Vectors.InMemory } { tried()? }

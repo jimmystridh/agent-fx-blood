@@ -225,9 +225,11 @@ pub fn serve(move config: Config) needs { Agents, Log, SignIn, Traces, agent.mod
         }
         .Postgres { config: database, connections } => {
             let pool_config = sql.pg.PoolConfig { pg: database.clone(), max_size: connections, acquire_timeout_ms: 10000, test_on_checkout: true }
-            let pool = sql.pg.Pool.open(pool_config) catch { e => fail Misconfigured { why: "database settings: $e" } }
-            defer pool.close()
-            provide { sql.pg.Pooled(pool) } { serve_with_sql(config.port, config.limits)? }
+            provide { crypto.Unaudited, tls.Unaudited } {
+                let pool = sql.pg.Pool.open(pool_config) catch { e => fail Misconfigured { why: "database settings: $e" } }
+                defer pool.close()
+                provide { sql.pg.Pooled(pool) } { serve_with_sql(config.port, config.limits)? }
+            }
         }
         .Cosmos { as_whom, .. } | .Firestore { as_whom, .. } => match as_whom {
             .Nobody => provide { agent.models.Credentials.AddedByProxy } { serve_from_items(config.database, config.port, config.limits)? }
@@ -254,7 +256,7 @@ fn serve_from_file(path: str, port: u16, limits: Limits) -> bool needs { Agents,
 }
 
 fn serve_from_items(database: Database, port: u16, limits: Limits) needs { agent.models.Credentials, Agents, Log, SignIn, Traces, agent.models.Embeddings, std.sys.Host, std.tasks.Tasks, http.HostLookup } fails { Misconfigured } {
-    provide { http.Client.Reactor(agent.items.CONNECTIONS), agent.items.Wire.Http } {
+    provide { tls.Unaudited, http.Client.Reactor(agent.items.CONNECTIONS), agent.items.Wire.Http } {
         if database is .Cosmos { at, .. } {
             prepare_cosmos(at)?
             provide { agent.items.Items.InCosmos(at) } { serve_with_items(port, limits)? }

@@ -50,7 +50,7 @@ fn scenario() -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let config = sql.pg.PoolConfig.from_pg(pg.Config { host: "127.0.0.1", port: 55432, user: "agent", password: "testpw", database: "postgres", sslmode: .Disable })
         let out: std.Result<str, sql.Error> = try {
             provide { sql.pg.Open(config) } { sql.exec_script(SCHEMA)?; scenario()? }

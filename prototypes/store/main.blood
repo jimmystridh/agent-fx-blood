@@ -33,7 +33,7 @@ pub fn main() -> u8 {
 }
 
 test "sessions are an append-only event log" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         sql.exec_script(SCHEMA)?
         append("s1", next_seq("s1")?, "user: hi")?
         append("s2", next_seq("s2")?, "user: other")?
