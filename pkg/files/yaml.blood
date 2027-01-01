@@ -9,7 +9,7 @@ struct Reader { doc: yaml.Doc, path: str }
 fn Reader.bad(r: Reader, why: str) -> BadFile { BadFile { path: r.path.clone(), why: why.clone() } }
 
 fn read_yaml(text: str, path: str) -> Reader fails { BadFile } {
-    let doc = yaml.parse(text) catch { e => fail BadFile { path: path.clone(), why: "line ${e.line}: ${e.msg}" } }
+    let doc = yaml.Doc.parse(text) catch { e => fail BadFile { path: path.clone(), why: "line ${e.line}: ${e.msg}" } }
     Reader { doc: move doc, path: path.clone() }
 }
 

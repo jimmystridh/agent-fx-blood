@@ -1,5 +1,5 @@
 Package {
     name: "mcp"
     entry: "mcpdemo.main"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
 }
